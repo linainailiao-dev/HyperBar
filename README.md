@@ -46,3 +46,7 @@ gradle testDebugUnitTest assembleRelease
 ```
 
 生成的 Release APK 位于 `app/build/outputs/apk/release/app-release.apk`。
+
+## 开源协议
+
+本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源。
