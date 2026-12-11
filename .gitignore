@@ -13,3 +13,7 @@ app/build/
 captures/
 .cxx/
 .externalNativeBuild/
+*.jks
+*.keystore
+keystore.properties
+local.properties

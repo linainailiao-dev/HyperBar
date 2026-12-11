@@ -47,13 +47,14 @@ class SystemMediaTracker(
         val token: MediaSession.Token,
         val controller: MediaController,
         val callback: MediaController.Callback,
-        var lastPlayingSignalMs: Long = 0L
+        val activity: MediaSessionActivity
     )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var sessionManager: MediaSessionManager? = null
     private val watchedSessions = LinkedHashMap<MediaSession.Token, WatchedSession>()
     private var activeController: MediaController? = null
+    private var playingSignalOrder: Long = 0L
 
     @Volatile var attached: Boolean = false; private set
     @Volatile var activePackageName: String? = null; private set
@@ -251,7 +252,8 @@ class SystemMediaTracker(
     private fun syncWatchedSessions(controllers: List<MediaController>?) {
         val list = controllers.orEmpty()
         val liveTokens = HashSet<MediaSession.Token>(list.size)
-        val now = SystemClock.elapsedRealtime()
+        // Sessions discovered in one snapshot share an order so the system list breaks initial ties.
+        val signalOrder = ++playingSignalOrder
 
         for (ctrl in list) {
             val token = ctrl.sessionToken
@@ -268,10 +270,11 @@ class SystemMediaTracker(
                     token = token,
                     controller = ctrl,
                     callback = cb,
-                    lastPlayingSignalMs = if (initialPlaying) now else 0L
+                    activity = MediaSessionActivity(initialPlaying, signalOrder)
                 )
-            } else if (ctrl.playbackState?.state == PlaybackState.STATE_PLAYING && existing.lastPlayingSignalMs == 0L) {
-                existing.lastPlayingSignalMs = now
+            } else {
+                val playing = ctrl.playbackState?.state == PlaybackState.STATE_PLAYING
+                existing.activity.observe(playing, signalOrder)
             }
         }
 
@@ -297,11 +300,12 @@ class SystemMediaTracker(
     ): MediaController.Callback = object : MediaController.Callback() {
 
         override fun onPlaybackStateChanged(state: PlaybackState?) {
-            val ws = watchedSessions[token]
+            val ws = watchedSessions[token] ?: return
             val st = state?.state
-            if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) {
-                ws?.lastPlayingSignalMs = SystemClock.elapsedRealtime()
-            }
+            val enteredPlaying = ws.activity.observe(
+                isPlaying = st == PlaybackState.STATE_PLAYING,
+                signalOrder = ++playingSignalOrder
+            )
 
             if (activeController?.sessionToken == token) {
                 handlePlaybackState(state)
@@ -315,22 +319,22 @@ class SystemMediaTracker(
                         }, 350L)
                     }
                 }
-            } else if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) {
-                // Another background/switched music app just started playing -> promote immediately!
+            } else if (enteredPlaying) {
                 reselectActiveController(preferToken = token)
+            } else if (st == PlaybackState.STATE_BUFFERING) {
+                reselectActiveController(preferToken = null)
             }
         }
 
         override fun onMetadataChanged(metadata: MediaMetadata?) {
-            val ws = watchedSessions[token]
             if (activeController?.sessionToken == token) {
                 handleMetadata(metadata)
             } else {
                 val st = controller.playbackState?.state
                 val hasTitle = !metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
                 if (hasTitle && (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING)) {
-                    ws?.lastPlayingSignalMs = SystemClock.elapsedRealtime()
-                    reselectActiveController(preferToken = token)
+                    // A late title can make an earlier playback edge eligible without creating a new edge.
+                    reselectActiveController(preferToken = null)
                 }
             }
         }
@@ -362,48 +366,23 @@ class SystemMediaTracker(
             return
         }
 
-        val sessions = watchedSessions.values.toList()
-        fun hasTitle(c: MediaController): Boolean =
-            !c.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
-
-        fun isState(c: MediaController, state: Int): Boolean =
-            c.playbackState?.state == state
-
-        // Priority:
-        // 1. Playing session WITH song title (most recently activated wins during handoff overlap)
-        // 2. Buffering session WITH song title
-        // 3. Playing session without title (only if no titled session is playing)
-        // 4. Current active session (keep displaying/paused state if nothing else is playing)
-        // 5. Any session with title -> fallback first session
-        val playingTitled = sessions.filter { isState(it.controller, PlaybackState.STATE_PLAYING) && hasTitle(it.controller) }
-        val chosenSession: WatchedSession = when {
-            playingTitled.isNotEmpty() -> {
-                playingTitled.firstOrNull { it.token == preferToken }
-                    ?: playingTitled.maxBy { it.lastPlayingSignalMs }
-            }
-            else -> {
-                val bufferingTitled = sessions.filter { isState(it.controller, PlaybackState.STATE_BUFFERING) && hasTitle(it.controller) }
-                when {
-                    bufferingTitled.isNotEmpty() -> {
-                        bufferingTitled.firstOrNull { it.token == preferToken }
-                            ?: bufferingTitled.maxBy { it.lastPlayingSignalMs }
-                    }
-                    else -> {
-                        val playingAny = sessions.filter { isState(it.controller, PlaybackState.STATE_PLAYING) }
-                        if (playingAny.isNotEmpty()) {
-                            playingAny.firstOrNull { it.token == preferToken }
-                                ?: playingAny.maxBy { it.lastPlayingSignalMs }
-                        } else {
-                            sessions.firstOrNull { it.token == activeController?.sessionToken }
-                                ?: sessions.firstOrNull { hasTitle(it.controller) }
-                                ?: sessions.first()
-                        }
-                    }
-                }
-            }
+        val candidates = watchedSessions.values.map { session ->
+            val state = session.controller.playbackState?.state
+            MediaSessionCandidate(
+                token = session.token,
+                isPlaying = state == PlaybackState.STATE_PLAYING,
+                isBuffering = state == PlaybackState.STATE_BUFFERING,
+                hasTitle = !session.controller.metadata
+                    ?.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank(),
+                lastPlayingOrder = session.activity.lastPlayingOrder
+            )
         }
-
-        val chosen = chosenSession.controller
+        val chosenToken = MediaSessionSelection.choose(
+            sessions = candidates,
+            currentToken = activeController?.sessionToken,
+            preferToken = preferToken
+        ) ?: return
+        val chosen = watchedSessions[chosenToken]?.controller ?: return
         if (chosen.sessionToken != activeController?.sessionToken) {
             val prevPkg = activePackageName
             activeController = chosen

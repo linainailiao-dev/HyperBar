@@ -1,7 +1,19 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// Preserve the certificate used by installed v1.2.1 builds for local updates.
+// Set hyperbarLegacyTestSigning=false explicitly to use the configured official certificate.
+val legacyTestSigning = providers.gradleProperty("hyperbarLegacyTestSigning").map { it.toBoolean() }.orElse(true)
+val releaseSigningFile = file("/sdcard/DSHGO/环境/keystore.properties")
+val releaseSigningProperties = Properties().apply {
+    if (releaseSigningFile.isFile && !legacyTestSigning.get()) {
+        releaseSigningFile.inputStream().use { load(it) }
+    }
 }
 
 android {
@@ -12,14 +24,23 @@ android {
         applicationId = "com.hyperlyric.status"
         minSdk = 31
         targetSdk = 34
-        versionCode = 121
-        versionName = "1.2.1"
+        versionCode = 122
+        versionName = "1.2.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
             useSupportLibrary = true
         }
     }
+
+    val officialSigning = if (releaseSigningProperties.isNotEmpty()) {
+        signingConfigs.create("officialRelease") {
+            storeFile = releaseSigningFile.parentFile.resolve(releaseSigningProperties.getProperty("storeFile"))
+            storePassword = releaseSigningProperties.getProperty("storePassword")
+            keyAlias = releaseSigningProperties.getProperty("keyAlias")
+            keyPassword = releaseSigningProperties.getProperty("keyPassword")
+        }
+    } else null
 
     buildTypes {
         release {
@@ -29,7 +50,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (legacyTestSigning.get()) signingConfigs.getByName("debug") else officialSigning
         }
         debug {
             isMinifyEnabled = false

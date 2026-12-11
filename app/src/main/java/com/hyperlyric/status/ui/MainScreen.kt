@@ -445,6 +445,13 @@ private fun HomeHubContent(
                                 color = onStatusContainer.copy(alpha = 0.88f)
                             )
                         }
+                        if (status.widthDebugInfo.isNotBlank()) {
+                            Text(
+                                text = "歌词宽度诊断：${status.widthDebugInfo}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = onStatusContainer.copy(alpha = 0.88f)
+                            )
+                        }
                     }
 
                     if (status.lastError.isNotBlank()) {
@@ -1181,7 +1188,7 @@ private fun LyricSettingsScreen(
                     )
                     ConfigSwitchRow(
                         title = "系统通知栏歌词通道",
-                        subtitle = "拦截魅族/MIUI 状态栏歌词通知，离线兜底并参与校准",
+                        subtitle = "拦截状态栏歌词通知，用于实时歌词兜底展示",
                         checked = config.enableNotificationLyric,
                         onCheckedChange = { c -> configRepository.updateConfig { it.copy(enableNotificationLyric = c) } }
                     )
@@ -1197,11 +1204,10 @@ private fun LyricSettingsScreen(
                         checked = config.enableExternalProtocol,
                         onCheckedChange = { c -> configRepository.updateConfig { it.copy(enableExternalProtocol = c) } }
                     )
-                    ConfigSwitchRow(
-                        title = "通知/车载歌词自动校准时间轴",
-                        subtitle = "命中在线双语词库时自动对齐 Live/前奏偏差",
-                        checked = config.enableAutoCalibration,
-                        onCheckedChange = { c -> configRepository.updateConfig { it.copy(enableAutoCalibration = c) } }
+                    Text(
+                        text = "通知和车载歌词用于实时兜底，不按到达时间自动改写时间轴。需要微调时请使用下方手动偏移。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(Modifier.height(6.dp))
                     ConfigSliderRow(
@@ -1333,6 +1339,13 @@ private fun ActivationStatusCard(
                 if (status.islandDebugInfo.isNotBlank()) {
                     Text(
                         text = "超级岛实时状态：${status.islandDebugInfo}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+                if (status.widthDebugInfo.isNotBlank()) {
+                    Text(
+                        text = "歌词宽度诊断：${status.widthDebugInfo}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.secondary
                     )

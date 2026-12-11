@@ -156,8 +156,14 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         requestLayout()
     }
 
+    val debugSafeWidthPx: Int get() = availableSafeWidthPx
+    val debugIslandMaxPx: Int get() = islandMaxWidthPx
+    val debugIslandActive: Boolean get() = islandActive
+    var debugParentWidthPx: Int = Int.MAX_VALUE
+        private set
+
     fun setAvailableSafeWidthPx(widthPx: Int) {
-        val safe = widthPx.coerceAtLeast((56 * density).roundToInt())
+        val safe = widthPx.coerceAtLeast(0)
         if (availableSafeWidthPx != safe) {
             availableSafeWidthPx = safe
             requestLayout()
@@ -627,15 +633,12 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
             islandMaxWidthPx < Int.MAX_VALUE -> min(configMaxW, islandMaxWidthPx)
             else -> min(configMaxW, (configMaxW * 0.72f).roundToInt().coerceAtLeast((72 * density).roundToInt()))
         }
-        val effectiveMaxW = min(islandCapW, availableSafeWidthPx).coerceAtLeast((28 * density).roundToInt())
+        val effectiveMaxW = min(islandCapW, availableSafeWidthPx).coerceAtLeast(0)
 
         val parentMode = MeasureSpec.getMode(widthMeasureSpec)
         val parentSize = MeasureSpec.getSize(widthMeasureSpec)
-        val maxAllowedW = when (parentMode) {
-            MeasureSpec.EXACTLY -> min(parentSize, effectiveMaxW)
-            MeasureSpec.AT_MOST -> min(parentSize, effectiveMaxW)
-            else -> effectiveMaxW
-        }
+        debugParentWidthPx = if (parentMode == MeasureSpec.UNSPECIFIED) Int.MAX_VALUE else parentSize
+        val maxAllowedW = min(debugParentWidthPx, effectiveMaxW)
 
         val li = config.leftIsland
         var leftIslandExtrasW = 0
@@ -673,7 +676,9 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
             }
         }
 
-        val finalWidthSpec = MeasureSpec.makeMeasureSpec(desiredW, MeasureSpec.EXACTLY)
+        // When SystemUI has not left a readable gap, do not let the capsule draw over icons.
+        val displayWidth = desiredW.takeIf { it >= (28 * density).roundToInt() } ?: 0
+        val finalWidthSpec = MeasureSpec.makeMeasureSpec(displayWidth, MeasureSpec.EXACTLY)
         super.onMeasure(finalWidthSpec, heightMeasureSpec)
     }
 

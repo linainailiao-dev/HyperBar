@@ -4,47 +4,53 @@ import android.content.Context
 import android.util.LruCache
 import com.hyperlyric.status.model.TimedLyricTrack
 import com.hyperlyric.status.model.TrackMetadata
-import java.util.concurrent.ConcurrentHashMap
 
 class LyricRepository private constructor(context: Context) {
 
     private val memoryCache = LruCache<String, TimedLyricTrack>(48)
     private val diskCache = LyricCacheStore(context.applicationContext)
     private val fetcher = OnlineLyricFetcher()
-    private val negativeCache = ConcurrentHashMap<String, Long>()
 
-    fun getOrFetch(metadata: TrackMetadata, forceRefresh: Boolean = false): TimedLyricTrack? {
-        val key = metadata.stableKey
-        if (!forceRefresh) {
-            memoryCache.get(key)?.let { return it }
-            diskCache.get(key)?.let { cached ->
-                memoryCache.put(key, cached)
-                return cached
-            }
-            val failedAt = negativeCache[key]
-            if (failedAt != null && (System.currentTimeMillis() - failedAt) < NEGATIVE_TTL_MS) {
-                return null
-            }
+    private val memoryStorage = object : TimedTrackStorage {
+        override fun get(key: String): TimedLyricTrack? = memoryCache.get(key)
+        override fun put(track: TimedLyricTrack) {
+            memoryCache.put(track.trackKey, track)
         }
-
-        val fetched = fetcher.fetchBilingualLyric(metadata)
-        if (fetched != null) {
-            negativeCache.remove(key)
-            memoryCache.put(key, fetched)
-            diskCache.put(fetched)
-            return fetched
-        } else {
-            negativeCache[key] = System.currentTimeMillis()
-            return null
+        override fun remove(key: String) {
+            memoryCache.remove(key)
+        }
+        override fun clear() {
+            memoryCache.evictAll()
         }
     }
+
+    private val diskStorage = object : TimedTrackStorage {
+        override fun get(key: String): TimedLyricTrack? = diskCache.get(key)
+        override fun put(track: TimedLyricTrack) {
+            diskCache.put(track)
+        }
+        override fun remove(key: String) {
+            diskCache.remove(key)
+        }
+        override fun clear() {
+            diskCache.clearAll()
+        }
+    }
+
+    private val cache = LyricFetchCache(
+        memoryCache = memoryStorage,
+        diskCache = diskStorage,
+        fetcher = { metadata -> fetcher.fetchBilingualLyric(metadata) },
+        negativeTtlMs = NEGATIVE_TTL_MS
+    )
+
+    fun getOrFetch(metadata: TrackMetadata, forceRefresh: Boolean = false): TimedLyricTrack? =
+        cache.getOrFetch(metadata, forceRefresh)
 
     fun getCachedCount(): Int = diskCache.count()
 
     fun clearCache() {
-        memoryCache.evictAll()
-        negativeCache.clear()
-        diskCache.clearAll()
+        cache.clearAll()
     }
 
     companion object {

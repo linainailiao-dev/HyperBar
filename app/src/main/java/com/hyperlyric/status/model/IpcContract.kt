@@ -65,6 +65,7 @@ data class SystemUiStatus(
     val currentSubLine: String = "",
     val calibrationOffsetMs: Long = 0L,
     val islandDebugInfo: String = "",
+    val widthDebugInfo: String = "",
     val notifGridDebugInfo: String = "",
     val syncDebugInfo: String = "",
     val frameworkInfo: String = "",
@@ -88,6 +89,7 @@ data class SystemUiStatus(
         obj.put("currentSubLine", currentSubLine)
         obj.put("calibrationOffsetMs", calibrationOffsetMs)
         obj.put("islandDebugInfo", islandDebugInfo)
+        obj.put("widthDebugInfo", widthDebugInfo)
         obj.put("notifGridDebugInfo", notifGridDebugInfo)
         obj.put("syncDebugInfo", syncDebugInfo)
         obj.put("frameworkInfo", frameworkInfo)
@@ -117,6 +119,7 @@ data class SystemUiStatus(
                     currentSubLine = obj.optString("currentSubLine", ""),
                     calibrationOffsetMs = obj.optLong("calibrationOffsetMs", 0L),
                     islandDebugInfo = obj.optString("islandDebugInfo", ""),
+                    widthDebugInfo = obj.optString("widthDebugInfo", ""),
                     notifGridDebugInfo = obj.optString("notifGridDebugInfo", ""),
                     syncDebugInfo = obj.optString("syncDebugInfo", ""),
                     frameworkInfo = obj.optString("frameworkInfo", ""),

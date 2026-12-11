@@ -11,6 +11,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.animation.OvershootInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -50,6 +51,11 @@ class HyperOsStatusBarHook(
     @Volatile var islandHooked: Boolean = false; private set
     @Volatile var mediaIslandTakeoverHooked: Boolean = false; private set
     @Volatile var islandDebugInfo: String = "未连接"; private set
+    @Volatile var widthDebugInfo: String = ""; private set
+    private var lastSafeWidthSource = LyricWidthSource.ESTIMATE
+    private var systemIconAreaRef: WeakReference<View>? = null
+    private var cutoutSpaceRef: WeakReference<View>? = null
+    private val widthLocation = IntArray(2)
     @Volatile var lastError: String = ""; private set
 
     var onStatusBarAttached: ((ViewGroup) -> Unit)? = null
@@ -129,7 +135,9 @@ class HyperOsStatusBarHook(
                 capturedStatusBarRef = WeakReference(view)
                 if (stage2Activated) {
                     mainHandler.post {
-                        if (lyricViewRef?.get()?.parent == null) {
+                        // Themes / config changes can rebuild the status bar: the old lyric view keeps a
+                        // non-null parent inside the dead bar, so check the NEW bar for our view instead.
+                        if (view.findViewWithTag<View>(LYRIC_VIEW_TAG) == null) {
                             attachLyricView(view)
                         }
                         refreshSafeWidth()
@@ -174,7 +182,7 @@ class HyperOsStatusBarHook(
             clockHooked = HookBridge.hookAfter(clockCls, "updateClockVisibility") { thisObj, _ ->
                 try {
                     val view = thisObj as? TextView ?: return@hookAfter
-                    if (view !== clockRef?.get()) return@hookAfter
+                    if (!adoptClockIfCurrent(view)) return@hookAfter
                     systemClockVisible = (view.visibility == View.VISIBLE)
                     if (lyricWantsVisible || lyricViewRef?.get()?.visibility == View.VISIBLE) {
                         applyVisibilityImmediate(animate = false)
@@ -199,7 +207,7 @@ class HyperOsStatusBarHook(
             ) { thisObj, _ ->
                 try {
                     val view = thisObj as? TextView ?: return@hookAfter
-                    if (view !== clockRef?.get()) return@hookAfter
+                    if (!adoptClockIfCurrent(view)) return@hookAfter
                     syncTintFromClock(view)
                 } catch (_: Throwable) {
                 }
@@ -214,7 +222,7 @@ class HyperOsStatusBarHook(
             ) { thisObj, _ ->
                 try {
                     val view = thisObj as? TextView ?: return@hookAfter
-                    if (view !== clockRef?.get()) return@hookAfter
+                    if (!adoptClockIfCurrent(view)) return@hookAfter
                     syncTintFromClock(view)
                 } catch (_: Throwable) {
                 }
@@ -487,12 +495,9 @@ class HyperOsStatusBarHook(
             val insertIndex = if (clockIndex >= 0) clockIndex + 1 else 0
             leftContainer.addView(lyricView, insertIndex, lp)
 
-            leftContainer.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
-                if ((right - left) != (oldRight - oldLeft)) {
-                    refreshSafeWidth()
-                    if (islandShowing) recalculateIslandAvoidance()
-                }
-            }
+            systemIconAreaRef = findViewByName(statusBar, "system_icon_area")?.let { WeakReference(it) }
+            cutoutSpaceRef = findViewByName(statusBar, "cutout_space_view")?.let { WeakReference(it) }
+            watchWidthLayout(lyricView)
 
             notifArea?.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
                 if (lyricViewRef?.get()?.visibility == View.VISIBLE &&
@@ -514,6 +519,7 @@ class HyperOsStatusBarHook(
             statusBarBound = true
 
             syncTintFromClock(clock)
+            installTintReconciler(statusBar)
             bindLiveIslandController(statusBar)
             onStatusBarAttached?.invoke(statusBar)
             refreshSafeWidth()
@@ -788,29 +794,141 @@ class HyperOsStatusBarHook(
         }
     }
 
-    private fun refreshSafeWidth() {
-        try {
-            val leftContainer = leftContainerRef?.get() ?: return
-            val lyricView = lyricViewRef?.get() ?: return
-            val density = leftContainer.resources.displayMetrics.density
-            val lpWidth = leftContainer.layoutParams?.width ?: 0
-            val measuredW = leftContainer.width
-            val rawW = when {
-                lpWidth > 0 -> lpWidth
-                measuredW > 0 -> measuredW
-                else -> (leftContainer.resources.displayMetrics.widthPixels * 0.44f).roundToInt()
+    private fun watchWidthLayout(lyric: View) {
+        val refresh = Runnable {
+            if (!lyric.isAttachedToWindow || lyricViewRef?.get() !== lyric) return@Runnable
+            val previous = widthDebugInfo
+            refreshSafeWidth()
+            if (islandShowing) {
+                val wasTooTight = islandTooTight
+                recalculateIslandAvoidance()
+                if (wasTooTight != islandTooTight && lyricWantsVisible) applyVisibilityImmediate(animate = false)
+                updateWidthDebugInfo()
             }
-            val marginReserve = (10 * density).roundToInt()
-            val coexistReservePx = if (!config.hideNotificationIcons) {
-                val gridW = notifGridWidthProvider?.invoke() ?: 0
-                if (gridW > 0) gridW + (6f * density).roundToInt() else 0
-            } else {
-                0
-            }
-            val safeW = (rawW - marginReserve - coexistReservePx).coerceAtLeast((52 * density).roundToInt())
-            lyricView.setAvailableSafeWidthPx(safeW)
-        } catch (_: Throwable) {
+            if (previous != widthDebugInfo) onStatusChanged()
         }
+        val layoutListener = ViewTreeObserver.OnGlobalLayoutListener {
+            if (lyricViewRef?.get() === lyric && (lyricWantsVisible || lyric.visibility == View.VISIBLE)) {
+                mainHandler.removeCallbacks(refresh)
+                mainHandler.post(refresh)
+            }
+        }
+        val attachListener = object : View.OnAttachStateChangeListener {
+            private var observer: ViewTreeObserver? = null
+
+            override fun onViewAttachedToWindow(v: View) {
+                v.viewTreeObserver.also { observer = it }.addOnGlobalLayoutListener(layoutListener)
+            }
+
+            override fun onViewDetachedFromWindow(v: View) {
+                (observer?.takeIf { it.isAlive } ?: v.viewTreeObserver).removeOnGlobalLayoutListener(layoutListener)
+                observer = null
+                mainHandler.removeCallbacks(refresh)
+            }
+        }
+        lyric.addOnAttachStateChangeListener(attachListener)
+        if (lyric.isAttachedToWindow) attachListener.onViewAttachedToWindow(lyric)
+    }
+
+    private fun refreshSafeWidth() {
+        val container = leftContainerRef?.get() ?: return
+        val lyric = lyricViewRef?.get() ?: return
+        val parent = container.parent as? ViewGroup ?: return
+        val metrics = container.resources.displayMetrics
+        val density = metrics.density
+        val lp = container.layoutParams as? LinearLayout.LayoutParams
+        val rtl = parent.layoutDirection == View.LAYOUT_DIRECTION_RTL
+        val parentLaidOut = parent.isLaidOut && parent.width > 0
+        val containerStart = if (!parentLaidOut || !container.isLaidOut) {
+            parent.paddingStart + (lp?.marginStart ?: 0)
+        } else if (rtl) parent.width - container.right else container.left
+        val lyricLp = lyric.layoutParams as? ViewGroup.MarginLayoutParams
+        var leadingSpace = container.paddingStart + (lyricLp?.marginStart ?: 0)
+        for (i in 0 until container.indexOfChild(lyric)) {
+            val child = container.getChildAt(i)
+            if (child.visibility == View.GONE || (config.hideClock && child === clockRef?.get())) continue
+            val childLp = child.layoutParams as? ViewGroup.MarginLayoutParams
+            leadingSpace += child.measuredWidth + (childLp?.marginStart ?: 0) + (childLp?.marginEnd ?: 0)
+        }
+
+        // Use the physical inset for wrap layouts: a sibling spacer's position can itself follow the lyric.
+        val cutoutStart = if (parentLaidOut) {
+            val spacer = cutoutSpaceRef?.get()?.takeIf {
+                it.parent === parent && it.visibility == View.VISIBLE && it.width > 0 && it.isLaidOut &&
+                    lp != null && (lp.width > 0 || (lp.width == 0 && lp.weight > 0f))
+            }
+            if (spacer != null) {
+                if (rtl) parent.width - spacer.right else spacer.left
+            } else {
+                parent.getLocationInWindow(widthLocation)
+                val parentX = widthLocation[0]
+                val parentY = widthLocation[1]
+                parent.rootWindowInsets?.displayCutout?.boundingRects?.asSequence()
+                    ?.filter { it.top < parentY + parent.height && it.bottom > parentY }
+                    ?.filter { if (rtl) parent.width - (it.left - parentX) > containerStart else it.right - parentX > containerStart }
+                    ?.map { if (rtl) parent.width - (it.right - parentX) else it.left - parentX }
+                    ?.minOrNull()
+            }
+        } else null
+        val iconStart = if (parentLaidOut) {
+            systemIconAreaRef?.get()?.let { firstSystemIconStart(it, parent, rtl) }
+        } else null
+        val gridW = if (!config.hideNotificationIcons) notifGridWidthProvider?.invoke() ?: 0 else 0
+        val result = resolveLyricWidthBudget(
+            layoutWidth = lp?.width ?: ViewGroup.LayoutParams.WRAP_CONTENT,
+            weight = lp?.weight ?: 0f,
+            allocatedWidth = container.width.takeIf { parentLaidOut && container.isLaidOut && it > 0 },
+            containerStart = containerStart,
+            parentEnd = (if (parentLaidOut) parent.width else metrics.widthPixels) - parent.paddingEnd,
+            estimatedWidth = ((if (parentLaidOut) parent.width else metrics.widthPixels) * 0.44f).roundToInt(),
+            cutoutStart = cutoutStart,
+            iconStart = iconStart,
+            reservedWidth = leadingSpace + container.paddingEnd + (lyricLp?.marginEnd ?: 0) +
+                (6 * density).roundToInt() + (if (gridW > 0) gridW + (6 * density).roundToInt() else 0),
+        )
+        lastSafeWidthSource = result.source
+        lyric.setAvailableSafeWidthPx(result.pixels)
+        updateWidthDebugInfo()
+    }
+
+    // system_icon_area is MATCH_PARENT on this SystemUI. Its own start follows the lyric;
+    // use the position of its on-screen icons, not the start or total width of the wrapper.
+    private fun firstSystemIconStart(root: View, parent: ViewGroup, rtl: Boolean): Int? {
+        parent.getLocationInWindow(widthLocation)
+        val parentX = widthLocation[0]
+        var first: Int? = null
+        fun visit(view: View) {
+            if (!view.isLaidOut || view.visibility != View.VISIBLE || view.alpha <= 0.01f || view.width <= 0) return
+            if (view is ViewGroup && view.childCount > 0) {
+                for (i in 0 until view.childCount) visit(view.getChildAt(i))
+                return
+            }
+            if (view === root) return
+            view.getLocationInWindow(widthLocation)
+            val x = widthLocation[0] - parentX
+            val start = if (rtl) parent.width - x - view.width else x
+            first = minOf(first ?: start, start)
+        }
+        visit(root)
+        return first
+    }
+
+    private fun updateWidthDebugInfo() {
+        val lyric = lyricViewRef?.get() ?: return
+        val container = leftContainerRef?.get() ?: return
+        val density = lyric.resources.displayMetrics.density
+        fun dp(px: Int) = if (px == Int.MAX_VALUE) "∞" else "${(px / density).roundToInt()}dp"
+        val lp = container.layoutParams as? LinearLayout.LayoutParams
+        val lpTag = when (lp?.width) {
+            -2 -> "wrap"
+            -1 -> "match"
+            0 -> "0/weight=${lp.weight}"
+            else -> lp?.width?.let { dp(it) } ?: "?"
+        }
+        widthDebugInfo = "设定${config.maxWidthDp}dp · 安全${dp(lyric.debugSafeWidthPx)}（${lastSafeWidthSource.label}）" +
+            " · 岛限${if (lyric.debugIslandActive) dp(lyric.debugIslandMaxPx) else "无"}" +
+            " · 父级${dp(lyric.debugParentWidthPx)} · 实际${if (lyric.visibility == View.VISIBLE) dp(lyric.width) else "未显示"}" +
+            " · 容器${dp(container.width)} / $lpTag"
     }
 
     fun refreshCoexistenceLayout() {
@@ -898,7 +1016,11 @@ class HyperOsStatusBarHook(
                 if (effectiveIntensity > 0f) lightColor else darkColor
             }
 
-            val finalColor = resolvedColor.takeIf { it != 0 } ?: clockView.currentTextColor
+            // Prefer the colour the status bar visibly draws right now (theme-proof); fall back to the
+            // replica of MiuiClock's own light/dark selection when no reference text is on screen.
+            val finalColor = sampleVisibleSystemTextColor()
+                ?: resolvedColor.takeIf { it != 0 }
+                ?: clockView.currentTextColor
             applyTintColor(finalColor)
         } catch (_: Throwable) {
             val fallback = clockView.currentTextColor
@@ -911,6 +1033,87 @@ class HyperOsStatusBarHook(
         lastAppliedTint = color
         lyricViewRef?.get()?.setTintColor(color)
         onTintUpdated?.invoke(color)
+    }
+
+    /**
+     * Theme-proof clock tracking. A theme can re-inflate the status bar (new MiuiClock instance) or
+     * recolor the clock without going through the MiuiClock.onDarkChanged path we hook. Accept the
+     * callback if the view is the clock of the currently captured status bar, and re-bind clockRef.
+     */
+    private fun adoptClockIfCurrent(view: TextView): Boolean {
+        if (view === clockRef?.get()) return true
+        val sb = capturedStatusBarRef?.get() ?: return false
+        val clockId = view.resources.getIdentifier("clock", "id", "com.android.systemui")
+        if (clockId == 0 || view.id != clockId || !view.isAttachedToWindow) return false
+        if (sb.findViewById<View>(clockId) !== view) return false
+        clockRef = WeakReference(view)
+        return true
+    }
+
+    private var lastTintReconcileMs: Long = 0L
+    private var tintPreDrawListener: ViewTreeObserver.OnPreDrawListener? = null
+    private var tintPreDrawOwner: WeakReference<ViewTreeObserver>? = null
+
+    /**
+     * Safety net: whenever the status bar draws, compare the colour the clock actually shows with
+     * what the lyric uses. If the system recolored the clock through any path we did not hook
+     * (theme engine, config change), follow it. Throttled to ~4 Hz, cost is two int reads.
+     */
+    private fun installTintReconciler(statusBar: ViewGroup) {
+        try {
+            tintPreDrawOwner?.get()?.let { old ->
+                tintPreDrawListener?.let { l -> if (old.isAlive) old.removeOnPreDrawListener(l) }
+            }
+            val listener = ViewTreeObserver.OnPreDrawListener {
+                reconcileTintWithClock()
+                true
+            }
+            val vto = statusBar.viewTreeObserver
+            vto.addOnPreDrawListener(listener)
+            tintPreDrawListener = listener
+            tintPreDrawOwner = WeakReference(vto)
+        } catch (t: Throwable) {
+            recordError("installTintReconciler", t)
+        }
+    }
+
+    private fun reconcileTintWithClock() {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastTintReconcileMs < 250L) return
+        lastTintReconcileMs = now
+        try {
+            val lyric = lyricViewRef?.get() ?: return
+            if (lyric.visibility != View.VISIBLE) return
+            val shown = sampleVisibleSystemTextColor() ?: return
+            if (shown != lastAppliedTint) {
+                HookBridge.log("tint reconcile: applied=${Integer.toHexString(lastAppliedTint)} -> visible=${Integer.toHexString(shown)}")
+                applyTintColor(shown)
+            }
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Ground truth of "what colour does the status bar currently draw its text in": the text colour of a
+     * visible TextView in the system icon area (network speed, battery %, carrier...). Themes can
+     * swap/override the light/dark colour fields we read from MiuiClock (symptom: lyric colour is
+     * inverted), but whatever they do, these views end up in the colour the user actually sees.
+     */
+    private fun sampleVisibleSystemTextColor(): Int? {
+        val root = systemIconAreaRef?.get()?.takeIf { it.isAttachedToWindow } as? ViewGroup ?: return null
+        var budget = 300
+        val stack = ArrayDeque<View>()
+        stack.addLast(root)
+        while (stack.isNotEmpty() && budget-- > 0) {
+            val v = stack.removeFirst()
+            if (v !== root && (v.visibility != View.VISIBLE || v.alpha < 0.5f)) continue
+            if (v is TextView && v.text?.isNotBlank() == true && v.width > 0 && v.height > 0) {
+                val c = v.currentTextColor
+                if (Color.alpha(c) >= 0x80) return c or 0xFF000000.toInt()
+            }
+            if (v is ViewGroup) for (i in 0 until v.childCount) stack.addLast(v.getChildAt(i))
+        }
+        return null
     }
 
     fun updateConfig(newConfig: LyricConfig) {
@@ -930,6 +1133,7 @@ class HyperOsStatusBarHook(
                     restoreNativeMusicIslandIfCached()
                 }
 
+                refreshSafeWidth()
                 recalculateIslandAvoidance()
                 if (lyricWantsVisible || lv?.visibility == View.VISIBLE) {
                     applyVisibilityImmediate(animate = false)
@@ -978,6 +1182,7 @@ class HyperOsStatusBarHook(
                 lyricWantsVisible = visible
                 if (visible) {
                     clockRef?.get()?.let { syncTintFromClock(it) }
+                    refreshSafeWidth()
                     recalculateIslandAvoidance()
                 }
                 applyVisibilityImmediate(animate = config.animateClockSwitch)

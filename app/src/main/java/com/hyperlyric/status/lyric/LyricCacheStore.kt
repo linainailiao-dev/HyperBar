@@ -31,6 +31,13 @@ class LyricCacheStore(context: Context) {
         }
     }
 
+    fun remove(trackKey: String) {
+        try {
+            fileForKey(trackKey).delete()
+        } catch (_: Throwable) {
+        }
+    }
+
     fun count(): Int = cacheDir.listFiles { f -> f.isFile && f.name.endsWith(".json") }?.size ?: 0
 
     fun clearAll() {
