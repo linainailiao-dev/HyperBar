@@ -26,12 +26,26 @@ class ConfigRepository private constructor(private val appContext: Context) {
     private val _themeFlow = MutableStateFlow(readThemeFromDisk())
     val themeFlow: StateFlow<AppThemeConfig> = _themeFlow.asStateFlow()
 
+    private val _autoCheckUpdateFlow = MutableStateFlow(prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true))
+    val autoCheckUpdateFlow: StateFlow<Boolean> = _autoCheckUpdateFlow.asStateFlow()
+
     fun getThemeConfig(): AppThemeConfig = _themeFlow.value
 
     fun updateThemeConfig(transform: (AppThemeConfig) -> AppThemeConfig) {
         val updated = transform(_themeFlow.value)
         _themeFlow.value = updated
         prefs.edit().putString(KEY_THEME, updated.toJson()).apply()
+    }
+
+    fun setAutoCheckUpdate(enabled: Boolean) {
+        _autoCheckUpdateFlow.value = enabled
+        prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATE, enabled).apply()
+    }
+
+    fun getIgnoredUpdateVersion(): String = prefs.getString(KEY_IGNORED_UPDATE_VERSION, "").orEmpty()
+
+    fun setIgnoredUpdateVersion(version: String) {
+        prefs.edit().putString(KEY_IGNORED_UPDATE_VERSION, version).apply()
     }
 
     fun getConfig(): LyricConfig = _configFlow.value
@@ -124,6 +138,8 @@ class ConfigRepository private constructor(private val appContext: Context) {
         private const val KEY_CONFIG = "lyric_config_json"
         private const val KEY_STATUS = "systemui_status_json"
         private const val KEY_THEME = "app_theme_config_json"
+        private const val KEY_AUTO_CHECK_UPDATE = "auto_check_github_update"
+        private const val KEY_IGNORED_UPDATE_VERSION = "ignored_update_version"
 
         @Volatile
         private var instance: ConfigRepository? = null

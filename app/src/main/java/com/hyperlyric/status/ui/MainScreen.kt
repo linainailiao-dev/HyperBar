@@ -1,10 +1,13 @@
 package com.hyperlyric.status.ui
 
+import android.content.Intent
 import android.graphics.Color as AndroidColor
+import android.net.Uri
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -21,13 +24,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
@@ -40,10 +46,12 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -66,6 +74,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -75,6 +84,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -91,16 +101,23 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.hyperlyric.status.BuildConfig
 import com.hyperlyric.status.ModuleStatus
 import com.hyperlyric.status.data.ConfigRepository
 import com.hyperlyric.status.data.DemoTracks
+import com.hyperlyric.status.data.ReleaseUpdateInfo
+import com.hyperlyric.status.data.UpdateCheckResult
+import com.hyperlyric.status.data.UpdateChecker
 import com.hyperlyric.status.lyric.LyricRepository
 import com.hyperlyric.status.model.AnimationMode
 import com.hyperlyric.status.model.IslandAvoidanceMode
+import com.hyperlyric.status.model.LeftIslandClickAction
+import com.hyperlyric.status.model.LeftIslandStyle
 import com.hyperlyric.status.model.LyricConfig
 import com.hyperlyric.status.model.SystemUiStatus
 import com.hyperlyric.status.ui.view.BilingualLyricView
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 private enum class RootTab(val label: String) {
@@ -123,12 +140,81 @@ private enum class PreviewWallpaper(val label: String, val darkText: Boolean) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(configRepository: ConfigRepository) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val config by configRepository.configFlow.collectAsStateWithLifecycle()
     val status by configRepository.statusFlow.collectAsStateWithLifecycle()
     val themeConfig by configRepository.themeFlow.collectAsStateWithLifecycle()
+    val autoCheckUpdate by configRepository.autoCheckUpdateFlow.collectAsStateWithLifecycle()
+
     var selectedTab by remember { mutableStateOf(RootTab.HOME) }
     var detailPage by remember { mutableStateOf(DetailPage.NONE) }
     var isTestingRealStatusBar by remember { mutableStateOf(false) }
+
+    // GitHub update check state
+    var pendingUpdateDialog by remember { mutableStateOf<ReleaseUpdateInfo?>(null) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var updateStatusMessage by remember { mutableStateOf("当前版本 v${BuildConfig.VERSION_NAME} · 点击检测 GitHub 最新版") }
+
+    fun triggerUpdateCheck(manual: Boolean) {
+        if (isCheckingUpdate) return
+        scope.launch {
+            isCheckingUpdate = true
+            if (manual) updateStatusMessage = "正在连接 GitHub 检测新版本..."
+            when (val res = UpdateChecker.checkLatestRelease(BuildConfig.VERSION_NAME)) {
+                is UpdateCheckResult.UpdateAvailable -> {
+                    val info = res.info
+                    updateStatusMessage = "发现新版本 v${info.versionName}（当前 v${BuildConfig.VERSION_NAME}）"
+                    val ignored = configRepository.getIgnoredUpdateVersion()
+                    if (manual || ignored != info.versionName) {
+                        pendingUpdateDialog = info
+                    }
+                }
+                is UpdateCheckResult.UpToDate -> {
+                    updateStatusMessage = "已是最新版本（v${res.currentVersion}）"
+                }
+                is UpdateCheckResult.Error -> {
+                    if (manual) {
+                        updateStatusMessage = "检测失败：${res.message}"
+                    }
+                }
+            }
+            isCheckingUpdate = false
+        }
+    }
+
+    // Silent background GitHub release check once on app startup
+    LaunchedEffect(Unit) {
+        if (autoCheckUpdate) {
+            delay(500L)
+            triggerUpdateCheck(manual = false)
+        }
+    }
+
+    pendingUpdateDialog?.let { info ->
+        UpdateAvailableDialog(
+            info = info,
+            onDownloadApk = {
+                try {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.apkDownloadUrl)))
+                } catch (_: Throwable) {
+                }
+                pendingUpdateDialog = null
+            },
+            onOpenReleasePage = {
+                try {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(info.releasePageUrl)))
+                } catch (_: Throwable) {
+                }
+                pendingUpdateDialog = null
+            },
+            onIgnoreVersion = {
+                configRepository.setIgnoredUpdateVersion(info.versionName)
+                pendingUpdateDialog = null
+            },
+            onDismiss = { pendingUpdateDialog = null }
+        )
+    }
 
     BackHandler(enabled = detailPage != DetailPage.NONE || selectedTab != RootTab.HOME) {
         if (detailPage != DetailPage.NONE) {
@@ -238,6 +324,10 @@ fun MainScreen(configRepository: ConfigRepository) {
 
                     RootTab.SETTINGS -> SettingsScreen(
                         themeConfig = themeConfig,
+                        autoCheckUpdate = autoCheckUpdate,
+                        isCheckingUpdate = isCheckingUpdate,
+                        updateStatusMessage = updateStatusMessage,
+                        onCheckUpdateClick = { triggerUpdateCheck(manual = true) },
                         configRepository = configRepository,
                         contentPadding = innerPadding
                     )
@@ -341,6 +431,13 @@ private fun HomeHubContent(
                             HookBadge("通知歌词", status.notifHooked)
                             HookBadge("MediaSession", status.mediaHooked)
                         }
+                        if (status.frameworkInfo.isNotBlank()) {
+                            Text(
+                                text = "运行框架：${status.frameworkInfo}",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = onStatusContainer.copy(alpha = 0.92f)
+                            )
+                        }
                         if (status.islandDebugInfo.isNotBlank()) {
                             Text(
                                 text = "超级岛实时状态：${status.islandDebugInfo}",
@@ -376,7 +473,9 @@ private fun HomeHubContent(
                         accentColor = MaterialTheme.colorScheme.primary,
                         enabled = config.enabled,
                         liveHint = if (config.enabled) {
-                            status.currentTrackTitle.ifBlank { status.activeSource.ifBlank { "待机中" } }
+                            status.currentTrackTitle.ifBlank {
+                                if (config.leftIsland.enabled) "左置超级岛模式" else status.activeSource.ifBlank { "待机中" }
+                            }
                         } else {
                             "已关闭"
                         },
@@ -756,6 +855,130 @@ private fun LyricSettingsScreen(
                 )
             }
 
+            // 2.5 Left Super Island Lyric Capsule Mode (超级岛联动)
+            item {
+                val li = config.leftIsland
+                SectionCard(title = "左置超级岛歌词模式", badge = "超级岛联动") {
+                    ConfigSwitchRow(
+                        title = "开启左置超级岛歌词胶囊",
+                        subtitle = "在左侧时钟位呈现 HyperOS 4 超级岛黑底胶囊，内部跑双语逐字歌词，默认点击打开音乐 App",
+                        checked = li.enabled,
+                        onCheckedChange = { enabled ->
+                            configRepository.updateConfig { it.copy(leftIsland = it.leftIsland.copy(enabled = enabled)) }
+                        }
+                    )
+                    AnimatedVisibility(visible = li.enabled) {
+                        Column(modifier = Modifier.padding(top = 8.dp)) {
+                            HorizontalDivider(
+                                modifier = Modifier.padding(bottom = 10.dp),
+                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                            )
+                            Text(
+                                text = "胶囊外观风格",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                LeftIslandStyle.entries.forEach { st ->
+                                    FilterChip(
+                                        selected = li.style == st,
+                                        onClick = {
+                                            configRepository.updateConfig {
+                                                it.copy(leftIsland = it.leftIsland.copy(style = st))
+                                            }
+                                        },
+                                        label = { Text(st.label, fontSize = 12.sp) }
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = "点击胶囊交互",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                LeftIslandClickAction.entries.forEach { act ->
+                                    FilterChip(
+                                        selected = li.clickAction == act,
+                                        onClick = {
+                                            configRepository.updateConfig {
+                                                it.copy(leftIsland = it.leftIsland.copy(clickAction = act))
+                                            }
+                                        },
+                                        label = { Text(act.label, fontSize = 12.sp) }
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            ConfigSwitchRow(
+                                title = "接管并隐藏居中原生音乐超级岛",
+                                subtitle = "精准隐藏居中重复的音乐岛，外卖 / 计时器 / 打车等其他 App 超级岛照常弹出并自动避让",
+                                checked = li.takeoverNativeMusicIsland,
+                                onCheckedChange = { c ->
+                                    configRepository.updateConfig {
+                                        it.copy(leftIsland = it.leftIsland.copy(takeoverNativeMusicIsland = c))
+                                    }
+                                }
+                            )
+                            ConfigSwitchRow(
+                                title = "胶囊左侧显示实时专辑封面",
+                                subtitle = "自动提取播放器封面缩略图与主题取色（无封面时自动回退应用图标）",
+                                checked = li.showAlbumCover,
+                                onCheckedChange = { c ->
+                                    configRepository.updateConfig {
+                                        it.copy(leftIsland = it.leftIsland.copy(showAlbumCover = c))
+                                    }
+                                }
+                            )
+                            if (li.showAlbumCover) {
+                                ConfigSwitchRow(
+                                    title = "封面使用圆角方形（默认旋转黑胶）",
+                                    subtitle = "开启贴近 HyperOS 4 原生音乐岛封面比例，关闭则播放时慢速旋转",
+                                    checked = li.squareAlbumCover,
+                                    onCheckedChange = { c ->
+                                        configRepository.updateConfig {
+                                            it.copy(leftIsland = it.leftIsland.copy(squareAlbumCover = c))
+                                        }
+                                    }
+                                )
+                            }
+                            ConfigSwitchRow(
+                                title = "胶囊右侧显示音乐声波律动",
+                                subtitle = "4 柱声波随播放律动，暂停定格；其他超级岛弹出挤占空间时优先自动收起保歌词",
+                                checked = li.showAudioWave,
+                                onCheckedChange = { c ->
+                                    configRepository.updateConfig {
+                                        it.copy(leftIsland = it.leftIsland.copy(showAudioWave = c))
+                                    }
+                                }
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            ConfigSliderRow(
+                                label = "超级岛胶囊高度",
+                                valueText = "${li.heightDp.roundToInt()} dp",
+                                value = li.heightDp,
+                                valueRange = 24f..34f,
+                                onValueChange = { v ->
+                                    val snapped = v.roundToInt().toFloat()
+                                    configRepository.updateConfig {
+                                        it.copy(leftIsland = it.leftIsland.copy(heightDp = snapped))
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
             // 3. 12 Animations & Infinite Scroll Controls
             item {
                 SectionCard(title = "切换歌词动画与无限滚动", badge = "12 种原生动效") {
@@ -1100,6 +1323,13 @@ private fun ActivationStatusCard(
                     HookBadge("通知歌词", status.notifHooked)
                     HookBadge("MediaSession", status.mediaHooked)
                 }
+                if (status.frameworkInfo.isNotBlank()) {
+                    Text(
+                        text = "运行框架：${status.frameworkInfo}",
+                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
                 if (status.islandDebugInfo.isNotBlank()) {
                     Text(
                         text = "超级岛实时状态：${status.islandDebugInfo}",
@@ -1278,8 +1508,15 @@ private fun InteractiveStatusBarPreviewCard(
                         }
                     },
                     update = { view ->
+                        val previewAccent = when (songIndex % 3) {
+                            0 -> 0xFFFACC15.toInt()
+                            1 -> 0xFF38BDF8.toInt()
+                            else -> 0xFFFF7B54.toInt()
+                        }
                         view.visibility = if (showLyric) View.VISIBLE else View.GONE
                         view.setTintColor(fgColorInt)
+                        view.setMediaVisuals(null, previewAccent)
+                        view.setPlaybackActive(playing && showLyric)
                         view.setIslandConstraint(active = islandShowing && config.islandAvoidanceMode == IslandAvoidanceMode.SHRINK)
                         view.applyConfig(config)
                         view.setTrackLinesForVerticalMode(track.lines, lineIndex)
@@ -1534,4 +1771,105 @@ internal fun ConfigSwitchRow(
         }
         Md3Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
+}
+
+@Composable
+private fun UpdateAvailableDialog(
+    info: ReleaseUpdateInfo,
+    onDownloadApk: () -> Unit,
+    onOpenReleasePage: () -> Unit,
+    onIgnoreVersion: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sizeText = info.formattedSize()
+    val metaLine = buildString {
+        append("当前 v${BuildConfig.VERSION_NAME}  →  最新 v${info.versionName}")
+        if (sizeText.isNotEmpty()) append(" · $sizeText")
+        if (info.publishedDate.isNotEmpty()) append(" · ${info.publishedDate}")
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Info,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            }
+        },
+        title = {
+            Text(
+                text = "发现新版本 ${info.tagName}",
+                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold)
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        text = metaLine,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 64.dp, max = 240.dp)
+                ) {
+                    Text(
+                        text = info.changelog,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(12.dp)
+                    )
+                }
+
+                Text(
+                    text = "在 GitHub Releases 页面查看详情 ›",
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onOpenReleasePage)
+                        .padding(vertical = 4.dp)
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDownloadApk,
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("立即下载")
+            }
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onIgnoreVersion) {
+                    Text("忽略此版")
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("稍后")
+                }
+            }
+        }
+    )
 }

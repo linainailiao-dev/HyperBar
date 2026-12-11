@@ -48,7 +48,7 @@ class LyricCacheStore(context: Context) {
     }
 
     private fun fileForKey(key: String): File {
-        val versioned = "v5_sync|$key"
+        val versioned = "v7_artist_sync|$key"
         val digest = MessageDigest.getInstance("SHA-256").digest(versioned.toByteArray(Charsets.UTF_8))
         val hex = buildString(digest.size * 2) {
             for (b in digest) append("%02x".format(b))

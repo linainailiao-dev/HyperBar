@@ -67,6 +67,7 @@ data class SystemUiStatus(
     val islandDebugInfo: String = "",
     val notifGridDebugInfo: String = "",
     val syncDebugInfo: String = "",
+    val frameworkInfo: String = "",
     val lastError: String = ""
 ) {
     fun toJson(): String {
@@ -89,6 +90,7 @@ data class SystemUiStatus(
         obj.put("islandDebugInfo", islandDebugInfo)
         obj.put("notifGridDebugInfo", notifGridDebugInfo)
         obj.put("syncDebugInfo", syncDebugInfo)
+        obj.put("frameworkInfo", frameworkInfo)
         obj.put("lastError", lastError)
         return obj.toString()
     }
@@ -117,6 +119,7 @@ data class SystemUiStatus(
                     islandDebugInfo = obj.optString("islandDebugInfo", ""),
                     notifGridDebugInfo = obj.optString("notifGridDebugInfo", ""),
                     syncDebugInfo = obj.optString("syncDebugInfo", ""),
+                    frameworkInfo = obj.optString("frameworkInfo", ""),
                     lastError = obj.optString("lastError", "")
                 )
             } catch (_: Throwable) {

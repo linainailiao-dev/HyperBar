@@ -3,8 +3,6 @@ package com.hyperlyric.status.xposed
 import android.app.Notification
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedHelpers
 
 /**
  * Hooks lightweight MiuiNotificationListener (59 insns / 23 insns) AFTER user unlock
@@ -21,53 +19,45 @@ class NotificationLyricHook(
     @Volatile private var lastLyricSenderPkg: String? = null
 
     fun install() {
-        val cls = try {
-            XposedHelpers.findClass(
-                "com.android.systemui.statusbar.notification.MiuiNotificationListener",
-                classLoader
-            )
-        } catch (_: Throwable) {
-            null
-        } ?: return
+        val cls = HookBridge.findClassOrNull(
+            "com.android.systemui.statusbar.notification.MiuiNotificationListener",
+            classLoader
+        ) ?: return
 
         try {
-            XposedHelpers.findAndHookMethod(
+            val ok1 = HookBridge.hookAfter(
                 cls,
                 "onNotificationPosted",
                 StatusBarNotification::class.java,
-                NotificationListenerService.RankingMap::class.java,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val sbn = param.args[0] as? StatusBarNotification ?: return
-                        handleNotificationPosted(sbn)
-                    }
-                }
-            )
+                NotificationListenerService.RankingMap::class.java
+            ) { _, args ->
+                val sbn = args.getOrNull(0) as? StatusBarNotification ?: return@hookAfter
+                handleNotificationPosted(sbn)
+            }
 
-            XposedHelpers.findAndHookMethod(
+            val ok2 = HookBridge.hookAfter(
                 cls,
                 "onNotificationRemoved",
                 StatusBarNotification::class.java,
                 NotificationListenerService.RankingMap::class.java,
-                Int::class.javaPrimitiveType,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val sbn = param.args[0] as? StatusBarNotification ?: return
-                        if (sbn.packageName == lastLyricSenderPkg) {
-                            val notif = sbn.notification
-                            if (notif != null && (hasStatusBarLyricFlag(notif) || sbn.packageName == activeMediaPackageProvider())) {
-                                lastLyricSenderPkg = null
-                                onLyricCleared(sbn.packageName)
-                            }
-                        }
+                Int::class.javaPrimitiveType!!
+            ) { _, args ->
+                val sbn = args.getOrNull(0) as? StatusBarNotification ?: return@hookAfter
+                if (sbn.packageName == lastLyricSenderPkg) {
+                    val notif = sbn.notification
+                    if (notif != null && (hasStatusBarLyricFlag(notif) || sbn.packageName == activeMediaPackageProvider())) {
+                        lastLyricSenderPkg = null
+                        onLyricCleared(sbn.packageName)
                     }
                 }
-            )
+            }
 
-            hooked = true
-            XposedEntry.log("Stage 2 hooked MiuiNotificationListener for notification lyrics")
+            if (ok1 || ok2) {
+                hooked = true
+                HookBridge.log("Stage 2 hooked MiuiNotificationListener for notification lyrics")
+            }
         } catch (t: Throwable) {
-            XposedEntry.logError("NotificationLyricHook.install", t)
+            HookBridge.logError("NotificationLyricHook.install", t)
         }
     }
 

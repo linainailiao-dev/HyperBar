@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -16,13 +17,13 @@ import com.hyperlyric.status.data.DemoTracks
 import com.hyperlyric.status.lyric.LrcParser
 import com.hyperlyric.status.lyric.LyricMatcher
 import com.hyperlyric.status.model.IpcContract
+import com.hyperlyric.status.model.LeftIslandClickAction
 import com.hyperlyric.status.model.LyricConfig
 import com.hyperlyric.status.model.SystemUiStatus
 import com.hyperlyric.status.model.TimedLyricTrack
 import com.hyperlyric.status.model.TrackMetadata
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedHelpers
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Boot-safe central state machine running inside com.android.systemui.
@@ -37,14 +38,24 @@ import java.util.concurrent.Executors
 object SystemUiLyricCoordinator {
 
     private var mainHandler: Handler? = null
-    private val ioExecutor by lazy {
+    private val statusExecutor by lazy {
         Executors.newSingleThreadExecutor { r ->
-            Thread(r, "HyperLyric-IPC").apply { isDaemon = true }
+            Thread(r, "HyperBar-Status").apply { isDaemon = true }
+        }
+    }
+    private val lyricExecutor by lazy {
+        val idGen = AtomicInteger(1)
+        Executors.newFixedThreadPool(2) { r ->
+            Thread(r, "HyperBar-Lyric-${idGen.getAndIncrement()}").apply { isDaemon = true }
         }
     }
 
     @Volatile private var bootHookInstalled = false
     @Volatile private var stage2Started = false
+    @Volatile private var inFlightTrackKey: String = ""
+    private var exhaustedTrackKey: String = ""
+    private var pendingRetryRunnable: Runnable? = null
+    private var watchdogRunning: Boolean = false
 
     private var hostClassLoader: ClassLoader? = null
     private var appContext: Context? = null
@@ -100,7 +111,39 @@ object SystemUiLyricCoordinator {
     }
 
     /**
-     * Stage 1 entry: called from XposedEntry.handleLoadPackage.
+     * Lightweight standby watchdog (2.2s interval, screen-on only) that reconciles MediaSessions
+     * if Android/HyperOS fails to deliver OnActiveSessionsChangedListener when switching apps.
+     * Automatically pauses itself whenever playback is actively ticking with a loaded track.
+     */
+    private val sessionWatchdogRunnable = object : Runnable {
+        override fun run() {
+            if (!watchdogRunning || !screenInteractive) return
+            try {
+                if (config.enabled && !isTestMode) {
+                    val playing = mediaTracker?.isCurrentlyPlaying() == true
+                    if (!playing || activeTimedTrack == null) {
+                        mediaTracker?.refreshSessions()
+                        val meta = mediaTracker?.getCurrentTrack()
+                        if (meta != null &&
+                            mediaTracker?.isCurrentlyPlaying() == true &&
+                            activeTimedTrack == null &&
+                            config.enableOnlineLookup &&
+                            inFlightTrackKey != meta.stableKey &&
+                            exhaustedTrackKey != meta.stableKey &&
+                            pendingRetryRunnable == null
+                        ) {
+                            requestBilingualLyricAsync(meta, forceRefresh = false, retryAttempt = 0)
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            mainHandler?.postDelayed(this, 2200L)
+        }
+    }
+
+    /**
+     * Stage 1 entry: called from ModernXposedEntry.onPackageReady (or legacy XposedEntry.handleLoadPackage).
      * Does ZERO heavy classloading, ZERO view manipulation, ZERO IPC.
      */
     fun initBootSafe(classLoader: ClassLoader) {
@@ -108,38 +151,31 @@ object SystemUiLyricCoordinator {
         bootHookInstalled = true
         hostClassLoader = classLoader
 
-        val appCls = try {
-            XposedHelpers.findClass(
-                "com.android.systemui.application.impl.SystemUIApplicationImpl",
-                classLoader
-            )
-        } catch (_: Throwable) {
-            try {
-                XposedHelpers.findClass("com.android.systemui.SystemUIApplication", classLoader)
-            } catch (_: Throwable) {
-                null
-            }
-        }
+        val appCls = HookBridge.findClassOrNull(
+            "com.android.systemui.application.impl.SystemUIApplicationImpl",
+            classLoader
+        ) ?: HookBridge.findClassOrNull(
+            "com.android.systemui.SystemUIApplication",
+            classLoader
+        )
 
         if (appCls == null) {
-            XposedEntry.log("SystemUIApplication class not found; aborting safely")
+            HookBridge.log("SystemUIApplication class not found; aborting safely")
             return
         }
 
-        try {
-            XposedHelpers.findAndHookMethod(appCls, "onCreate", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    try {
-                        val app = param.thisObject as? Application ?: return
-                        onSystemUiApplicationCreated(app)
-                    } catch (t: Throwable) {
-                        XposedEntry.logError("onSystemUiApplicationCreated failed", t)
-                    }
-                }
-            })
-            XposedEntry.log("Hooked ${appCls.name}.onCreate (boot-safe entry)")
-        } catch (t: Throwable) {
-            XposedEntry.logError("Failed to hook ${appCls.name}.onCreate", t)
+        val ok = HookBridge.hookAfter(appCls, "onCreate") { thisObj, _ ->
+            try {
+                val app = thisObj as? Application ?: return@hookAfter
+                onSystemUiApplicationCreated(app)
+            } catch (t: Throwable) {
+                HookBridge.logError("onSystemUiApplicationCreated failed", t)
+            }
+        }
+        if (ok) {
+            HookBridge.log("Hooked ${appCls.name}.onCreate (boot-safe entry via ${HookBridge.frameworkInfo})")
+        } else {
+            HookBridge.log("Failed to hook ${appCls.name}.onCreate")
         }
     }
 
@@ -164,6 +200,7 @@ object SystemUiLyricCoordinator {
         sbHook.onTintUpdated = { color -> gridHook.onTintChanged(color) }
         sbHook.onIslandChanged = { showing, rect -> gridHook.onIslandUpdated(showing, rect) }
         sbHook.notifGridWidthProvider = { gridHook.getRenderedWidthPx() }
+        sbHook.onLeftIslandClicked = { handleLeftIslandClicked() }
 
         statusBarHook = sbHook
         notifGridHook = gridHook
@@ -180,11 +217,11 @@ object SystemUiLyricCoordinator {
         if (unlocked) {
             // Already unlocked (e.g. SystemUI restarted after boot or device has no PIN lock):
             // Wait 4s so boot animation / launcher settle completely before installing Stage 2.
-            XposedEntry.log("User already unlocked; scheduling Stage 2 activation in 4000ms")
+            HookBridge.log("User already unlocked; scheduling Stage 2 activation in 4000ms")
             mainHandler?.postDelayed({ activateStage2(ctx, cl) }, 4000L)
         } else {
             // Direct Boot (still booting / at initial lockscreen): do NOTHING until user unlocks!
-            XposedEntry.log("Direct Boot detected; waiting for ACTION_USER_UNLOCKED before Stage 2")
+            HookBridge.log("Direct Boot detected; waiting for ACTION_USER_UNLOCKED before Stage 2")
             val unlockFilter = IntentFilter(Intent.ACTION_USER_UNLOCKED)
             val unlockReceiver = object : BroadcastReceiver() {
                 override fun onReceive(context: Context?, intent: Intent?) {
@@ -192,7 +229,7 @@ object SystemUiLyricCoordinator {
                         ctx.unregisterReceiver(this)
                     } catch (_: Throwable) {
                     }
-                    XposedEntry.log("ACTION_USER_UNLOCKED received; scheduling Stage 2 in 2000ms")
+                    HookBridge.log("ACTION_USER_UNLOCKED received; scheduling Stage 2 in 2000ms")
                     mainHandler?.postDelayed({ activateStage2(ctx, cl) }, 2000L)
                 }
             }
@@ -204,7 +241,7 @@ object SystemUiLyricCoordinator {
                     ctx.registerReceiver(unlockReceiver, unlockFilter)
                 }
             } catch (t: Throwable) {
-                XposedEntry.logError("Failed to register ACTION_USER_UNLOCKED receiver", t)
+                HookBridge.logError("Failed to register ACTION_USER_UNLOCKED receiver", t)
             }
         }
     }
@@ -212,7 +249,7 @@ object SystemUiLyricCoordinator {
     private fun activateStage2(ctx: Context, classLoader: ClassLoader) {
         if (stage2Started) return
         stage2Started = true
-        XposedEntry.log("Activating Stage 2 hooks, MediaSessionTracker, and IPC")
+        HookBridge.log("Activating Stage 2 hooks, MediaSessionTracker, and IPC")
 
         try {
             notifGridHook?.activateAfterUnlock()
@@ -237,6 +274,10 @@ object SystemUiLyricCoordinator {
             val tracker = SystemMediaTracker(
                 context = ctx,
                 listener = object : SystemMediaTracker.Listener {
+                    override fun onSessionSwitched(newPackageName: String) {
+                        handleSessionSwitched(newPackageName)
+                    }
+
                     override fun onTrackChanged(metadata: TrackMetadata) {
                         handleTrackChanged(metadata)
                     }
@@ -263,6 +304,10 @@ object SystemUiLyricCoordinator {
                         onLiveFallbackLyric(packageName, lyricLine, fromNotification = false)
                     }
 
+                    override fun onArtworkChanged(artwork: Bitmap?, accentColor: Int) {
+                        statusBarHook?.updateMediaVisuals(artwork, accentColor)
+                                    }
+
                     override fun onSessionStopped() {
                         handleSessionStopped()
                     }
@@ -270,10 +315,11 @@ object SystemUiLyricCoordinator {
             )
             mediaTracker = tracker
             tracker.start()
+            startSessionWatchdog()
 
             reportStatusAsync()
         } catch (t: Throwable) {
-            XposedEntry.logError("activateStage2 failed", t)
+            HookBridge.logError("activateStage2 failed", t)
         }
     }
 
@@ -317,12 +363,15 @@ object SystemUiLyricCoordinator {
                         IpcContract.ACTION_PING_SYSTEMUI -> reportStatusAsync()
 
                         IpcContract.ACTION_REMATCH_LYRIC -> {
+                            cancelPendingRetry()
+                            exhaustedTrackKey = ""
                             mediaTracker?.refreshSessions()
                             val meta = mediaTracker?.getCurrentTrack()
                             if (meta != null && config.enableOnlineLookup) {
+                                activeTrackKey = meta.stableKey
                                 autoCalibrationOffsetMs = 0L
                                 resetCalibrationState()
-                                requestBilingualLyricAsync(meta, forceRefresh = true)
+                                requestBilingualLyricAsync(meta, forceRefresh = true, retryAttempt = 0)
                             }
                             reportStatusAsync()
                         }
@@ -354,13 +403,16 @@ object SystemUiLyricCoordinator {
 
                         Intent.ACTION_SCREEN_OFF -> {
                             screenInteractive = false
-                            statusBarHook?.setScreenInteractive(false)
+                                        statusBarHook?.setScreenInteractive(false)
                             stopTicker()
+                            stopSessionWatchdog()
                         }
 
                         Intent.ACTION_SCREEN_ON -> {
                             screenInteractive = true
                             statusBarHook?.setScreenInteractive(true)
+                            mediaTracker?.refreshSessions()
+                            startSessionWatchdog()
                             refreshTickerState()
                         }
                     }
@@ -377,13 +429,13 @@ object SystemUiLyricCoordinator {
                 ctx.registerReceiver(receiver, filter)
             }
         } catch (t: Throwable) {
-            XposedEntry.logError("registerBroadcastReceivers", t)
+            HookBridge.logError("registerBroadcastReceivers", t)
         }
     }
 
     private fun loadConfigFromProviderAsync() {
         val ctx = appContext ?: return
-        ioExecutor.execute {
+        statusExecutor.execute {
             try {
                 val res = ctx.contentResolver.call(
                     IpcContract.PROVIDER_URI,
@@ -397,7 +449,7 @@ object SystemUiLyricCoordinator {
                     mainHandler?.post { applyNewConfig(loaded) }
                 }
             } catch (t: Throwable) {
-                XposedEntry.log("Config provider not ready yet (using defaults): ${t.message}")
+                HookBridge.log("Config provider not ready yet (using defaults): ${t.message}")
             }
         }
     }
@@ -426,6 +478,8 @@ object SystemUiLyricCoordinator {
         testLineIndex = -1
         mainHandler?.removeCallbacks(pauseHideRunnable)
         statusBarHook?.updateTrackLines(track.lines, 0)
+        statusBarHook?.updateMediaVisuals(null, 0xFFFFB240.toInt())
+        statusBarHook?.setPlaybackActive(true)
         statusBarHook?.setLyricVisible(true)
         activeSourceLabel = "实时测试演示"
         refreshTickerState()
@@ -439,9 +493,11 @@ object SystemUiLyricCoordinator {
         testTrack = null
         testLineIndex = -1
         if (mediaTracker?.isCurrentlyPlaying() == true && activeTimedTrack != null) {
+            statusBarHook?.setPlaybackActive(true)
             statusBarHook?.updateTrackLines(activeTimedTrack!!.lines, currentTimedLineIndex.coerceAtLeast(0))
             refreshTickerState()
         } else {
+            statusBarHook?.setPlaybackActive(false)
             statusBarHook?.clearLyric()
             activeSourceLabel = "待机"
             stopTicker()
@@ -476,21 +532,76 @@ object SystemUiLyricCoordinator {
         }
     }
 
-    private fun handleTrackChanged(metadata: TrackMetadata) {
+    private fun handleSessionSwitched(newPackageName: String) {
         if (isTestMode) return
-        activeTrackKey = metadata.stableKey
+        cancelPendingRetry()
+        mainHandler?.removeCallbacks(pauseHideRunnable)
         activeTimedTrack = null
+        activeTrackKey = ""
+        inFlightTrackKey = ""
+        exhaustedTrackKey = ""
         currentTimedLineIndex = -1
         autoCalibrationOffsetMs = 0L
         resetCalibrationState()
         liveFallbackMain = ""
         liveFallbackSub = ""
-        statusBarHook?.updateTrackLines(emptyList(), 0)
-
-        if (config.enableOnlineLookup && metadata.title.isNotBlank()) {
-            requestBilingualLyricAsync(metadata, forceRefresh = false)
+        liveFallbackSource = ""
+        displayedMain = ""
+        displayedSub = ""
+        stopTicker()
+        if (!isExternalActive()) {
+            statusBarHook?.clearLyric()
+            activeSourceLabel = "切换播放器"
         }
         reportStatusAsync()
+    }
+
+    private fun handleTrackChanged(metadata: TrackMetadata) {
+        if (isTestMode) return
+        val prevKey = activeTrackKey
+        val sameSongDurationResolved = prevKey.isNotEmpty() &&
+            prevKey.startsWith("${metadata.packageName}|${metadata.title.trim().lowercase()}|${metadata.artist.trim().lowercase()}|0")
+
+        cancelPendingRetry()
+        mainHandler?.removeCallbacks(pauseHideRunnable)
+        activeTrackKey = metadata.stableKey
+        exhaustedTrackKey = ""
+        if (!sameSongDurationResolved) {
+            activeTimedTrack = null
+            currentTimedLineIndex = -1
+            autoCalibrationOffsetMs = 0L
+            resetCalibrationState()
+            liveFallbackMain = ""
+            liveFallbackSub = ""
+            displayedMain = ""
+            displayedSub = ""
+            statusBarHook?.updateTrackLines(emptyList(), 0)
+            if (!isExternalActive()) {
+                statusBarHook?.clearLyric()
+            }
+        }
+
+        if (config.enableOnlineLookup && metadata.title.isNotBlank()) {
+            requestBilingualLyricAsync(metadata, forceRefresh = false, retryAttempt = 0)
+        }
+        reportStatusAsync()
+    }
+
+    private fun cancelPendingRetry() {
+        pendingRetryRunnable?.let { mainHandler?.removeCallbacks(it) }
+        pendingRetryRunnable = null
+    }
+
+    private fun startSessionWatchdog() {
+        if (!watchdogRunning && screenInteractive) {
+            watchdogRunning = true
+            mainHandler?.postDelayed(sessionWatchdogRunnable, 2200L)
+        }
+    }
+
+    private fun stopSessionWatchdog() {
+        watchdogRunning = false
+        mainHandler?.removeCallbacks(sessionWatchdogRunnable)
     }
 
     private fun resetCalibrationState() {
@@ -499,10 +610,16 @@ object SystemUiLyricCoordinator {
         pendingCalibElapsedMs = 0L
     }
 
-    private fun requestBilingualLyricAsync(metadata: TrackMetadata, forceRefresh: Boolean = false) {
+    private fun requestBilingualLyricAsync(
+        metadata: TrackMetadata,
+        forceRefresh: Boolean = false,
+        retryAttempt: Int = 0
+    ) {
         val ctx = appContext ?: return
         val requestedKey = metadata.stableKey
-        ioExecutor.execute {
+        inFlightTrackKey = requestedKey
+        lyricExecutor.execute {
+            var delivered = false
             try {
                 val extras = Bundle().apply {
                     putString(IpcContract.KEY_TITLE, metadata.title)
@@ -521,25 +638,55 @@ object SystemUiLyricCoordinator {
                 val lyricJson = res?.getString(IpcContract.KEY_LYRIC_JSON)
                 val track = TimedLyricTrack.fromJson(lyricJson)
                 if (track != null) {
+                    delivered = true
                     mainHandler?.post {
+                        if (inFlightTrackKey == requestedKey) inFlightTrackKey = ""
                         if (activeTrackKey == requestedKey) {
+                            cancelPendingRetry()
                             applyTimedTrack(track)
                         }
                     }
                 }
             } catch (t: Throwable) {
-                XposedEntry.log("Bilingual lyric fetch skipped/failed: ${t.message}")
+                HookBridge.log("Bilingual lyric fetch skipped/failed (attempt=$retryAttempt): ${t.message}")
+            }
+
+            if (!delivered) {
+                mainHandler?.post {
+                    if (inFlightTrackKey == requestedKey) inFlightTrackKey = ""
+                    if (activeTrackKey == requestedKey && activeTimedTrack == null && retryAttempt < 2) {
+                        val delayMs = if (retryAttempt == 0) 1800L else 4000L
+                        cancelPendingRetry()
+                        val retryTask = Runnable {
+                            pendingRetryRunnable = null
+                            if (activeTrackKey == requestedKey && activeTimedTrack == null && config.enableOnlineLookup) {
+                                requestBilingualLyricAsync(
+                                    metadata = metadata,
+                                    forceRefresh = true,
+                                    retryAttempt = retryAttempt + 1
+                                )
+                            }
+                        }
+                        pendingRetryRunnable = retryTask
+                        mainHandler?.postDelayed(retryTask, delayMs)
+                    } else if (activeTrackKey == requestedKey && activeTimedTrack == null) {
+                        exhaustedTrackKey = requestedKey
+                    }
+                }
             }
         }
     }
 
     private fun applyTimedTrack(track: TimedLyricTrack) {
+        exhaustedTrackKey = ""
         activeTimedTrack = track
         currentTimedLineIndex = -1
         autoCalibrationOffsetMs = 0L
         resetCalibrationState()
         statusBarHook?.updateTrackLines(track.lines, 0)
-        if (!isTestMode && mediaTracker?.isCurrentlyPlaying() == true) {
+        val playingNow = mediaTracker?.refreshPlaybackStateNow() == true || mediaTracker?.isCurrentlyPlaying() == true
+        if (!isTestMode && playingNow) {
+            mainHandler?.removeCallbacks(pauseHideRunnable)
             refreshTickerState()
             onTick()
         }
@@ -548,12 +695,20 @@ object SystemUiLyricCoordinator {
 
     private fun handlePlaybackStateChanged(isPlaying: Boolean) {
         if (isTestMode) return
+        statusBarHook?.setPlaybackActive(isPlaying)
         if (isPlaying) {
             mainHandler?.removeCallbacks(pauseHideRunnable)
             if (activeTimedTrack != null || liveFallbackMain.isNotBlank() || isExternalActive()) {
                 statusBarHook?.setLyricVisible(true)
+            } else if (config.enableOnlineLookup) {
+                val meta = mediaTracker?.getCurrentTrack()
+                if (meta != null && inFlightTrackKey != meta.stableKey && exhaustedTrackKey != meta.stableKey) {
+                    activeTrackKey = meta.stableKey
+                    requestBilingualLyricAsync(meta, forceRefresh = false, retryAttempt = 0)
+                }
             }
             refreshTickerState()
+            if (activeTimedTrack != null) onTick()
         } else {
             stopTicker()
             mainHandler?.removeCallbacks(pauseHideRunnable)
@@ -563,12 +718,17 @@ object SystemUiLyricCoordinator {
 
     private fun handleSessionStopped() {
         if (isTestMode) return
+        cancelPendingRetry()
         activeTimedTrack = null
         activeTrackKey = ""
+        inFlightTrackKey = ""
+        exhaustedTrackKey = ""
         currentTimedLineIndex = -1
         liveFallbackMain = ""
         liveFallbackSub = ""
         stopTicker()
+        statusBarHook?.setPlaybackActive(false)
+        statusBarHook?.updateMediaVisuals(null, 0xFFFFB240.toInt())
         if (!isExternalActive()) {
             statusBarHook?.clearLyric()
             activeSourceLabel = "待机"
@@ -609,7 +769,7 @@ object SystemUiLyricCoordinator {
                         pendingCalibDeltaMs = null
                         if (kotlin.math.abs(consensus - autoCalibrationOffsetMs) >= 220L) {
                             autoCalibrationOffsetMs = consensus
-                            XposedEntry.log("2-line consensus calibration applied: ${consensus}ms via $sourceName")
+                            HookBridge.log("2-line consensus calibration applied: ${consensus}ms via $sourceName")
                             onTick()
                             reportStatusAsync()
                         }
@@ -721,6 +881,22 @@ object SystemUiLyricCoordinator {
         statusBarHook?.updateLyricContent(main, sub, durationMs, animate, lineIndex, isTimed)
     }
 
+    private fun handleLeftIslandClicked() {
+        val ctx = appContext ?: return
+        when (config.leftIsland.clickAction) {
+            LeftIslandClickAction.OPEN_CONTROL_CENTER -> {
+                statusBarHook?.openHyperOsControlCenter(ctx)
+            }
+            LeftIslandClickAction.OPEN_MUSIC_APP -> {
+                mediaTracker?.openActiveMusicApp()
+            }
+            LeftIslandClickAction.TOGGLE_PLAY_PAUSE -> {
+                mediaTracker?.togglePlayPause()
+            }
+            LeftIslandClickAction.NONE -> Unit
+        }
+    }
+
     private fun buildSyncDebugInfo(): String {
         val pkg = mediaTracker?.activePackageName.orEmpty()
         val playerLabel = when {
@@ -775,9 +951,10 @@ object SystemUiLyricCoordinator {
             islandDebugInfo = sb?.islandDebugInfo.orEmpty(),
             notifGridDebugInfo = notifGridHook?.debugInfo.orEmpty(),
             syncDebugInfo = buildSyncDebugInfo(),
+            frameworkInfo = HookBridge.frameworkInfo,
             lastError = sb?.lastError.orEmpty()
         )
-        ioExecutor.execute {
+        statusExecutor.execute {
             try {
                 val bundle = Bundle().apply {
                     putString(IpcContract.KEY_STATUS_JSON, status.toJson())

@@ -88,11 +88,11 @@ private val USED_LIBRARIES = listOf(
         url = "https://developer.android.com/jetpack/compose"
     ),
     LibraryCredit(
-        name = "Xposed Bridge API",
-        artifact = "de.robv.android.xposed:api:82",
+        name = "Modern Xposed API (libxposed)",
+        artifact = "io.github.libxposed:api:101.0.1 (+ Legacy API 82 fallback)",
         license = "Apache-2.0",
-        desc = "SystemUI 跨进程方法 Hook 契约接口",
-        url = "https://github.com/rovo89/XposedBridge"
+        desc = "面向 JingMatrix/Vector 与现代 LSPosed 的新一代 Xposed API 101，并保留旧版框架兼容降级",
+        url = "https://github.com/libxposed/api"
     ),
     LibraryCredit(
         name = "OkHttp",
@@ -119,9 +119,9 @@ private val USED_LIBRARIES = listOf(
 
 private val ACKNOWLEDGEMENTS = listOf(
     ThanksEntry(
-        name = "JingMatrix / Vector (LSPosed)",
-        role = "提供面向 Android 17 与 HyperOS 4 的现代 Xposed 运行框架支持",
-        url = "https://github.com/JingMatrix/LSPosed"
+        name = "JingMatrix / Vector & libxposed",
+        role = "提供面向 Android 15–17 与 HyperOS 4 的现代 libxposed API 101+ 运行框架支持",
+        url = "https://github.com/JingMatrix/Vector"
     ),
     ThanksEntry(
         name = "SuperLyric / Lyric_Server 开源生态",
@@ -133,6 +133,11 @@ private val ACKNOWLEDGEMENTS = listOf(
         url = "https://lrclib.net"
     ),
     ThanksEntry(
+        name = "OpenCC (开放中文转换)",
+        role = "提供 Apache-2.0 繁简汉字、港澳台异体字与日文新字体字典，保障繁体歌名与歌词精准匹配",
+        url = "https://github.com/BYVoid/OpenCC"
+    ),
+    ThanksEntry(
         name = "HyperOS 玩机社区与实机测试反馈者",
         role = "感谢每一位反馈开机兼容、超级岛避让、长句对轴与四宫格体验的朋友"
     )
@@ -142,6 +147,10 @@ private val ACKNOWLEDGEMENTS = listOf(
 @Composable
 fun SettingsScreen(
     themeConfig: AppThemeConfig,
+    autoCheckUpdate: Boolean,
+    isCheckingUpdate: Boolean,
+    updateStatusMessage: String,
+    onCheckUpdateClick: () -> Unit,
     configRepository: ConfigRepository,
     contentPadding: PaddingValues
 ) {
@@ -469,9 +478,29 @@ fun SettingsScreen(
             }
         }
 
-        // 5. About HyperBar
+        // 5. About HyperBar & GitHub Update Check
         item {
-            SectionCard(title = "关于 HyperBar", badge = "GPL-3.0") {
+            SectionCard(title = "版本更新与关于", badge = "GPL-3.0") {
+                ConfigSwitchRow(
+                    title = "启动时自动检查 GitHub 更新",
+                    subtitle = "开启后进入 HyperBar 自动检测 GitHub Releases 新版本并弹窗提醒",
+                    checked = autoCheckUpdate,
+                    onCheckedChange = { enabled -> configRepository.setAutoCheckUpdate(enabled) }
+                )
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 6.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                )
+                SettingsActionRow(
+                    icon = Icons.Rounded.Refresh,
+                    title = if (isCheckingUpdate) "正在检查 GitHub 更新..." else "检查 GitHub 新版本",
+                    subtitle = updateStatusMessage,
+                    onClick = onCheckUpdateClick
+                )
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 6.dp),
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
+                )
                 SettingsActionRow(
                     icon = Icons.Rounded.Info,
                     title = "HyperBar v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",

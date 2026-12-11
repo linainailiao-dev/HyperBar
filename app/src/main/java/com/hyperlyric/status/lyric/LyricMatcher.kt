@@ -15,15 +15,15 @@ object LyricMatcher {
 
     private val STRIP_REGEX = Regex("""[\s\p{P}\p{S}·•♪♫]+""")
     private val CREDIT_PREFIX_REGEX = Regex(
-        """^(?:作词|作曲|编曲|制作人|原唱|词|曲|和声|吉他|贝斯|鼓|混音|母带|录音|监制|出品|lyric|lyrics|composed|arranged|produced|vocal)\s*[:：]""",
+        """^(?:作词|作曲|编曲|词曲|制作人|原唱|演唱|主唱|词|曲|和声|吉他|贝斯|鼓|混音|母带|录音|监制|出品|发行|lyric|lyrics|composed|arranged|produced|vocal)\s*[:：]""",
         RegexOption.IGNORE_CASE
     )
 
     fun normalize(text: String): String =
-        STRIP_REGEX.replace(text.lowercase().trim(), "")
+        STRIP_REGEX.replace(ChineseScriptNormalizer.toSimplified(text).lowercase().trim(), "")
 
     fun isCreditLine(text: String): Boolean {
-        val t = text.trim()
+        val t = ChineseScriptNormalizer.toSimplified(text.trim())
         if (t.isEmpty()) return true
         return CREDIT_PREFIX_REGEX.containsMatchIn(t)
     }

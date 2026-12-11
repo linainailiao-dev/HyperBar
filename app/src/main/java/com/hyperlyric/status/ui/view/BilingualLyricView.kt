@@ -4,9 +4,11 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.RenderEffect
 import android.graphics.Shader
@@ -19,7 +21,9 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import com.hyperlyric.status.model.AnimationMode
+import com.hyperlyric.status.model.LeftIslandStyle
 import com.hyperlyric.status.model.LyricConfig
 import com.hyperlyric.status.model.LyricLine
 import kotlin.math.ceil
@@ -37,17 +41,40 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
 
     private var config: LyricConfig = LyricConfig()
     private var tintColor: Int = Color.WHITE
+    private var albumAccentColor: Int = 0xFFFFB240.toInt()
+    private var playbackActive: Boolean = false
     private var baseTypeface: Typeface? = null
     private var availableSafeWidthPx: Int = Int.MAX_VALUE
     private var islandActive: Boolean = false
     private var islandMaxWidthPx: Int = Int.MAX_VALUE
     private var screenInteractive: Boolean = true
+    private var lastGlowShaderW: Int = 0
+    private var lastGlowShaderColor: Int = 0
+    private var lastGlowShaderStyle: LeftIslandStyle? = null
 
     private var currentMain: String = ""
     private var currentSub: String = ""
     private var currentLineDurationMs: Long = 4000L
     private var currentTrackLines: List<LyricLine> = emptyList()
     private var currentLineIndex: Int = 0
+
+    // Horizontal content row: [AlbumCoverThumbView] | [lyricSlot] | [AudioWaveView]
+    private val contentRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        clipChildren = false
+        clipToPadding = false
+    }
+    private val coverThumbView = AlbumCoverThumbView(context).apply {
+        visibility = GONE
+    }
+    private val lyricSlot = FrameLayout(context).apply {
+        clipChildren = true
+        clipToPadding = false
+    }
+    private val audioWaveView = AudioWaveView(context).apply {
+        visibility = GONE
+    }
 
     // Stage for standard / marquee-infinite dual-layer animations
     private val stageContainer = FrameLayout(context).apply {
@@ -63,11 +90,11 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         visibility = GONE
     }
 
-    // Optional frosted glass micro-pill paint
+    // Optional frosted glass micro-pill / Left Super Island capsule paint
     private val pillFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val pillStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        strokeWidth = 1f * density
+        strokeWidth = 0.9f * density
     }
     private val pillRect = RectF()
 
@@ -86,12 +113,34 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
             currentLayer,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL)
         )
-        addView(
+        lyricSlot.addView(
             stageContainer,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         )
-        addView(
+        lyricSlot.addView(
             verticalTicker,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+        )
+
+        val initCoverSize = (20f * density).roundToInt()
+        contentRow.addView(
+            coverThumbView,
+            LinearLayout.LayoutParams(initCoverSize, initCoverSize).apply {
+                marginEnd = (5f * density).roundToInt()
+            }
+        )
+        contentRow.addView(
+            lyricSlot,
+            LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
+        )
+        contentRow.addView(
+            audioWaveView,
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginStart = (4f * density).roundToInt()
+            }
+        )
+        addView(
+            contentRow,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         )
 
@@ -131,18 +180,40 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     fun setTintColor(color: Int) {
         if (tintColor == color) return
         tintColor = color
-        currentLayer.setTintColor(color)
-        outgoingLayer?.setTintColor(color)
-        verticalTicker.setTintColor(color)
+        val effectiveTextTint = effectiveTextTintColor()
+        currentLayer.setTintColor(effectiveTextTint)
+        outgoingLayer?.setTintColor(effectiveTextTint)
+        verticalTicker.setTintColor(effectiveTextTint)
         updatePillPaints()
         invalidate()
+    }
+
+    fun setMediaVisuals(artwork: Bitmap?, accentColor: Int) {
+        albumAccentColor = accentColor
+        coverThumbView.setMediaArtwork(artwork, accentColor)
+        audioWaveView.setAccentColor(accentColor)
+        lastGlowShaderW = 0
+        updatePillPaints()
+        invalidate()
+    }
+
+    fun setPlaybackActive(playing: Boolean) {
+        if (playbackActive == playing) return
+        playbackActive = playing
+        coverThumbView.setPlaying(playing)
+        audioWaveView.setPlaying(playing)
     }
 
     fun setScreenInteractive(interactive: Boolean) {
         screenInteractive = interactive
         currentLayer.setScreenInteractive(interactive)
         verticalTicker.setScreenInteractive(interactive)
+        coverThumbView.setScreenInteractive(interactive)
+        audioWaveView.setScreenInteractive(interactive)
     }
+
+    private fun effectiveTextTintColor(): Int =
+        if (config.leftIsland.enabled) Color.WHITE else tintColor
 
     private var configAppliedOnce: Boolean = false
 
@@ -152,13 +223,35 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         val prevMode = config.animationMode
         config = newConfig
 
-        val padX = if (config.glassPillEnabled) (7f * density).roundToInt() else 0
-        setPadding(padX, (2f * density).roundToInt(), padX, (2f * density).roundToInt())
+        val li = config.leftIsland
+        if (li.enabled) {
+            val coverSizePx = ((li.heightDp - 7.5f).coerceIn(16f, 24f) * density).roundToInt()
+            val coverLp = (coverThumbView.layoutParams as LinearLayout.LayoutParams)
+            if (coverLp.width != coverSizePx || coverLp.height != coverSizePx) {
+                coverLp.width = coverSizePx
+                coverLp.height = coverSizePx
+                coverThumbView.layoutParams = coverLp
+            }
+            coverThumbView.setSquareStyle(li.squareAlbumCover)
+            coverThumbView.visibility = if (li.showAlbumCover) VISIBLE else GONE
+            audioWaveView.visibility = if (li.showAudioWave) VISIBLE else GONE
 
+            val padStart = if (li.showAlbumCover) (4.5f * density).roundToInt() else (9f * density).roundToInt()
+            val padEnd = if (li.showAudioWave) (7f * density).roundToInt() else (9f * density).roundToInt()
+            setPadding(padStart, (2f * density).roundToInt(), padEnd, (2f * density).roundToInt())
+        } else {
+            coverThumbView.visibility = GONE
+            audioWaveView.visibility = GONE
+            val padX = if (config.glassPillEnabled) (7f * density).roundToInt() else 0
+            setPadding(padX, (2f * density).roundToInt(), padX, (2f * density).roundToInt())
+        }
+
+        val textTint = effectiveTextTintColor()
         currentLayer.applyConfig(config, baseTypeface)
-        currentLayer.setTintColor(tintColor)
+        currentLayer.setTintColor(textTint)
+        outgoingLayer?.setTintColor(textTint)
         verticalTicker.applyConfig(config, baseTypeface)
-        verticalTicker.setTintColor(tintColor)
+        verticalTicker.setTintColor(textTint)
 
         val isVertical = config.animationMode == AnimationMode.VERTICAL_INFINITE
         stageContainer.visibility = if (isVertical) GONE else VISIBLE
@@ -180,6 +273,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
             }
         }
 
+        lastGlowShaderW = 0
         updatePillPaints()
         requestLayout()
         invalidate()
@@ -490,6 +584,31 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     }
 
     private fun updatePillPaints() {
+        val li = config.leftIsland
+        if (li.enabled) {
+            when (li.style) {
+                LeftIslandStyle.PURE_BLACK -> {
+                    pillFillPaint.shader = null
+                    pillFillPaint.color = Color.BLACK
+                    pillStrokePaint.color = Color.argb(44, 255, 255, 255)
+                }
+                LeftIslandStyle.ALBUM_GLOW -> {
+                    pillFillPaint.color = Color.BLACK
+                    val r = ((Color.red(albumAccentColor) * 0.65f + 255 * 0.35f)).roundToInt().coerceIn(0, 255)
+                    val g = ((Color.green(albumAccentColor) * 0.65f + 255 * 0.35f)).roundToInt().coerceIn(0, 255)
+                    val b = ((Color.blue(albumAccentColor) * 0.65f + 255 * 0.35f)).roundToInt().coerceIn(0, 255)
+                    pillStrokePaint.color = Color.argb(128, r, g, b)
+                }
+                LeftIslandStyle.FROSTED_DARK -> {
+                    pillFillPaint.shader = null
+                    pillFillPaint.color = Color.argb(204, 12, 15, 22)
+                    pillStrokePaint.color = Color.argb(58, 255, 255, 255)
+                }
+            }
+            return
+        }
+
+        pillFillPaint.shader = null
         val luminance = (0.299 * Color.red(tintColor) + 0.587 * Color.green(tintColor) + 0.114 * Color.blue(tintColor)) / 255.0
         val isDarkTextOnLightBg = luminance < 0.5
         if (isDarkTextOnLightBg) {
@@ -518,12 +637,39 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
             else -> effectiveMaxW
         }
 
+        val li = config.leftIsland
+        var leftIslandExtrasW = 0
+        if (li.enabled) {
+            // Smart squeeze: hide equalizer wave first when another app's Super Island narrows space!
+            val squeezed = maxAllowedW < (114f * density).roundToInt()
+            val wantWave = li.showAudioWave && !squeezed
+            val targetWaveVis = if (wantWave) VISIBLE else GONE
+            if (audioWaveView.visibility != targetWaveVis) {
+                audioWaveView.visibility = targetWaveVis
+            }
+            val coverLp = coverThumbView.layoutParams as LinearLayout.LayoutParams
+            val waveLp = audioWaveView.layoutParams as LinearLayout.LayoutParams
+            if (coverThumbView.visibility == VISIBLE) {
+                leftIslandExtrasW += coverLp.width + coverLp.marginEnd
+            }
+            if (audioWaveView.visibility == VISIBLE) {
+                leftIslandExtrasW += (14f * density).roundToInt() + waveLp.marginStart
+            }
+        }
+
+        val minDesiredW = if (li.enabled) {
+            (leftIslandExtrasW + paddingLeft + paddingRight + (36f * density).roundToInt()).coerceAtMost(maxAllowedW)
+        } else {
+            (28 * density).roundToInt()
+        }
+
         val desiredW = when {
             config.animationMode == AnimationMode.VERTICAL_INFINITE -> maxAllowedW
             config.animationMode == AnimationMode.MARQUEE_INFINITE -> maxAllowedW
             else -> {
-                val contentW = ceil(currentLayer.getDesiredWidthPx().toDouble()).toInt() + paddingLeft + paddingRight + (4 * density).roundToInt()
-                contentW.coerceIn((28 * density).roundToInt(), maxAllowedW)
+                val contentW = ceil(currentLayer.getDesiredWidthPx().toDouble()).toInt() +
+                    leftIslandExtrasW + paddingLeft + paddingRight + (4 * density).roundToInt()
+                contentW.coerceIn(minDesiredW.coerceAtMost(maxAllowedW), maxAllowedW)
             }
         }
 
@@ -532,7 +678,45 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (config.glassPillEnabled && width > 0 && height > 0) {
+        val li = config.leftIsland
+        if (li.enabled && width > 0 && height > 0) {
+            val desiredPillH = (li.heightDp * density).coerceAtMost(height.toFloat() - 2f * density).coerceAtLeast(20f * density)
+            val insetV = ((height.toFloat() - desiredPillH) * 0.5f).coerceAtLeast(1f * density)
+            val strokeHalf = pillStrokePaint.strokeWidth * 0.5f
+            pillRect.set(
+                strokeHalf,
+                insetV + strokeHalf,
+                width.toFloat() - strokeHalf,
+                height.toFloat() - insetV - strokeHalf
+            )
+            val radius = (pillRect.height() * 0.5f).coerceAtLeast(10f * density)
+
+            if (li.style == LeftIslandStyle.ALBUM_GLOW) {
+                if (lastGlowShaderW != width || lastGlowShaderColor != albumAccentColor || lastGlowShaderStyle != li.style) {
+                    lastGlowShaderW = width
+                    lastGlowShaderColor = albumAccentColor
+                    lastGlowShaderStyle = li.style
+                    val glowTint = Color.rgb(
+                        (Color.red(albumAccentColor) * 0.30f).roundToInt(),
+                        (Color.green(albumAccentColor) * 0.30f).roundToInt(),
+                        (Color.blue(albumAccentColor) * 0.30f).roundToInt()
+                    )
+                    pillFillPaint.shader = RadialGradient(
+                        pillRect.left + desiredPillH * 0.65f,
+                        pillRect.centerY(),
+                        (width.toFloat() * 0.72f).coerceAtLeast(desiredPillH),
+                        glowTint,
+                        Color.BLACK,
+                        Shader.TileMode.CLAMP
+                    )
+                }
+            } else {
+                pillFillPaint.shader = null
+            }
+
+            canvas.drawRoundRect(pillRect, radius, radius, pillFillPaint)
+            canvas.drawRoundRect(pillRect, radius, radius, pillStrokePaint)
+        } else if (config.glassPillEnabled && width > 0 && height > 0) {
             val insetV = 3f * density
             val strokeHalf = pillStrokePaint.strokeWidth / 2f
             pillRect.set(

@@ -471,7 +471,12 @@ object LrcParser {
 
             val rawBody = TIME_TAG_REGEX.replace(line, "").trim()
             val plainCheck = ENHANCED_TIME_TAG_REGEX.replace(rawBody, "").trim()
-            val isMarker = plainCheck.isEmpty() || plainCheck == "//" || plainCheck == "纯音乐，请欣赏"
+            val simpCheck = ChineseScriptNormalizer.toSimplified(plainCheck)
+            val isMarker = plainCheck.isEmpty() ||
+                plainCheck == "//" ||
+                simpCheck == "纯音乐，请欣赏" ||
+                simpCheck == "纯音乐,请欣赏" ||
+                simpCheck == "纯音乐请欣赏"
 
             for (m in matches) {
                 val ts = parseClockTagMs(
@@ -611,7 +616,8 @@ object LrcParser {
 
     private fun isTranslationCreditBoilerplate(s: String): Boolean {
         if (s.isEmpty()) return false
-        return s.contains("翻译由") || s.contains("大模型提供") || s.startsWith("翻译：")
+        val simp = ChineseScriptNormalizer.toSimplified(s)
+        return simp.contains("翻译由") || simp.contains("大模型提供") || simp.startsWith("翻译：") || simp.startsWith("翻译:")
     }
 
     private fun decodeBase64Flexible(b64: String): ByteArray? {

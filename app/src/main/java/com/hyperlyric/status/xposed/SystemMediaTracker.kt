@@ -1,8 +1,13 @@
 package com.hyperlyric.status.xposed
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.media.MediaMetadata
 import android.media.session.MediaController
+import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.os.Handler
@@ -11,12 +16,17 @@ import android.os.SystemClock
 import com.hyperlyric.status.model.TrackMetadata
 
 /**
- * Tracks system-wide active MediaSessions directly inside com.android.systemui.
+ * Tracks ALL active MediaSessions directly inside com.android.systemui so switching between
+ * music apps (QQ Music, NetEase, Kugou, Apple Music, etc.) is detected instantaneously even when
+ * the target app's MediaSession was already registered in paused state and Android does not
+ * re-fire OnActiveSessionsChangedListener.
  *
  * Key sync safeguards:
+ * - Attaches a lightweight MediaController.Callback to EVERY active session simultaneously
+ * - Promotes whichever titled session most recently entered STATE_PLAYING (handles audio-focus overlap)
+ * - Re-scans active sessions immediately whenever the active session pauses/stops/destroys
  * - Never extrapolates time when playbackSpeed <= 0f (buffering/seeking) or position == PLAYBACK_POSITION_UNKNOWN
- * - Periodically resyncs live activeController.playbackState to prevent stale snapshot drift after seeks/buffers
- * - Strictly separates genuine new tracks (same artist / duration=0 / start of song) from Car Bluetooth Lyric TITLE updates
+ * - Strictly separates genuine new tracks from Car Bluetooth Lyric TITLE updates
  */
 class SystemMediaTracker(
     private val context: Context,
@@ -24,15 +34,25 @@ class SystemMediaTracker(
 ) {
 
     interface Listener {
+        fun onSessionSwitched(newPackageName: String)
         fun onTrackChanged(metadata: TrackMetadata)
         fun onPlaybackStateChanged(isPlaying: Boolean, positionMs: Long, speed: Float)
         fun onEmbeddedLrcReceived(metadata: TrackMetadata, rawLrc: String)
         fun onCarLyricLineReceived(packageName: String, lyricLine: String)
+        fun onArtworkChanged(artwork: Bitmap?, accentColor: Int)
         fun onSessionStopped()
     }
 
+    private class WatchedSession(
+        val token: MediaSession.Token,
+        val controller: MediaController,
+        val callback: MediaController.Callback,
+        var lastPlayingSignalMs: Long = 0L
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var sessionManager: MediaSessionManager? = null
+    private val watchedSessions = LinkedHashMap<MediaSession.Token, WatchedSession>()
     private var activeController: MediaController? = null
 
     @Volatile var attached: Boolean = false; private set
@@ -47,25 +67,14 @@ class SystemMediaTracker(
     private var lastPlaybackState: PlaybackState? = null
     private var lastLivePollElapsedMs: Long = 0L
     private var isPlaying: Boolean = false
+    private var lastArtworkSignature: Long = 0L
+    private var currentArtwork: Bitmap? = null
+    private var currentAccentColor: Int = DEFAULT_ACCENT_COLOR
 
     private val sessionsChangedListener =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-            updateActiveController(controllers)
+            syncWatchedSessions(controllers)
         }
-
-    private val controllerCallback = object : MediaController.Callback() {
-        override fun onMetadataChanged(metadata: MediaMetadata?) {
-            handleMetadata(metadata)
-        }
-
-        override fun onPlaybackStateChanged(state: PlaybackState?) {
-            handlePlaybackState(state)
-        }
-
-        override fun onSessionDestroyed() {
-            refreshSessions()
-        }
-    }
 
     fun start() {
         try {
@@ -74,19 +83,37 @@ class SystemMediaTracker(
             mgr.addOnActiveSessionsChangedListener(sessionsChangedListener, null, mainHandler)
             refreshSessions()
             attached = true
-            XposedEntry.log("SystemMediaTracker started via MediaSessionManager")
+            HookBridge.log("SystemMediaTracker started (multi-session live watcher)")
         } catch (t: Throwable) {
-            XposedEntry.logError("SystemMediaTracker.start", t)
+            HookBridge.logError("SystemMediaTracker.start", t)
         }
     }
 
     fun refreshSessions() {
         try {
             val controllers = sessionManager?.getActiveSessions(null)
-            updateActiveController(controllers)
+            syncWatchedSessions(controllers)
         } catch (t: Throwable) {
-            XposedEntry.logError("SystemMediaTracker.refreshSessions", t)
+            HookBridge.logError("SystemMediaTracker.refreshSessions", t)
         }
+    }
+
+    /**
+     * Refreshes the active controller's latest PlaybackState synchronously (called when an async
+     * lyric fetch returns so we never miss a STATE_PLAYING transition that arrived out of order).
+     */
+    fun refreshPlaybackStateNow(): Boolean {
+        val ctrl = activeController ?: return false
+        try {
+            val fresh = ctrl.playbackState
+            if (fresh != null) {
+                lastPlaybackState = fresh
+                lastLivePollElapsedMs = SystemClock.elapsedRealtime()
+                isPlaying = (fresh.state == PlaybackState.STATE_PLAYING)
+            }
+        } catch (_: Throwable) {
+        }
+        return isPlaying
     }
 
     /**
@@ -139,6 +166,76 @@ class SystemMediaTracker(
 
     fun isCurrentlyPlaying(): Boolean = isPlaying
 
+    fun getCurrentArtwork(): Bitmap? = currentArtwork
+
+    fun getCurrentAccentColor(): Int = currentAccentColor
+
+    fun togglePlayPause(): Boolean {
+        val ctrl = activeController ?: return false
+        return try {
+            if (isPlaying) {
+                ctrl.transportControls.pause()
+            } else {
+                ctrl.transportControls.play()
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun skipToPrevious(): Boolean {
+        val ctrl = activeController ?: return false
+        return try {
+            ctrl.transportControls.skipToPrevious()
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun skipToNext(): Boolean {
+        val ctrl = activeController ?: return false
+        return try {
+            ctrl.transportControls.skipToNext()
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun seekTo(positionMs: Long): Boolean {
+        val ctrl = activeController ?: return false
+        return try {
+            ctrl.transportControls.seekTo(positionMs.coerceAtLeast(0L))
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    fun openActiveMusicApp(): Boolean {
+        val ctrl = activeController ?: return false
+        try {
+            val pi = ctrl.sessionActivity
+            if (pi != null) {
+                pi.send()
+                return true
+            }
+        } catch (_: Throwable) {
+        }
+        val pkg = ctrl.packageName ?: return false
+        return try {
+            val launchIntent = context.packageManager.getLaunchIntentForPackage(pkg)?.apply {
+                addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+            } ?: return false
+            context.startActivity(launchIntent)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun getCurrentTrack(): TrackMetadata? {
         val pkg = activePackageName ?: return null
         if (canonicalTitle.isBlank()) return null
@@ -151,36 +248,164 @@ class SystemMediaTracker(
         )
     }
 
-    private fun updateActiveController(controllers: List<MediaController>?) {
+    private fun syncWatchedSessions(controllers: List<MediaController>?) {
         val list = controllers.orEmpty()
-        fun hasTitle(c: MediaController): Boolean =
-            !c.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
+        val liveTokens = HashSet<MediaSession.Token>(list.size)
+        val now = SystemClock.elapsedRealtime()
 
-        // Prefer a playing session that actually carries song metadata so silent/non-music sessions
-        // created by other apps (e.g. apps showing another Super Island) cannot hijack lyrics.
-        val chosen = list.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING && hasTitle(it) }
-            ?: list.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
-            ?: list.firstOrNull { it.playbackState?.state == PlaybackState.STATE_BUFFERING && hasTitle(it) }
-            ?: list.firstOrNull { it.playbackState?.state == PlaybackState.STATE_BUFFERING }
-            ?: list.firstOrNull { it.sessionToken == activeController?.sessionToken }
-            ?: list.firstOrNull { hasTitle(it) }
-            ?: list.firstOrNull()
+        for (ctrl in list) {
+            val token = ctrl.sessionToken
+            liveTokens.add(token)
+            val existing = watchedSessions[token]
+            if (existing == null) {
+                val cb = createPerSessionCallback(token, ctrl)
+                try {
+                    ctrl.registerCallback(cb, mainHandler)
+                } catch (_: Throwable) {
+                }
+                val initialPlaying = ctrl.playbackState?.state == PlaybackState.STATE_PLAYING
+                watchedSessions[token] = WatchedSession(
+                    token = token,
+                    controller = ctrl,
+                    callback = cb,
+                    lastPlayingSignalMs = if (initialPlaying) now else 0L
+                )
+            } else if (ctrl.playbackState?.state == PlaybackState.STATE_PLAYING && existing.lastPlayingSignalMs == 0L) {
+                existing.lastPlayingSignalMs = now
+            }
+        }
 
-        if (chosen == null) {
-            detachCurrentController()
+        // Clean up destroyed / removed sessions
+        val iter = watchedSessions.entries.iterator()
+        while (iter.hasNext()) {
+            val entry = iter.next()
+            if (entry.key !in liveTokens) {
+                try {
+                    entry.value.controller.unregisterCallback(entry.value.callback)
+                } catch (_: Throwable) {
+                }
+                iter.remove()
+            }
+        }
+
+        reselectActiveController(preferToken = null)
+    }
+
+    private fun createPerSessionCallback(
+        token: MediaSession.Token,
+        controller: MediaController
+    ): MediaController.Callback = object : MediaController.Callback() {
+
+        override fun onPlaybackStateChanged(state: PlaybackState?) {
+            val ws = watchedSessions[token]
+            val st = state?.state
+            if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) {
+                ws?.lastPlayingSignalMs = SystemClock.elapsedRealtime()
+            }
+
+            if (activeController?.sessionToken == token) {
+                handlePlaybackState(state)
+                // If current active player just paused/stopped, immediately check if another app is already playing!
+                if (st != PlaybackState.STATE_PLAYING && st != PlaybackState.STATE_BUFFERING) {
+                    reselectActiveController(preferToken = null)
+                    // Also re-query MediaSessionManager in case a brand-new player took focus without callback
+                    if (!isPlaying) {
+                        mainHandler.postDelayed({
+                            if (!isPlaying) refreshSessions()
+                        }, 350L)
+                    }
+                }
+            } else if (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING) {
+                // Another background/switched music app just started playing -> promote immediately!
+                reselectActiveController(preferToken = token)
+            }
+        }
+
+        override fun onMetadataChanged(metadata: MediaMetadata?) {
+            val ws = watchedSessions[token]
+            if (activeController?.sessionToken == token) {
+                handleMetadata(metadata)
+            } else {
+                val st = controller.playbackState?.state
+                val hasTitle = !metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
+                if (hasTitle && (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING)) {
+                    ws?.lastPlayingSignalMs = SystemClock.elapsedRealtime()
+                    reselectActiveController(preferToken = token)
+                }
+            }
+        }
+
+        override fun onSessionDestroyed() {
+            watchedSessions.remove(token)?.let { removed ->
+                try {
+                    removed.controller.unregisterCallback(removed.callback)
+                } catch (_: Throwable) {
+                }
+            }
+            refreshSessions()
+        }
+    }
+
+    private fun reselectActiveController(preferToken: MediaSession.Token?) {
+        if (watchedSessions.isEmpty()) {
+            activeController = null
             activePackageName = null
             canonicalTitle = ""
             canonicalArtist = ""
             canonicalAlbum = ""
             canonicalDurationMs = 0L
+            lastRawTitle = ""
+            lastEmbeddedLrc = ""
             isPlaying = false
             lastPlaybackState = null
             listener.onSessionStopped()
             return
         }
 
+        val sessions = watchedSessions.values.toList()
+        fun hasTitle(c: MediaController): Boolean =
+            !c.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
+
+        fun isState(c: MediaController, state: Int): Boolean =
+            c.playbackState?.state == state
+
+        // Priority:
+        // 1. Playing session WITH song title (most recently activated wins during handoff overlap)
+        // 2. Buffering session WITH song title
+        // 3. Playing session without title (only if no titled session is playing)
+        // 4. Current active session (keep displaying/paused state if nothing else is playing)
+        // 5. Any session with title -> fallback first session
+        val playingTitled = sessions.filter { isState(it.controller, PlaybackState.STATE_PLAYING) && hasTitle(it.controller) }
+        val chosenSession: WatchedSession = when {
+            playingTitled.isNotEmpty() -> {
+                playingTitled.firstOrNull { it.token == preferToken }
+                    ?: playingTitled.maxBy { it.lastPlayingSignalMs }
+            }
+            else -> {
+                val bufferingTitled = sessions.filter { isState(it.controller, PlaybackState.STATE_BUFFERING) && hasTitle(it.controller) }
+                when {
+                    bufferingTitled.isNotEmpty() -> {
+                        bufferingTitled.firstOrNull { it.token == preferToken }
+                            ?: bufferingTitled.maxBy { it.lastPlayingSignalMs }
+                    }
+                    else -> {
+                        val playingAny = sessions.filter { isState(it.controller, PlaybackState.STATE_PLAYING) }
+                        if (playingAny.isNotEmpty()) {
+                            playingAny.firstOrNull { it.token == preferToken }
+                                ?: playingAny.maxBy { it.lastPlayingSignalMs }
+                        } else {
+                            sessions.firstOrNull { it.token == activeController?.sessionToken }
+                                ?: sessions.firstOrNull { hasTitle(it.controller) }
+                                ?: sessions.first()
+                        }
+                    }
+                }
+            }
+        }
+
+        val chosen = chosenSession.controller
         if (chosen.sessionToken != activeController?.sessionToken) {
-            detachCurrentController()
+            val prevPkg = activePackageName
             activeController = chosen
             activePackageName = chosen.packageName
             canonicalTitle = ""
@@ -189,20 +414,20 @@ class SystemMediaTracker(
             canonicalDurationMs = 0L
             lastRawTitle = ""
             lastEmbeddedLrc = ""
-            chosen.registerCallback(controllerCallback, mainHandler)
+            lastPlaybackState = null
+            isPlaying = false
+            lastArtworkSignature = 0L
+            currentArtwork = null
+            currentAccentColor = DEFAULT_ACCENT_COLOR
+            HookBridge.log("Active MediaSession switched: ${prevPkg ?: "none"} -> ${chosen.packageName}")
+            listener.onSessionSwitched(chosen.packageName)
+            listener.onArtworkChanged(null, DEFAULT_ACCENT_COLOR)
             handlePlaybackState(chosen.playbackState)
             handleMetadata(chosen.metadata)
         } else {
             handlePlaybackState(chosen.playbackState)
+            handleMetadata(chosen.metadata)
         }
-    }
-
-    private fun detachCurrentController() {
-        try {
-            activeController?.unregisterCallback(controllerCallback)
-        } catch (_: Throwable) {
-        }
-        activeController = null
     }
 
     private fun handlePlaybackState(state: PlaybackState?) {
@@ -290,9 +515,111 @@ class SystemMediaTracker(
             val track = getCurrentTrack() ?: TrackMetadata(pkg, rawTitle, rawArtist, rawAlbum, durationMs)
             listener.onEmbeddedLrcReceived(track, embeddedLrc)
         }
+
+        extractAndNotifyArtwork(pkg, metadata)
+    }
+
+    private fun extractAndNotifyArtwork(pkg: String, metadata: MediaMetadata) {
+        try {
+            val rawBmp = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
+                ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+
+            val sig = if (rawBmp != null && !rawBmp.isRecycled) {
+                val cx = rawBmp.width / 2
+                val cy = rawBmp.height / 2
+                val p1 = rawBmp.getPixel(cx.coerceAtLeast(0), cy.coerceAtLeast(0)).toLong()
+                val p2 = rawBmp.getPixel((cx / 2).coerceAtLeast(0), (cy / 2).coerceAtLeast(0)).toLong()
+                (rawBmp.width.toLong() shl 48) xor (rawBmp.height.toLong() shl 32) xor p1 xor (p2 shl 11)
+            } else {
+                pkg.hashCode().toLong() or (1L shl 62)
+            }
+
+            if (sig == lastArtworkSignature && currentArtwork != null) return
+            lastArtworkSignature = sig
+
+            val thumb: Bitmap? = if (rawBmp != null && !rawBmp.isRecycled && rawBmp.width > 0 && rawBmp.height > 0) {
+                scaleDownCenterCrop(rawBmp, 64)
+            } else {
+                loadAppIconThumb(pkg, 64)
+            }
+
+            val accent = if (thumb != null) extractVibrantAccent(thumb) else DEFAULT_ACCENT_COLOR
+            currentArtwork = thumb
+            currentAccentColor = accent
+            listener.onArtworkChanged(thumb, accent)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun scaleDownCenterCrop(src: Bitmap, targetSize: Int): Bitmap {
+        val w = src.width
+        val h = src.height
+        val side = minOf(w, h)
+        val x = (w - side) / 2
+        val y = (h - side) / 2
+        val cropped = if (w != h) Bitmap.createBitmap(src, x, y, side, side) else src
+        val scaled = if (side > targetSize) {
+            Bitmap.createScaledBitmap(cropped, targetSize, targetSize, true)
+        } else {
+            cropped.copy(Bitmap.Config.ARGB_8888, false)
+        }
+        if (cropped !== src && cropped !== scaled) {
+            cropped.recycle()
+        }
+        return scaled
+    }
+
+    private fun loadAppIconThumb(pkg: String, targetSize: Int): Bitmap? {
+        return try {
+            val drawable = context.packageManager.getApplicationIcon(pkg)
+            if (drawable is BitmapDrawable && drawable.bitmap != null && !drawable.bitmap.isRecycled) {
+                return scaleDownCenterCrop(drawable.bitmap, targetSize)
+            }
+            val bmp = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            drawable.setBounds(0, 0, targetSize, targetSize)
+            drawable.draw(canvas)
+            bmp
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun extractVibrantAccent(bmp: Bitmap): Int {
+        val hsv = FloatArray(3)
+        var bestColor = DEFAULT_ACCENT_COLOR
+        var bestScore = -1f
+        val stepX = (bmp.width / 8).coerceAtLeast(1)
+        val stepY = (bmp.height / 8).coerceAtLeast(1)
+        var y = stepY / 2
+        while (y < bmp.height) {
+            var x = stepX / 2
+            while (x < bmp.width) {
+                val px = bmp.getPixel(x, y)
+                if (Color.alpha(px) >= 180) {
+                    Color.colorToHSV(px, hsv)
+                    val sat = hsv[1]
+                    val value = hsv[2]
+                    if (sat >= 0.22f && value >= 0.25f) {
+                        val score = sat * 1.4f + value * 0.6f
+                        if (score > bestScore) {
+                            bestScore = score
+                            hsv[1] = sat.coerceIn(0.45f, 0.92f)
+                            hsv[2] = value.coerceIn(0.72f, 0.98f)
+                            bestColor = Color.HSVToColor(hsv)
+                        }
+                    }
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+        return bestColor
     }
 
     companion object {
         private const val KEY_METADATA_LYRIC = "android.media.metadata.LYRIC"
+        private const val DEFAULT_ACCENT_COLOR = 0xFFFFB240.toInt()
     }
 }

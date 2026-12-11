@@ -7,7 +7,15 @@
 -keep class com.hyperlyric.status.HyperLyricApp { *; }
 -keep class com.hyperlyric.status.ui.MainActivity { *; }
 
-# Keep Xposed compileOnly API references intact
+# Keep modern libxposed API 101+ entry classes and java_init.list mapping
+-dontwarn io.github.libxposed.**
+-keep class io.github.libxposed.** { *; }
+-adaptresourcefilecontents META-INF/xposed/java_init.list
+-keep public class * extends io.github.libxposed.api.XposedModule {
+    public <init>();
+}
+
+# Keep legacy Xposed compileOnly API fallback references intact
 -dontwarn de.robv.android.xposed.**
 -keep class de.robv.android.xposed.** { *; }
 

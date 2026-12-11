@@ -11,8 +11,6 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import com.hyperlyric.status.model.NotifGridConfig
 import com.hyperlyric.status.ui.view.NotifGridClusterView
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedHelpers
 import java.lang.ref.WeakReference
 import kotlin.math.roundToInt
 
@@ -65,34 +63,30 @@ class HyperOsNotifGridHook(
      */
     fun activateAfterUnlock() {
         if (hooked) return
-        val nicCls = try {
-            XposedHelpers.findClass(
-                "com.android.systemui.statusbar.phone.NotificationIconContainer",
-                classLoader
-            )
-        } catch (_: Throwable) {
-            null
-        } ?: return
+        val nicCls = HookBridge.findClassOrNull(
+            "com.android.systemui.statusbar.phone.NotificationIconContainer",
+            classLoader
+        ) ?: return
 
         try {
-            XposedHelpers.findAndHookMethod(nicCls, "applyIconStates", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    try {
-                        val container = notifContainerRef?.get() ?: return
-                        if (param.thisObject !== container) return
-                        if (config.enabled) {
-                            refreshIconsFromContainer()
-                        } else if (container.alpha < 0.99f) {
-                            container.alpha = 1f
-                        }
-                    } catch (_: Throwable) {
+            val ok = HookBridge.hookAfter(nicCls, "applyIconStates") { thisObj, _ ->
+                try {
+                    val container = notifContainerRef?.get() ?: return@hookAfter
+                    if (thisObj !== container) return@hookAfter
+                    if (config.enabled) {
+                        refreshIconsFromContainer()
+                    } else if (container.alpha < 0.99f) {
+                        container.alpha = 1f
                     }
+                } catch (_: Throwable) {
                 }
-            })
-            hooked = true
-            XposedEntry.log("Stage 2 hooked NotificationIconContainer.applyIconStates (48 insns) for 2x2 notif grid")
+            }
+            if (ok) {
+                hooked = true
+                HookBridge.log("Stage 2 hooked NotificationIconContainer.applyIconStates (48 insns) for 2x2 notif grid")
+            }
         } catch (t: Throwable) {
-            XposedEntry.logError("HyperOsNotifGridHook.activateAfterUnlock", t)
+            HookBridge.logError("HyperOsNotifGridHook.activateAfterUnlock", t)
         }
     }
 
@@ -145,9 +139,9 @@ class HyperOsNotifGridHook(
 
                 recalculateAvailableWidth()
                 refreshIconsFromContainer()
-                XposedEntry.log("Attached NotifGridClusterView inside @id/notification_icon_area")
+                HookBridge.log("Attached NotifGridClusterView inside @id/notification_icon_area")
             } catch (t: Throwable) {
-                XposedEntry.logError("HyperOsNotifGridHook.attachToStatusBar", t)
+                HookBridge.logError("HyperOsNotifGridHook.attachToStatusBar", t)
             }
         }
     }
@@ -289,13 +283,13 @@ class HyperOsNotifGridHook(
     }
 
     private fun isIconBlocked(view: View): Boolean = try {
-        (XposedHelpers.callMethod(view, "isIconBlocked") as? Boolean) ?: false
+        (HookBridge.callMethod(view, "isIconBlocked") as? Boolean) ?: false
     } catch (_: Throwable) {
         false
     }
 
     private fun getIntMethodOrDefault(obj: Any, methodName: String, default: Int): Int = try {
-        (XposedHelpers.callMethod(obj, methodName) as? Int) ?: default
+        (HookBridge.callMethod(obj, methodName) as? Int) ?: default
     } catch (_: Throwable) {
         default
     }
@@ -313,14 +307,8 @@ class HyperOsNotifGridHook(
         return if (id != 0) root.findViewById(id) else null
     }
 
-    private fun getObjectFieldOrNull(obj: Any?, fieldName: String): Any? {
-        if (obj == null) return null
-        return try {
-            XposedHelpers.getObjectField(obj, fieldName)
-        } catch (_: Throwable) {
-            null
-        }
-    }
+    private fun getObjectFieldOrNull(obj: Any?, fieldName: String): Any? =
+        HookBridge.getObjectFieldOrNull(obj, fieldName)
 
     companion object {
         private const val NOTIF_GRID_VIEW_TAG = "hyper_status_notif_2x2_grid_view"

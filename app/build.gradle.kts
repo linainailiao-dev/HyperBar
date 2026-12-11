@@ -12,8 +12,8 @@ android {
         applicationId = "com.hyperlyric.status"
         minSdk = 31
         targetSdk = 34
-        versionCode = 120
-        versionName = "1.2.0"
+        versionCode = 121
+        versionName = "1.2.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -62,6 +62,7 @@ android {
 }
 
 dependencies {
+    compileOnly("io.github.libxposed:api:101.0.1")
     compileOnly("de.robv.android.xposed:api:82")
 
     implementation("androidx.core:core-ktx:1.13.1")

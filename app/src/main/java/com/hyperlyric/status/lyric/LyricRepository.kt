@@ -48,7 +48,8 @@ class LyricRepository private constructor(context: Context) {
     }
 
     companion object {
-        private const val NEGATIVE_TTL_MS = 5 * 60 * 1000L
+        // Short negative cache (20s) prevents transient network/IPC errors from locking out lyrics for minutes
+        private const val NEGATIVE_TTL_MS = 20_000L
 
         @Volatile
         private var instance: LyricRepository? = null

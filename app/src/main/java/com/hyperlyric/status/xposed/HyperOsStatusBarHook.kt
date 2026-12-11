@@ -1,22 +1,27 @@
 package com.hyperlyric.status.xposed
 
+import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.animation.OvershootInterpolator
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.hyperlyric.status.model.IslandAvoidanceMode
+import com.hyperlyric.status.model.LeftIslandClickAction
 import com.hyperlyric.status.model.LyricConfig
 import com.hyperlyric.status.model.LyricLine
 import com.hyperlyric.status.ui.view.BilingualLyricView
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedHelpers
 import java.lang.ref.WeakReference
 import java.lang.reflect.Proxy
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
@@ -43,6 +48,7 @@ class HyperOsStatusBarHook(
     @Volatile var clockHooked: Boolean = false; private set
     @Volatile var darkHooked: Boolean = false; private set
     @Volatile var islandHooked: Boolean = false; private set
+    @Volatile var mediaIslandTakeoverHooked: Boolean = false; private set
     @Volatile var islandDebugInfo: String = "未连接"; private set
     @Volatile var lastError: String = ""; private set
 
@@ -50,11 +56,30 @@ class HyperOsStatusBarHook(
     var onTintUpdated: ((Int) -> Unit)? = null
     var onIslandChanged: ((Boolean, Rect) -> Unit)? = null
     var notifGridWidthProvider: (() -> Int)? = null
+    var onLeftIslandClicked: (() -> Unit)? = null
 
     @Volatile private var stage2Activated: Boolean = false
     private var islandListenerRegistered: Boolean = false
     private var islandControllerRef: WeakReference<Any>? = null
     private var registeredIslandProxy: Any? = null
+    private var mediaIslandControllerRef: WeakReference<Any>? = null
+    private var lastMediaHolderRef: WeakReference<Any>? = null
+    private var lastMediaDummyHolderRef: WeakReference<Any>? = null
+    private var lastMediaDataRef: WeakReference<Any>? = null
+    @Volatile private var lastSuppressedMediaKey: String = ""
+
+    private var lastArtwork: Bitmap? = null
+    private var lastAccentColor: Int = 0xFFFFB240.toInt()
+    private var lastPlaybackActive: Boolean = false
+    private val leftIslandOvershoot = OvershootInterpolator(1.15f)
+
+    // Non-invasive tap detector on PhoneStatusBarView.dispatchTouchEvent for Left Super Island clicks
+    private var tapArmed: Boolean = false
+    private var tapDownX: Float = 0f
+    private var tapDownY: Float = 0f
+    private var tapDownMs: Long = 0L
+    private var cachedTouchSlopPx: Float = 24f
+    private val tapLocBuf = IntArray(2)
 
     private var capturedStatusBarRef: WeakReference<ViewGroup>? = null
     private var leftContainerRef: WeakReference<LinearLayout>? = null
@@ -99,21 +124,21 @@ class HyperOsStatusBarHook(
             ?: return
 
         try {
-            XposedHelpers.findAndHookMethod(sbCls, "onAttachedToWindow", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val view = param.thisObject as? ViewGroup ?: return
-                    capturedStatusBarRef = WeakReference(view)
-                    if (stage2Activated) {
-                        mainHandler.post {
-                            if (lyricViewRef?.get()?.parent == null) {
-                                attachLyricView(view)
-                            }
-                            refreshSafeWidth()
+            val ok = HookBridge.hookAfter(sbCls, "onAttachedToWindow") { thisObj, _ ->
+                val view = thisObj as? ViewGroup ?: return@hookAfter
+                capturedStatusBarRef = WeakReference(view)
+                if (stage2Activated) {
+                    mainHandler.post {
+                        if (lyricViewRef?.get()?.parent == null) {
+                            attachLyricView(view)
                         }
+                        refreshSafeWidth()
                     }
                 }
-            })
-            XposedEntry.log("Stage 1 capture hook installed on ${sbCls.simpleName}.onAttachedToWindow")
+            }
+            if (ok) {
+                HookBridge.log("Stage 1 capture hook installed on ${sbCls.simpleName}.onAttachedToWindow")
+            }
         } catch (t: Throwable) {
             recordError("installCaptureHook", t)
         }
@@ -130,6 +155,8 @@ class HyperOsStatusBarHook(
         darkDispatcherExtClass = findClassOrNull("com.android.systemui.statusbar.DarkIconDispatcherExt")
         hookMiuiClockMinimal()
         hookIslandStateHandlerMinimal()
+        hookMediaIslandTakeoverMinimal()
+        hookStatusBarTapMinimal()
 
         mainHandler.post {
             capturedStatusBarRef?.get()?.let { sb ->
@@ -144,20 +171,17 @@ class HyperOsStatusBarHook(
         val clockCls = findClassOrNull("com.android.systemui.statusbar.views.MiuiClock") ?: return
 
         try {
-            XposedHelpers.findAndHookMethod(clockCls, "updateClockVisibility", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    try {
-                        val view = param.thisObject as? TextView ?: return
-                        if (view !== clockRef?.get()) return
-                        systemClockVisible = (view.visibility == View.VISIBLE)
-                        if (lyricWantsVisible || lyricViewRef?.get()?.visibility == View.VISIBLE) {
-                            applyVisibilityImmediate(animate = false)
-                        }
-                    } catch (_: Throwable) {
+            clockHooked = HookBridge.hookAfter(clockCls, "updateClockVisibility") { thisObj, _ ->
+                try {
+                    val view = thisObj as? TextView ?: return@hookAfter
+                    if (view !== clockRef?.get()) return@hookAfter
+                    systemClockVisible = (view.visibility == View.VISIBLE)
+                    if (lyricWantsVisible || lyricViewRef?.get()?.visibility == View.VISIBLE) {
+                        applyVisibilityImmediate(animate = false)
                     }
+                } catch (_: Throwable) {
                 }
-            })
-            clockHooked = true
+            }
         } catch (t: Throwable) {
             recordError("hookMiuiClock.updateClockVisibility", t)
         }
@@ -166,42 +190,36 @@ class HyperOsStatusBarHook(
             // Note: In HyperOS 4 DarkIconDispatcherImpl.applyIconTint(), BOTH onDarkChanged() AND
             // onLightDarkTintChanged(lightColor, darkColor, useTint) are called sequentially.
             // Both mutate MiuiClock fields and call updateLightDarkTint$2; we unify both via syncTintFromClock().
-            XposedHelpers.findAndHookMethod(
+            val ok1 = HookBridge.hookAfter(
                 clockCls,
                 "onDarkChanged",
                 ArrayList::class.java,
-                Float::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        try {
-                            val view = param.thisObject as? TextView ?: return
-                            if (view !== clockRef?.get()) return
-                            syncTintFromClock(view)
-                        } catch (_: Throwable) {
-                        }
-                    }
+                Float::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!
+            ) { thisObj, _ ->
+                try {
+                    val view = thisObj as? TextView ?: return@hookAfter
+                    if (view !== clockRef?.get()) return@hookAfter
+                    syncTintFromClock(view)
+                } catch (_: Throwable) {
                 }
-            )
+            }
 
-            XposedHelpers.findAndHookMethod(
+            val ok2 = HookBridge.hookAfter(
                 clockCls,
                 "onLightDarkTintChanged",
-                Int::class.javaPrimitiveType,
-                Int::class.javaPrimitiveType,
-                Boolean::class.javaPrimitiveType,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        try {
-                            val view = param.thisObject as? TextView ?: return
-                            if (view !== clockRef?.get()) return
-                            syncTintFromClock(view)
-                        } catch (_: Throwable) {
-                        }
-                    }
+                Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!,
+                Boolean::class.javaPrimitiveType!!
+            ) { thisObj, _ ->
+                try {
+                    val view = thisObj as? TextView ?: return@hookAfter
+                    if (view !== clockRef?.get()) return@hookAfter
+                    syncTintFromClock(view)
+                } catch (_: Throwable) {
                 }
-            )
-            darkHooked = true
+            }
+            darkHooked = ok1 || ok2
         } catch (t: Throwable) {
             recordError("hookMiuiClock.dark", t)
         }
@@ -218,27 +236,211 @@ class HyperOsStatusBarHook(
         ) ?: return
 
         try {
-            XposedHelpers.findAndHookMethod(
+            val ok = HookBridge.hookAfter(
                 handlerCls,
                 "islandUpdate",
-                Boolean::class.javaPrimitiveType,
-                Boolean::class.javaPrimitiveType,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        try {
-                            val showing = getBooleanFieldOrDefault(param.thisObject, "islandShowing", false)
-                            val rectObj = getObjectFieldOrNull(param.thisObject, "islandRect") as? Rect
-                            val rectCopy = if (rectObj != null) Rect(rectObj) else Rect()
-                            mainHandler.post { onIslandStateUpdated(showing, rectCopy) }
-                        } catch (_: Throwable) {
-                        }
-                    }
+                Boolean::class.javaPrimitiveType!!,
+                Boolean::class.javaPrimitiveType!!
+            ) { thisObj, _ ->
+                try {
+                    val showing = getBooleanFieldOrDefault(thisObj, "islandShowing", false)
+                    val rectObj = getObjectFieldOrNull(thisObj, "islandRect") as? Rect
+                    val rectCopy = if (rectObj != null) Rect(rectObj) else Rect()
+                    mainHandler.post { onIslandStateUpdated(showing, rectCopy) }
+                } catch (_: Throwable) {
                 }
-            )
-            islandHooked = true
-            XposedEntry.log("Stage 2 hooked IslandStateHandler.islandUpdate for exact HyperIsland avoidance")
+            }
+            if (ok) {
+                islandHooked = true
+                HookBridge.log("Stage 2 hooked IslandStateHandler.islandUpdate for exact HyperIsland avoidance")
+            }
         } catch (t: Throwable) {
             recordError("hookIslandStateHandlerMinimal", t)
+        }
+    }
+
+    /**
+     * Hooks MiuiIslandMediaControllerImpl.addDynamicIslandView(...) AFTER user unlock so when
+     * Left Super Island Lyric Mode + native music takeover is enabled, the duplicate centered
+     * native Music Super Island is suppressed cleanly while ALL other apps' Super Islands
+     * (takeout, timer, taxi, call, charge) continue working untouched.
+     */
+    private fun hookMediaIslandTakeoverMinimal() {
+        val mediaCtrlCls = findClassOrNull(
+            "com.android.systemui.statusbar.notification.mediaisland.MiuiIslandMediaControllerImpl"
+        ) ?: return
+        val holderCls = findClassOrNull(
+            "com.android.systemui.statusbar.notification.mediaisland.MiuiIslandMediaViewHolder"
+        ) ?: return
+        val mediaDataCls = findClassOrNull(
+            "com.android.systemui.media.controls.shared.model.MediaData"
+        ) ?: return
+
+        try {
+            val ok = HookBridge.hookBeforeSkip(
+                mediaCtrlCls,
+                "addDynamicIslandView",
+                holderCls,
+                holderCls,
+                mediaDataCls
+            ) { thisObj, args ->
+                if (thisObj != null) {
+                    mediaIslandControllerRef = WeakReference(thisObj)
+                    lastMediaHolderRef = args.getOrNull(0)?.let { WeakReference(it) }
+                    lastMediaDummyHolderRef = args.getOrNull(1)?.let { WeakReference(it) }
+                    lastMediaDataRef = args.getOrNull(2)?.let { WeakReference(it) }
+                }
+                val suppress = shouldSuppressNativeMusicIsland()
+                if (suppress && thisObj != null) {
+                    suppressExistingNativeMusicIsland(thisObj, force = false)
+                }
+                suppress
+            }
+            if (ok) {
+                mediaIslandTakeoverHooked = true
+                HookBridge.log("Stage 2 hooked MiuiIslandMediaControllerImpl.addDynamicIslandView for Left Island takeover")
+            }
+        } catch (t: Throwable) {
+            recordError("hookMediaIslandTakeoverMinimal", t)
+        }
+    }
+
+    private fun shouldSuppressNativeMusicIsland(): Boolean =
+        config.enabled && config.leftIsland.enabled && config.leftIsland.takeoverNativeMusicIsland
+
+    private fun suppressExistingNativeMusicIsland(ctrl: Any, force: Boolean) {
+        try {
+            val key = getObjectFieldOrNull(ctrl, "currentKey") as? String
+            if (key.isNullOrBlank()) return
+            if (!force && key == lastSuppressedMediaKey) return
+            val pluginCtrl = getObjectFieldOrNull(ctrl, "dynamicIslandPluginController") ?: return
+            lastSuppressedMediaKey = key
+            HookBridge.callMethod(pluginCtrl, "removeDynamicIslandView", key, false)
+            HookBridge.log("Suppressed duplicate center Music Super Island (key=$key)")
+        } catch (_: Throwable) {
+        }
+    }
+
+    /**
+     * Hooks lightweight PhoneStatusBarView.dispatchTouchEvent(MotionEvent) (17 insns) AFTER user unlock
+     * to detect crisp taps on the Left Super Island lyric capsule without interfering with HyperOS
+     * status bar pull-down gestures (Notification Shade / Control Center).
+     */
+    private fun hookStatusBarTapMinimal() {
+        val sbCls = findClassOrNull("com.android.systemui.statusbar.phone.PhoneStatusBarView")
+            ?: findClassOrNull("com.android.systemui.statusbar.phone.MiuiPhoneStatusBarView")
+            ?: return
+
+        try {
+            HookBridge.hookAfter(sbCls, "dispatchTouchEvent", MotionEvent::class.java) { thisObj, args ->
+                try {
+                    if (!config.enabled || !config.leftIsland.enabled ||
+                        config.leftIsland.clickAction == LeftIslandClickAction.NONE
+                    ) {
+                        tapArmed = false
+                        return@hookAfter
+                    }
+                    val sb = thisObj as? View ?: return@hookAfter
+                    if (sb !== capturedStatusBarRef?.get()) return@hookAfter
+                    val lv = lyricViewRef?.get() ?: return@hookAfter
+                    if (lv.visibility != View.VISIBLE || lv.width <= 0) {
+                        tapArmed = false
+                        return@hookAfter
+                    }
+                    val ev = args.getOrNull(0) as? MotionEvent ?: return@hookAfter
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            lv.getLocationOnScreen(tapLocBuf)
+                            val density = lv.resources.displayMetrics.density
+                            val pad = 5f * density
+                            val rx = ev.rawX
+                            val ry = ev.rawY
+                            val inside = rx >= (tapLocBuf[0] - pad) &&
+                                rx <= (tapLocBuf[0] + lv.width + pad) &&
+                                ry >= 0f &&
+                                ry <= (tapLocBuf[1] + lv.height + pad)
+                            if (inside) {
+                                cachedTouchSlopPx = ViewConfiguration.get(lv.context).scaledTouchSlop.toFloat()
+                                tapArmed = true
+                                tapDownX = rx
+                                tapDownY = ry
+                                tapDownMs = ev.eventTime
+                            } else {
+                                tapArmed = false
+                            }
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            if (tapArmed) {
+                                if (abs(ev.rawX - tapDownX) > cachedTouchSlopPx ||
+                                    abs(ev.rawY - tapDownY) > cachedTouchSlopPx
+                                ) {
+                                    tapArmed = false
+                                }
+                            }
+                        }
+                        MotionEvent.ACTION_CANCEL -> tapArmed = false
+                        MotionEvent.ACTION_UP -> {
+                            if (tapArmed) {
+                                tapArmed = false
+                                val dur = ev.eventTime - tapDownMs
+                                if (dur in 0L..380L &&
+                                    abs(ev.rawX - tapDownX) <= cachedTouchSlopPx &&
+                                    abs(ev.rawY - tapDownY) <= cachedTouchSlopPx
+                                ) {
+                                    mainHandler.post { onLeftIslandClicked?.invoke() }
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+            HookBridge.log("Stage 2 hooked PhoneStatusBarView.dispatchTouchEvent for Left Island tap interaction")
+        } catch (t: Throwable) {
+            recordError("hookStatusBarTapMinimal", t)
+        }
+    }
+
+    /**
+     * Opens HyperOS 4 Control Center directly via ControlCenterImpl.expand(true),
+     * falling back to Android StatusBarManager.expandSettingsPanel().
+     */
+    fun openHyperOsControlCenter(context: Context): Boolean {
+        try {
+            val mediaCtrl = mediaIslandControllerRef?.get()
+            val pluginCtrl = getObjectFieldOrNull(mediaCtrl, "dynamicIslandPluginController")
+            val controlCenter = getObjectFieldOrNull(pluginCtrl, "controlCenter")
+            if (controlCenter != null) {
+                HookBridge.callMethod(controlCenter, "expand", true)
+                return true
+            }
+        } catch (_: Throwable) {
+        }
+        return try {
+            val sbm = context.getSystemService("statusbar") ?: return false
+            try {
+                HookBridge.callMethod(sbm, "expandSettingsPanel")
+                true
+            } catch (_: Throwable) {
+                HookBridge.callMethod(sbm, "expandSettingsPanel", null)
+                true
+            }
+        } catch (t: Throwable) {
+            HookBridge.logError("openHyperOsControlCenter failed", t)
+            false
+        }
+    }
+
+    private fun restoreNativeMusicIslandIfCached() {
+        lastSuppressedMediaKey = ""
+        val ctrl = mediaIslandControllerRef?.get() ?: return
+        val h1 = lastMediaHolderRef?.get() ?: getObjectFieldOrNull(ctrl, "miuiPlayerHolder") ?: return
+        val h2 = lastMediaDummyHolderRef?.get() ?: getObjectFieldOrNull(ctrl, "miuiDummyPlayerHolder") ?: return
+        val md = lastMediaDataRef?.get() ?: getObjectFieldOrNull(ctrl, "topMediaData") ?: return
+        try {
+            HookBridge.callMethod(ctrl, "addDynamicIslandView", h1, h2, md)
+            HookBridge.log("Restored native center Music Super Island after disabling takeover")
+        } catch (_: Throwable) {
         }
     }
 
@@ -263,6 +465,11 @@ class HyperOsStatusBarHook(
                 visibility = View.GONE
                 setBaseTypeface(clock.typeface)
                 applyConfig(config)
+                setMediaVisuals(lastArtwork, lastAccentColor)
+                setPlaybackActive(lastPlaybackActive)
+                // Keep non-clickable so PhoneStatusBarView pull-down gesture is never blocked;
+                // taps are handled cleanly via PhoneStatusBarView.dispatchTouchEvent hook.
+                isClickable = false
             }
 
             val clockLp = clock.layoutParams as? ViewGroup.MarginLayoutParams
@@ -315,7 +522,7 @@ class HyperOsStatusBarHook(
                 applyVisibilityImmediate(animate = false)
             }
             onStatusChanged()
-            XposedEntry.log("Stage 2 attached BilingualLyricView into phone_status_bar_left_container (idx=$insertIndex)")
+            HookBridge.log("Stage 2 attached BilingualLyricView into phone_status_bar_left_container (idx=$insertIndex)")
         } catch (t: Throwable) {
             recordError("attachLyricView", t)
         }
@@ -365,7 +572,7 @@ class HyperOsStatusBarHook(
             val prevProxy = registeredIslandProxy
             if (prevCtrl != null && prevProxy != null) {
                 try {
-                    XposedHelpers.callMethod(prevCtrl, "removeOnIslandStatusChangedListener", prevProxy)
+                    HookBridge.callMethod(prevCtrl, "removeOnIslandStatusChangedListener", prevProxy)
                 } catch (_: Throwable) {
                 }
             }
@@ -394,12 +601,12 @@ class HyperOsStatusBarHook(
                         else -> null
                     }
                 }
-                XposedHelpers.callMethod(controller, "addOnIslandStatusChangedListener", proxy)
+                HookBridge.callMethod(controller, "addOnIslandStatusChangedListener", proxy)
                 islandControllerRef = WeakReference(controller)
                 registeredIslandProxy = proxy
                 islandListenerRegistered = true
                 islandHooked = true
-                XposedEntry.log("Registered native OnIslandStatusChangedListener proxy on live StatusBarIslandControllerImpl")
+                HookBridge.log("Registered native OnIslandStatusChangedListener proxy on live StatusBarIslandControllerImpl")
             }
 
             syncInitialIslandStateFromController(controller)
@@ -504,7 +711,8 @@ class HyperOsStatusBarHook(
         if (!islandShowing) {
             islandTooTight = false
             lyricView.setIslandConstraint(active = false, maxWidthPx = Int.MAX_VALUE)
-            islandDebugInfo = "未显示 ($modeTag)"
+            val takeoverTag = if (shouldSuppressNativeMusicIsland() && mediaIslandTakeoverHooked) " · 已接管左置音乐岛" else ""
+            islandDebugInfo = "未显示 ($modeTag$takeoverTag)"
             return
         }
 
@@ -640,8 +848,8 @@ class HyperOsStatusBarHook(
                 when {
                     areas == null || areas.isEmpty() -> tint.takeIf { it != 0 } ?: clockView.currentTextColor
                     darkDispatcherClass != null -> {
-                        (XposedHelpers.callStaticMethod(
-                            darkDispatcherClass,
+                        (HookBridge.callStaticMethod(
+                            darkDispatcherClass!!,
                             "getTint",
                             areas,
                             targetView,
@@ -657,8 +865,8 @@ class HyperOsStatusBarHook(
                     areas == null || areas.isEmpty() -> darkIntensity
                     darkDispatcherExtClass != null -> {
                         try {
-                            (XposedHelpers.callStaticMethod(
-                                darkDispatcherExtClass,
+                            (HookBridge.callStaticMethod(
+                                darkDispatcherExtClass!!,
                                 "getDarkIntensity",
                                 areas,
                                 targetView,
@@ -670,8 +878,8 @@ class HyperOsStatusBarHook(
                     }
                     darkDispatcherClass != null -> {
                         try {
-                            val inAreas = (XposedHelpers.callStaticMethod(
-                                darkDispatcherClass,
+                            val inAreas = (HookBridge.callStaticMethod(
+                                darkDispatcherClass!!,
                                 "isInAreas",
                                 areas,
                                 targetView
@@ -708,14 +916,46 @@ class HyperOsStatusBarHook(
     fun updateConfig(newConfig: LyricConfig) {
         mainHandler.post {
             try {
+                val prevSuppress = shouldSuppressNativeMusicIsland()
                 config = newConfig
+                val nowSuppress = shouldSuppressNativeMusicIsland()
+
                 val lv = lyricViewRef?.get()
                 lv?.applyConfig(newConfig)
+                lv?.isClickable = false
+
+                if (!prevSuppress && nowSuppress) {
+                    mediaIslandControllerRef?.get()?.let { suppressExistingNativeMusicIsland(it, force = true) }
+                } else if (prevSuppress && !nowSuppress) {
+                    restoreNativeMusicIslandIfCached()
+                }
+
                 recalculateIslandAvoidance()
                 if (lyricWantsVisible || lv?.visibility == View.VISIBLE) {
                     applyVisibilityImmediate(animate = false)
                 }
                 onStatusChanged()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun updateMediaVisuals(artwork: Bitmap?, accentColor: Int) {
+        runOnMain {
+            try {
+                lastArtwork = artwork
+                lastAccentColor = accentColor
+                lyricViewRef?.get()?.setMediaVisuals(artwork, accentColor)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun setPlaybackActive(playing: Boolean) {
+        runOnMain {
+            try {
+                lastPlaybackActive = playing
+                lyricViewRef?.get()?.setPlaybackActive(playing)
             } catch (_: Throwable) {
             }
         }
@@ -830,29 +1070,68 @@ class HyperOsStatusBarHook(
                 syncTintFromClock(clock)
             }
             if (wasHidden && animate) {
-                val shift = 4f * lyricView.resources.displayMetrics.density
-                lyricView.alpha = 0f
-                lyricView.translationY = shift
-                lyricView.animate().alpha(1f).translationY(0f).setDuration(220L).start()
+                if (config.leftIsland.enabled) {
+                    lyricView.pivotX = 0f
+                    lyricView.pivotY = (lyricView.height.takeIf { it > 0 } ?: 60) * 0.5f
+                    lyricView.alpha = 0f
+                    lyricView.scaleX = 0.78f
+                    lyricView.scaleY = 0.78f
+                    lyricView.translationY = 0f
+                    lyricView.animate()
+                        .alpha(1f).scaleX(1f).scaleY(1f)
+                        .setDuration(260L)
+                        .setInterpolator(leftIslandOvershoot)
+                        .start()
+                } else {
+                    val shift = 4f * lyricView.resources.displayMetrics.density
+                    lyricView.alpha = 0f
+                    lyricView.scaleX = 1f
+                    lyricView.scaleY = 1f
+                    lyricView.translationY = shift
+                    lyricView.animate().alpha(1f).translationY(0f).setDuration(220L).start()
+                }
             } else {
                 lyricView.alpha = 1f
+                lyricView.scaleX = 1f
+                lyricView.scaleY = 1f
                 lyricView.translationY = 0f
             }
         } else {
             if (lyricView.visibility == View.VISIBLE) {
                 lyricView.animate().cancel()
                 if (animate && systemClockVisible) {
-                    val shift = 4f * lyricView.resources.displayMetrics.density
-                    lyricView.animate().alpha(0f).translationY(-shift).setDuration(180L).withEndAction {
-                        if (visibilityAnimGen == gen) {
-                            lyricView.visibility = View.GONE
-                            lyricView.alpha = 1f
-                            lyricView.translationY = 0f
-                        }
-                    }.start()
+                    if (config.leftIsland.enabled) {
+                        lyricView.pivotX = 0f
+                        lyricView.pivotY = (lyricView.height.takeIf { it > 0 } ?: 60) * 0.5f
+                        lyricView.animate()
+                            .alpha(0f).scaleX(0.76f).scaleY(0.76f)
+                            .setDuration(190L)
+                            .withEndAction {
+                                if (visibilityAnimGen == gen) {
+                                    lyricView.visibility = View.GONE
+                                    lyricView.alpha = 1f
+                                    lyricView.scaleX = 1f
+                                    lyricView.scaleY = 1f
+                                    lyricView.translationY = 0f
+                                }
+                            }.start()
+                    } else {
+                        val shift = 4f * lyricView.resources.displayMetrics.density
+                        lyricView.animate().alpha(0f).translationY(-shift).setDuration(180L).withEndAction {
+                            if (visibilityAnimGen == gen) {
+                                lyricView.visibility = View.GONE
+                                lyricView.alpha = 1f
+                                lyricView.scaleX = 1f
+                                lyricView.scaleY = 1f
+                                lyricView.translationY = 0f
+                            }
+                        }.start()
+                    }
                 } else {
                     lyricView.visibility = View.GONE
                     lyricView.alpha = 1f
+                    lyricView.scaleX = 1f
+                    lyricView.scaleY = 1f
                     lyricView.translationY = 0f
                 }
             }
@@ -888,42 +1167,24 @@ class HyperOsStatusBarHook(
         return if (id != 0) root.findViewById(id) else null
     }
 
-    private fun findClassOrNull(name: String): Class<*>? = try {
-        XposedHelpers.findClass(name, classLoader)
-    } catch (_: Throwable) {
-        null
-    }
+    private fun findClassOrNull(name: String): Class<*>? =
+        HookBridge.findClassOrNull(name, classLoader)
 
-    private fun getObjectFieldOrNull(obj: Any?, fieldName: String): Any? {
-        if (obj == null) return null
-        return try {
-            XposedHelpers.getObjectField(obj, fieldName)
-        } catch (_: Throwable) {
-            null
-        }
-    }
+    private fun getObjectFieldOrNull(obj: Any?, fieldName: String): Any? =
+        HookBridge.getObjectFieldOrNull(obj, fieldName)
 
-    private fun getBooleanFieldOrDefault(obj: Any, fieldName: String, default: Boolean): Boolean = try {
-        XposedHelpers.getBooleanField(obj, fieldName)
-    } catch (_: Throwable) {
-        default
-    }
+    private fun getBooleanFieldOrDefault(obj: Any?, fieldName: String, default: Boolean): Boolean =
+        HookBridge.getBooleanField(obj, fieldName, default)
 
-    private fun getIntFieldOrDefault(obj: Any, fieldName: String, default: Int): Int = try {
-        XposedHelpers.getIntField(obj, fieldName)
-    } catch (_: Throwable) {
-        default
-    }
+    private fun getIntFieldOrDefault(obj: Any?, fieldName: String, default: Int): Int =
+        HookBridge.getIntField(obj, fieldName, default)
 
-    private fun getFloatFieldOrDefault(obj: Any, fieldName: String, default: Float): Float = try {
-        XposedHelpers.getFloatField(obj, fieldName)
-    } catch (_: Throwable) {
-        default
-    }
+    private fun getFloatFieldOrDefault(obj: Any?, fieldName: String, default: Float): Float =
+        HookBridge.getFloatField(obj, fieldName, default)
 
     private fun recordError(where: String, t: Throwable) {
         lastError = "$where: ${t.message}"
-        XposedEntry.logError(where, t)
+        HookBridge.logError(where, t)
         onStatusChanged()
     }
 
