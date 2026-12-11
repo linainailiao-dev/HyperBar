@@ -274,4 +274,69 @@ class LyricEngineUnitTest {
         val rejected = LyricMatcher.alignWordTrackToReference(wrongTrack, refTrack)
         assertNull("Expected mismatched-tempo KRC to be rejected", rejected)
     }
+
+    @Test
+    fun parseCombined_parsesEnhancedLrcWordTagsAndStripsAngleBrackets() {
+        val enhancedLrc = """
+            [00:00.00]<00:00.000>妈<00:02.100>妈<00:02.345><00:02.346>的<00:02.565>话<00:03.602>
+            [00:48.40]<00:48.401>外<00:48.840>面<00:49.201>的<00:49.559>世<00:50.000>界<00:50.459>
+        """.trimIndent()
+
+        val track = LrcParser.parseCombined(
+            trackKey = "k",
+            title = "妈妈的话",
+            artist = "Zyboy忠宇",
+            source = "LRCLIB 同步词库",
+            mainLrc = enhancedLrc,
+            durationMs = 170_000L
+        )
+        assertNotNull(track)
+        assertEquals(2, track!!.lines.size)
+
+        // Must have zero angle-bracket tags remaining in display text!
+        assertEquals("妈妈的话", track.lines[0].main)
+        assertEquals("外面的世界", track.lines[1].main)
+        assertTrue(track.lines[0].hasWordTimings)
+        assertTrue(track.lines[1].hasWordTimings)
+        assertEquals(4, track.lines[0].words.size)
+        assertEquals("的", track.lines[0].words[2].text)
+        assertEquals(2_346L, track.lines[0].words[2].startMs)
+        assertEquals(3_602L, track.lines[0].singEndTimeMs)
+        assertEquals(50_459L, track.lines[1].singEndTimeMs)
+
+        // Verify mid-word karaoke progress on line 1
+        val midSample = track.computeLineProgress(1, 49_201L)
+        assertEquals(2.0f, midSample.charProgress, 0.05f)
+
+        // Verify splitBilingualInline strips stray enhanced tags as well
+        val (cleanMain, cleanSub) = LrcParser.splitBilingualInline("<00:48.401>外<00:48.840>面\n译文")
+        assertEquals("外面", cleanMain)
+        assertEquals("译文", cleanSub)
+    }
+
+    @Test
+    fun alignWordTrackToReference_preservesExactKrcTimingOnSmallLrcPreRoll() {
+        // QQ LRC typically pre-rolls 150ms before the actual vocal starts
+        val refLrc = """
+            [00:28.75]从小的时候就经常听我妈妈讲
+            [00:31.90]长大以后不会遇上童话中的姑娘
+            [00:35.27]而我依然坚定这个世界温暖着
+            [00:38.55]直到经历过往才知是我幻想的
+        """.trimIndent()
+        val refTrack = LrcParser.parseCombined("k", "妈妈的话", "Zyboy忠宇", "QQ官方词库", refLrc)!!
+
+        val krcExact = """
+            [28900,3028]<0,265,0>从<265,202,0>小<467,183,0>的<650,2378,0>时候就经常听我妈妈讲
+            [32100,3118]<0,243,0>长<243,244,0>大<487,2631,0>以后不会遇上童话中的姑娘
+            [35450,2989]<0,184,0>而<184,181,0>我<365,2624,0>依然坚定这个世界温暖着
+            [38730,3171]<0,184,0>直<184,183,0>到<367,2804,0>经历过往才知是我幻想的
+        """.trimIndent()
+        val wordTrack = LrcParser.parseKrc("k", "妈妈的话", "Zyboy忠宇", krcExact)!!
+
+        val aligned = LyricMatcher.alignWordTrackToReference(wordTrack, refTrack)
+        assertNotNull(aligned)
+        // Small <=350ms LRC pre-roll must NOT distort KRC's exact vocal start time!
+        assertEquals(28_900L, aligned!!.lines[0].timeMs)
+        assertEquals(28_900L, aligned.lines[0].words[0].startMs)
+    }
 }

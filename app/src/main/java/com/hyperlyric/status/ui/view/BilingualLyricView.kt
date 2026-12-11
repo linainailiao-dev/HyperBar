@@ -508,7 +508,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
             islandMaxWidthPx < Int.MAX_VALUE -> min(configMaxW, islandMaxWidthPx)
             else -> min(configMaxW, (configMaxW * 0.72f).roundToInt().coerceAtLeast((72 * density).roundToInt()))
         }
-        val effectiveMaxW = min(islandCapW, availableSafeWidthPx).coerceAtLeast((44 * density).roundToInt())
+        val effectiveMaxW = min(islandCapW, availableSafeWidthPx).coerceAtLeast((28 * density).roundToInt())
 
         val parentMode = MeasureSpec.getMode(widthMeasureSpec)
         val parentSize = MeasureSpec.getSize(widthMeasureSpec)
@@ -523,7 +523,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
             config.animationMode == AnimationMode.MARQUEE_INFINITE -> maxAllowedW
             else -> {
                 val contentW = ceil(currentLayer.getDesiredWidthPx().toDouble()).toInt() + paddingLeft + paddingRight + (4 * density).roundToInt()
-                contentW.coerceIn((44 * density).roundToInt(), maxAllowedW)
+                contentW.coerceIn((28 * density).roundToInt(), maxAllowedW)
             }
         }
 

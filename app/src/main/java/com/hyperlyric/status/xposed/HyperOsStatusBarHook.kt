@@ -67,8 +67,18 @@ class HyperOsStatusBarHook(
     private val islandRect = Rect()
     private var islandTooTight: Boolean = false
     private var lastAppliedTint: Int = Color.WHITE
+    private var visibilityAnimGen: Int = 0
+
+    private inline fun runOnMain(crossinline block: () -> Unit) {
+        if (Looper.myLooper() === Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post { block() }
+        }
+    }
 
     private val islandSettleRecalcRunnable = Runnable {
+        refreshIslandStateFromController()
         recalculateIslandAvoidance()
         if (lyricWantsVisible || lyricViewRef?.get()?.visibility == View.VISIBLE) {
             applyVisibilityImmediate(animate = false)
@@ -406,6 +416,18 @@ class HyperOsStatusBarHook(
         return null
     }
 
+    private fun refreshIslandStateFromController() {
+        val ctrl = islandControllerRef?.get() ?: return
+        val stateHandler = getObjectFieldOrNull(ctrl, "islandStateHandler") ?: return
+        islandShowing = getBooleanFieldOrDefault(stateHandler, "islandShowing", islandShowing)
+        val rectObj = getObjectFieldOrNull(stateHandler, "islandRect") as? Rect
+        if (!islandShowing) {
+            islandRect.setEmpty()
+        } else if (rectObj != null) {
+            islandRect.set(rectObj)
+        }
+    }
+
     private fun syncInitialIslandStateFromController(controller: Any) {
         try {
             val stateHandler = getObjectFieldOrNull(controller, "islandStateHandler") ?: return
@@ -431,19 +453,29 @@ class HyperOsStatusBarHook(
     }
 
     private fun onIslandRectOnlyUpdated(rect: Rect) {
-        val effectiveShowing = if (!rect.isEmpty && rect.width() > 0) true else islandShowing
-        onIslandStateUpdated(effectiveShowing, rect)
+        // Read authoritative islandShowing from islandStateHandler so a trailing size callback
+        // after island dismiss NEVER resurrects islandShowing = true!
+        val ctrl = islandControllerRef?.get()
+        val handler = getObjectFieldOrNull(ctrl, "islandStateHandler")
+        val authoritativeShowing = if (handler != null) {
+            getBooleanFieldOrDefault(handler, "islandShowing", islandShowing)
+        } else {
+            islandShowing
+        }
+        onIslandStateUpdated(authoritativeShowing, rect)
     }
 
     private fun onIslandStateUpdated(showing: Boolean, rect: Rect) {
         val stateChanged = (islandShowing != showing)
         val rectChanged = (islandRect != rect)
+        val prevTooTight = islandTooTight
         islandShowing = showing
         islandRect.set(rect)
 
         recalculateIslandAvoidance()
-        if (stateChanged || rectChanged) {
+        if (stateChanged || rectChanged || prevTooTight != islandTooTight) {
             if (lyricWantsVisible || lyricViewRef?.get()?.visibility == View.VISIBLE) {
+                // Only animate when island visibility itself toggles, not on transient width jitters
                 applyVisibilityImmediate(animate = config.animateClockSwitch && stateChanged)
             }
             onStatusChanged()
@@ -452,6 +484,7 @@ class HyperOsStatusBarHook(
         mainHandler.removeCallbacks(islandSettleRecalcRunnable)
         if (showing) {
             mainHandler.postDelayed(islandSettleRecalcRunnable, 280L)
+            mainHandler.postDelayed(islandSettleRecalcRunnable, 650L)
         }
     }
 
@@ -492,23 +525,33 @@ class HyperOsStatusBarHook(
         }
 
         val loc = IntArray(2)
-        if (lyricView.visibility == View.VISIBLE && lyricView.width > 0) {
-            lyricView.getLocationOnScreen(loc)
-        } else {
-            leftContainer.getLocationOnScreen(loc)
-            val lp = lyricView.layoutParams as? ViewGroup.MarginLayoutParams
-            loc[0] += leftContainer.paddingLeft + (lp?.marginStart ?: 0)
-        }
+        val leftLoc = IntArray(2)
+        leftContainer.getLocationOnScreen(leftLoc)
+        // Strip transient IslandStretchAnimation translationX so width math matches HyperOS's own
+        // NotificationContainerIslandMonitor (getLocationInWindowWithoutTransform).
+        val baseLeftX = (leftLoc[0] - leftContainer.translationX).roundToInt()
+        val lp = lyricView.layoutParams as? ViewGroup.MarginLayoutParams
         val isRtl = leftContainer.layoutDirection == View.LAYOUT_DIRECTION_RTL
-        val safetyMarginPx = (10f * density).roundToInt()
-        val minReadableWidthPx = (48f * density).roundToInt()
+
+        val lyricStartX = if (config.hideClock) {
+            // When hideClock is enabled, clock is GONE and lyric always starts at leftContainer's
+            // own leading edge (never use a stale lyricView.getLocationOnScreen offset by clock!).
+            baseLeftX + leftContainer.paddingLeft + (lp?.marginStart ?: 0)
+        } else if (lyricView.visibility == View.VISIBLE && lyricView.width > 0) {
+            lyricView.getLocationOnScreen(loc)
+            (loc[0] - leftContainer.translationX).roundToInt()
+        } else {
+            val clockW = clockRef?.get()?.takeIf { it.visibility == View.VISIBLE }?.width ?: 0
+            baseLeftX + leftContainer.paddingLeft + clockW + (lp?.marginStart ?: 0)
+        }
+
+        val safetyMarginPx = (4f * density).roundToInt()
+        val minReadableWidthPx = (30f * density).roundToInt()
 
         val gapPx = if (!isRtl) {
-            islandRect.left - loc[0] - safetyMarginPx
+            islandRect.left - lyricStartX - safetyMarginPx
         } else {
-            val leftLoc = IntArray(2)
-            leftContainer.getLocationOnScreen(leftLoc)
-            val lyricEndX = leftLoc[0] + leftContainer.width - leftContainer.paddingRight
+            val lyricEndX = baseLeftX + leftContainer.width - leftContainer.paddingRight
             lyricEndX - islandRect.right - safetyMarginPx
         }
 
@@ -649,9 +692,19 @@ class HyperOsStatusBarHook(
     }
 
     fun setLyricVisible(visible: Boolean) {
-        mainHandler.post {
+        runOnMain {
             try {
-                if (lyricWantsVisible == visible) return@post
+                val lv = lyricViewRef?.get()
+                if (lyricWantsVisible == visible) {
+                    // Self-heal if lyricWantsVisible is already true but view got left hidden/faded
+                    // (e.g. after a transient multi-app Super Island resize).
+                    if (visible && lv != null && (lv.visibility != View.VISIBLE || lv.alpha < 0.99f)) {
+                        refreshIslandStateFromController()
+                        recalculateIslandAvoidance()
+                        applyVisibilityImmediate(animate = false)
+                    }
+                    return@runOnMain
+                }
                 lyricWantsVisible = visible
                 if (visible) {
                     clockRef?.get()?.let { syncTintFromClock(it) }
@@ -671,7 +724,7 @@ class HyperOsStatusBarHook(
         lineIndex: Int,
         isTimed: Boolean
     ) {
-        mainHandler.post {
+        runOnMain {
             try {
                 lyricViewRef?.get()?.updateLyricLine(main, sub, durationMs, animate, lineIndex, isTimed)
             } catch (_: Throwable) {
@@ -680,7 +733,7 @@ class HyperOsStatusBarHook(
     }
 
     fun updateTrackLines(lines: List<LyricLine>, startIndex: Int) {
-        mainHandler.post {
+        runOnMain {
             try {
                 lyricViewRef?.get()?.setTrackLinesForVerticalMode(lines, startIndex)
             } catch (_: Throwable) {
@@ -689,7 +742,7 @@ class HyperOsStatusBarHook(
     }
 
     fun updateLineProgress(progress: Float, isTimed: Boolean, charProgress: Float = -1f) {
-        mainHandler.post {
+        runOnMain {
             try {
                 lyricViewRef?.get()?.updateLineProgress(progress, isTimed, charProgress)
             } catch (_: Throwable) {
@@ -698,7 +751,7 @@ class HyperOsStatusBarHook(
     }
 
     fun clearLyric() {
-        mainHandler.post {
+        runOnMain {
             try {
                 lyricWantsVisible = false
                 lyricViewRef?.get()?.clearContent()
@@ -709,7 +762,7 @@ class HyperOsStatusBarHook(
     }
 
     fun setScreenInteractive(interactive: Boolean) {
-        mainHandler.post {
+        runOnMain {
             try {
                 lyricViewRef?.get()?.setScreenInteractive(interactive)
             } catch (_: Throwable) {
@@ -725,6 +778,7 @@ class HyperOsStatusBarHook(
                 (config.islandAvoidanceMode == IslandAvoidanceMode.SHRINK && islandTooTight)
             )
         val shouldShowLyric = config.enabled && lyricWantsVisible && systemClockVisible && !hiddenByIsland
+        val gen = ++visibilityAnimGen
 
         if (shouldShowLyric) {
             if (config.hideClock) {
@@ -737,19 +791,22 @@ class HyperOsStatusBarHook(
                 clock.visibility = View.VISIBLE
                 clock.alpha = 1f
             }
-            if (lyricView.visibility != View.VISIBLE) {
-                lyricView.animate().cancel()
+            // ALWAYS cancel any in-flight hide animation even when visibility is still VISIBLE,
+            // otherwise a stale withEndAction would hide lyricView after an island morph settles!
+            lyricView.animate().cancel()
+            val wasHidden = lyricView.visibility != View.VISIBLE
+            if (wasHidden) {
                 lyricView.visibility = View.VISIBLE
                 syncTintFromClock(clock)
-                if (animate) {
-                    val shift = 4f * lyricView.resources.displayMetrics.density
-                    lyricView.alpha = 0f
-                    lyricView.translationY = shift
-                    lyricView.animate().alpha(1f).translationY(0f).setDuration(220L).start()
-                } else {
-                    lyricView.alpha = 1f
-                    lyricView.translationY = 0f
-                }
+            }
+            if (wasHidden && animate) {
+                val shift = 4f * lyricView.resources.displayMetrics.density
+                lyricView.alpha = 0f
+                lyricView.translationY = shift
+                lyricView.animate().alpha(1f).translationY(0f).setDuration(220L).start()
+            } else {
+                lyricView.alpha = 1f
+                lyricView.translationY = 0f
             }
         } else {
             if (lyricView.visibility == View.VISIBLE) {
@@ -757,9 +814,11 @@ class HyperOsStatusBarHook(
                 if (animate && systemClockVisible) {
                     val shift = 4f * lyricView.resources.displayMetrics.density
                     lyricView.animate().alpha(0f).translationY(-shift).setDuration(180L).withEndAction {
-                        lyricView.visibility = View.GONE
-                        lyricView.alpha = 1f
-                        lyricView.translationY = 0f
+                        if (visibilityAnimGen == gen) {
+                            lyricView.visibility = View.GONE
+                            lyricView.alpha = 1f
+                            lyricView.translationY = 0f
+                        }
                     }.start()
                 } else {
                     lyricView.visibility = View.GONE

@@ -72,6 +72,8 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
 
     private var scrollOffsetPx: Float = 0f
     private var targetScrollOffsetPx: Float = 0f
+    private var lastExactSungPx: Float = 0f
+    private var pendingLayoutAfterTextChange: Boolean = false
     private var scrollElapsedMs: Float = 0f
     private var isAnimatingScroll: Boolean = false
     private var lastFrameNanos: Long = 0L
@@ -115,15 +117,15 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
                     Choreographer.getInstance().postFrameCallback(this)
                 }
 
-                // 2. Lyric-progress-synced scroll: NEVER scrolls before sung lyric reaches anchor!
+                // 2. Lyric-progress-synced scroll: locks tightly to the exact sung glyph with minimal lag
                 syncScrollToLyric && hasTimedProgress -> {
                     val diff = targetScrollOffsetPx - scrollOffsetPx
-                    if (abs(diff) <= 0.4f) {
+                    if (abs(diff) <= 0.35f) {
                         scrollOffsetPx = targetScrollOffsetPx
                         isAnimatingScroll = false
                         invalidate()
                     } else {
-                        val blend = 1f - exp(-12f * dtSec)
+                        val blend = 1f - exp(-28f * dtSec)
                         scrollOffsetPx += diff * blend
                         invalidate()
                         Choreographer.getInstance().postFrameCallback(this)
@@ -253,12 +255,14 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         lineDurationMs = durationMs.coerceAtLeast(1000L)
         if (textChanged) {
             textWidthPx = if (newText.isEmpty()) 0f else textPaint.measureText(newText)
+            pendingLayoutAfterTextChange = true
             invalidateShaderCache()
             requestLayout()
         }
         if (resetScroll || textChanged) {
             scrollOffsetPx = 0f
             targetScrollOffsetPx = 0f
+            lastExactSungPx = 0f
             scrollElapsedMs = 0f
             lineProgress = 0f
             lastFrameNanos = 0L
@@ -286,9 +290,10 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         val timedModeChanged = (hasTimedProgress != isTimed)
         hasTimedProgress = isTimed
         lineProgress = pixelRatio
+        lastExactSungPx = exactSungPx
 
         var needsInvalidate = false
-        if (abs(karaokeProgress - pixelRatio) >= 0.003f) {
+        if (abs(karaokeProgress - pixelRatio) >= 0.002f) {
             karaokeProgress = pixelRatio
             if (karaokeEnabled) needsInvalidate = true
         }
@@ -297,15 +302,16 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
             restartScrollMode()
         }
 
-        if (syncScrollToLyric && isTimed && !forceLoop) {
+        if (syncScrollToLyric && isTimed && !forceLoop && !pendingLayoutAfterTextChange) {
             val boxW = (width - paddingLeft - paddingRight).toFloat()
             if (boxW > 0f && textWidthPx > boxW + 2f * density) {
                 val overflow = (textWidthPx - boxW + 4f * density).coerceAtLeast(0f)
-                // Keep text completely still until exact sung glyph reaches 55% of the visible box!
-                val anchorX = boxW * 0.55f
+                // Anchor sung glyph at ~38% of visible box so ~62% of upcoming text stays readable ahead
+                // and fast/long lines never crowd into the right edge fade zone.
+                val anchorX = boxW * 0.38f
                 val newTarget = (exactSungPx - anchorX).coerceIn(0f, overflow)
                 targetScrollOffsetPx = newTarget
-                if (abs(targetScrollOffsetPx - scrollOffsetPx) > 0.5f) {
+                if (abs(targetScrollOffsetPx - scrollOffsetPx) > 0.35f) {
                     ensureScrollLoopRunning()
                 }
             } else {
@@ -348,6 +354,8 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         this.textWidthPx = other.textWidthPx
         this.scrollOffsetPx = other.scrollOffsetPx
         this.targetScrollOffsetPx = other.targetScrollOffsetPx
+        this.lastExactSungPx = other.lastExactSungPx
+        this.pendingLayoutAfterTextChange = false
         this.pausedForOutgoing = true
         stopScrollLoop()
         invalidateShaderCache()
@@ -395,9 +403,9 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
             ensureScrollLoopRunning()
         } else if (syncScrollToLyric && hasTimedProgress) {
             val overflow = (textWidthPx - boxW + 4f * density).coerceAtLeast(0f)
-            val anchorX = boxW * 0.55f
-            targetScrollOffsetPx = (textWidthPx * lineProgress - anchorX).coerceIn(0f, overflow)
-            if (abs(targetScrollOffsetPx - scrollOffsetPx) > 0.5f) {
+            val anchorX = boxW * 0.38f
+            targetScrollOffsetPx = (lastExactSungPx - anchorX).coerceIn(0f, overflow)
+            if (abs(targetScrollOffsetPx - scrollOffsetPx) > 0.35f) {
                 ensureScrollLoopRunning()
             }
         } else {
@@ -413,6 +421,24 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         val measuredW = resolveSize(desiredW, widthMeasureSpec)
         val measuredH = resolveSize(desiredH, heightMeasureSpec)
         setMeasuredDimension(measuredW, measuredH)
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        if (pendingLayoutAfterTextChange) {
+            pendingLayoutAfterTextChange = false
+            val boxW = (width - paddingLeft - paddingRight).toFloat()
+            if (syncScrollToLyric && hasTimedProgress && !forceLoop && boxW > 0f && textWidthPx > boxW + 2f * density) {
+                val overflow = (textWidthPx - boxW + 4f * density).coerceAtLeast(0f)
+                val target = (lastExactSungPx - boxW * 0.38f).coerceIn(0f, overflow)
+                targetScrollOffsetPx = target
+                if (scrollElapsedMs < 180f) {
+                    scrollOffsetPx = target
+                } else if (abs(targetScrollOffsetPx - scrollOffsetPx) > 0.35f) {
+                    ensureScrollLoopRunning()
+                }
+            }
+        }
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {

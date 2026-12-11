@@ -117,14 +117,23 @@ object LyricMatcher {
             return null
         }
 
-        // Shift every line & word timestamp in wordTrack by medianDelta, and inherit reference translation if missing
+        // Line-level LRC timestamps routinely pre-roll 100-300ms before the actual first vocal syllable,
+        // whereas KRC/YRC word timestamps mark exact vocal emission. Preserve KRC exact timing when the
+        // two masters already agree within ±350ms, and only shift on genuine mastering/intro offsets!
+        val effectiveShift = if (abs(medianDelta) <= 350L) 0L else medianDelta
+
+        // Shift every line & word timestamp in wordTrack by effectiveShift, and inherit reference translation if missing
         val refHasTrans = referenceTrack.lines.any { it.sub.isNotBlank() }
         val shiftedLines = wordTrack.lines.map { line ->
-            val newTime = (line.timeMs + medianDelta).coerceAtLeast(0L)
-            val newEnd = (line.endTimeMs + medianDelta).coerceAtLeast(newTime + 300L)
-            val newSingEnd = (line.singEndTimeMs + medianDelta).coerceIn(newTime + 250L, newEnd)
-            val newWords = line.words.map { w ->
-                w.copy(startMs = (w.startMs + medianDelta).coerceAtLeast(0L))
+            val newTime = (line.timeMs + effectiveShift).coerceAtLeast(0L)
+            val newEnd = (line.endTimeMs + effectiveShift).coerceAtLeast(newTime + 300L)
+            val newSingEnd = (line.singEndTimeMs + effectiveShift).coerceIn(newTime + 250L, newEnd)
+            val newWords = if (effectiveShift == 0L) {
+                line.words
+            } else {
+                line.words.map { w ->
+                    w.copy(startMs = (w.startMs + effectiveShift).coerceAtLeast(0L))
+                }
             }
             val filledSub = if (line.sub.isBlank() && refHasTrans) {
                 findClosestReferenceSub(newTime, referenceTrack.lines)
@@ -140,10 +149,10 @@ object LyricMatcher {
             )
         }
 
-        val shiftNote = if (abs(medianDelta) >= 80L) {
-            "对齐${if (medianDelta > 0) "+" else ""}${medianDelta}ms"
+        val shiftNote = if (effectiveShift != 0L) {
+            "对齐${if (effectiveShift > 0) "+" else ""}${effectiveShift}ms"
         } else {
-            "同轴对齐"
+            "同轴校验"
         }
         return wordTrack.copy(
             source = "${wordTrack.source}·$shiftNote",

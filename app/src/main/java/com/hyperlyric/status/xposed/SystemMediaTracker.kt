@@ -153,9 +153,17 @@ class SystemMediaTracker(
 
     private fun updateActiveController(controllers: List<MediaController>?) {
         val list = controllers.orEmpty()
-        val chosen = list.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+        fun hasTitle(c: MediaController): Boolean =
+            !c.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
+
+        // Prefer a playing session that actually carries song metadata so silent/non-music sessions
+        // created by other apps (e.g. apps showing another Super Island) cannot hijack lyrics.
+        val chosen = list.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING && hasTitle(it) }
+            ?: list.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+            ?: list.firstOrNull { it.playbackState?.state == PlaybackState.STATE_BUFFERING && hasTitle(it) }
             ?: list.firstOrNull { it.playbackState?.state == PlaybackState.STATE_BUFFERING }
             ?: list.firstOrNull { it.sessionToken == activeController?.sessionToken }
+            ?: list.firstOrNull { hasTitle(it) }
             ?: list.firstOrNull()
 
         if (chosen == null) {

@@ -17,7 +17,8 @@ import kotlin.math.abs
  */
 object LrcParser {
 
-    private val TIME_TAG_REGEX = Regex("""\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?]""")
+    private val TIME_TAG_REGEX = Regex("""\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,6}))?]""")
+    private val ENHANCED_TIME_TAG_REGEX = Regex("""<(\d{1,3}):(\d{1,2})(?:[.:](\d{1,6}))?>""")
     private val OFFSET_TAG_REGEX = Regex("""\[offset:\s*([+-]?\d+)\s*]""", RegexOption.IGNORE_CASE)
     private val YRC_LINE_REGEX = Regex("""^\[(\d+),(\d+)](.*)$""")
     private val YRC_WORD_REGEX = Regex("""\((\d+),(\d+),\d+\)([^(]*)""")
@@ -364,20 +365,94 @@ object LrcParser {
                 inLatinWord = false
             }
         }
-        val estimated = (cjkCount * 330L) + (latinWordCount * 380L) + 600L
-        return estimated.coerceIn(1400L, 8500L)
+        val estimated = (cjkCount * 245L) + (latinWordCount * 300L) + 450L
+        return estimated.coerceIn(1200L, 6800L)
     }
 
     fun splitBilingualInline(raw: String): Pair<String, String> {
-        val trimmed = raw.trim()
-        if (trimmed.contains('\n')) {
-            val parts = trimmed.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
+        val cleaned = stripInlineTimeTags(raw)
+        if (cleaned.contains('\n')) {
+            val parts = cleaned.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
             if (parts.size >= 2) {
                 return parts[0] to parts[1]
             }
             return (parts.firstOrNull().orEmpty()) to ""
         }
-        return trimmed to ""
+        return cleaned to ""
+    }
+
+    fun stripInlineTimeTags(raw: String): String {
+        val noBracket = TIME_TAG_REGEX.replace(raw, "")
+        return ENHANCED_TIME_TAG_REGEX.replace(noBracket, "").trim()
+    }
+
+    private fun parseClockTagMs(minStr: String, secStr: String, fracStr: String, offsetMs: Long): Long? {
+        val min = minStr.toLongOrNull() ?: return null
+        val sec = secStr.toLongOrNull() ?: return null
+        val ms = when (fracStr.length) {
+            0 -> 0L
+            1 -> (fracStr.toLongOrNull() ?: 0L) * 100L
+            2 -> (fracStr.toLongOrNull() ?: 0L) * 10L
+            else -> (fracStr.take(3).toLongOrNull() ?: 0L)
+        }
+        return (min * 60_000L + sec * 1_000L + ms - offsetMs).coerceAtLeast(0L)
+    }
+
+    /**
+     * Parses Enhanced LRC word tags (`<mm:ss.xxx>word<mm:ss.xxx>...`) into clean text + WordTimings,
+     * stripping all `<...>` tags even if empty or out-of-order.
+     */
+    private fun parseEnhancedBody(
+        rawBody: String,
+        lineStartMs: Long,
+        offsetMs: Long
+    ): Pair<String, List<WordTiming>> {
+        val tagMatches = ENHANCED_TIME_TAG_REGEX.findAll(rawBody).toList()
+        if (tagMatches.isEmpty()) {
+            return rawBody.trim() to emptyList()
+        }
+
+        val parsedTags = tagMatches.mapNotNull { m ->
+            val ts = parseClockTagMs(m.groupValues[1], m.groupValues[2], m.groupValues[3], offsetMs)
+            if (ts != null) m to ts else null
+        }
+        if (parsedTags.isEmpty()) {
+            return ENHANCED_TIME_TAG_REGEX.replace(rawBody, "").trim() to emptyList()
+        }
+
+        val words = mutableListOf<WordTiming>()
+        val rawConcat = StringBuilder()
+
+        val prefix = rawBody.substring(0, parsedTags.first().first.range.first)
+        if (prefix.isNotEmpty()) {
+            val dur = (parsedTags.first().second - lineStartMs).coerceIn(80L, 4000L)
+            words.add(WordTiming(lineStartMs, dur, prefix))
+            rawConcat.append(prefix)
+        }
+
+        for (i in parsedTags.indices) {
+            val (match, startTs) = parsedTags[i]
+            val segStart = match.range.last + 1
+            val segEnd = parsedTags.getOrNull(i + 1)?.first?.range?.first ?: rawBody.length
+            if (segEnd <= segStart) continue
+
+            val chunk = rawBody.substring(segStart, segEnd)
+            if (chunk.isEmpty()) continue
+
+            val nextTs = parsedTags.getOrNull(i + 1)?.second
+            val durMs = if (nextTs != null) {
+                (nextTs - startTs).coerceAtLeast(30L)
+            } else {
+                (chunk.length * 260L).coerceIn(220L, 1200L)
+            }
+            words.add(WordTiming(startTs, durMs, chunk))
+            rawConcat.append(chunk)
+        }
+
+        val rawFull = rawConcat.toString()
+        val cleanText = rawFull.trim()
+        val alignedWords = alignWordsToTrimmedText(words, rawFull)
+        return cleanText to alignedWords
     }
 
     private fun parseLrcEntries(rawLrc: String): List<RawEntry> {
@@ -394,27 +469,50 @@ object LrcParser {
             val matches = TIME_TAG_REGEX.findAll(line).toList()
             if (matches.isEmpty()) continue
 
-            val text = TIME_TAG_REGEX.replace(line, "").trim()
-            val isMarker = text.isEmpty() || text == "//" || text == "纯音乐，请欣赏"
+            val rawBody = TIME_TAG_REGEX.replace(line, "").trim()
+            val plainCheck = ENHANCED_TIME_TAG_REGEX.replace(rawBody, "").trim()
+            val isMarker = plainCheck.isEmpty() || plainCheck == "//" || plainCheck == "纯音乐，请欣赏"
 
             for (m in matches) {
-                val min = m.groupValues[1].toLongOrNull() ?: continue
-                val sec = m.groupValues[2].toLongOrNull() ?: continue
-                val fracStr = m.groupValues[3]
-                val ms = when (fracStr.length) {
-                    0 -> 0L
-                    1 -> (fracStr.toLongOrNull() ?: 0L) * 100L
-                    2 -> (fracStr.toLongOrNull() ?: 0L) * 10L
-                    else -> (fracStr.take(3).toLongOrNull() ?: 0L)
-                }
-                val ts = (min * 60_000L + sec * 1_000L + ms - offsetMs).coerceAtLeast(0L)
-                entries.add(
-                    RawEntry(
-                        timeMs = ts,
-                        text = if (isMarker) "" else text,
-                        isExplicitEndMarker = isMarker
+                val ts = parseClockTagMs(
+                    m.groupValues[1],
+                    m.groupValues[2],
+                    m.groupValues[3],
+                    offsetMs
+                ) ?: continue
+
+                if (isMarker) {
+                    entries.add(
+                        RawEntry(
+                            timeMs = ts,
+                            text = "",
+                            isExplicitEndMarker = true
+                        )
                     )
-                )
+                } else {
+                    val (cleanText, enhancedWords) = parseEnhancedBody(rawBody, ts, offsetMs)
+                    val shiftedWords = if (enhancedWords.isNotEmpty() && matches.size > 1) {
+                        val baseStart = enhancedWords.first().startMs
+                        if (abs(ts - baseStart) > 2000L) {
+                            val delta = ts - baseStart
+                            enhancedWords.map { w -> w.copy(startMs = (w.startMs + delta).coerceAtLeast(0L)) }
+                        } else {
+                            enhancedWords
+                        }
+                    } else {
+                        enhancedWords
+                    }
+                    val singEnd = shiftedWords.lastOrNull()?.let { it.startMs + it.durationMs } ?: -1L
+                    entries.add(
+                        RawEntry(
+                            timeMs = ts,
+                            singEndTimeMs = singEnd,
+                            text = cleanText,
+                            words = shiftedWords,
+                            isExplicitEndMarker = false
+                        )
+                    )
+                }
             }
         }
         return entries.sortedBy { it.timeMs }

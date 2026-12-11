@@ -94,7 +94,7 @@ object SystemUiLyricCoordinator {
         override fun run() {
             if (!tickerRunning || !screenInteractive) return
             onTick()
-            mainHandler?.postDelayed(this, 45L)
+            mainHandler?.postDelayed(this, 25L)
         }
     }
 
