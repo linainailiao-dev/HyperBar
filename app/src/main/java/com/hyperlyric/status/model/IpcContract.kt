@@ -57,6 +57,7 @@ data class SystemUiStatus(
     val darkHooked: Boolean = false,
     val islandHooked: Boolean = false,
     val notifHooked: Boolean = false,
+    val notifGridHooked: Boolean = false,
     val mediaHooked: Boolean = false,
     val activeSource: String = "无",
     val currentTrackTitle: String = "",
@@ -64,6 +65,7 @@ data class SystemUiStatus(
     val currentSubLine: String = "",
     val calibrationOffsetMs: Long = 0L,
     val islandDebugInfo: String = "",
+    val notifGridDebugInfo: String = "",
     val syncDebugInfo: String = "",
     val lastError: String = ""
 ) {
@@ -77,6 +79,7 @@ data class SystemUiStatus(
         obj.put("darkHooked", darkHooked)
         obj.put("islandHooked", islandHooked)
         obj.put("notifHooked", notifHooked)
+        obj.put("notifGridHooked", notifGridHooked)
         obj.put("mediaHooked", mediaHooked)
         obj.put("activeSource", activeSource)
         obj.put("currentTrackTitle", currentTrackTitle)
@@ -84,6 +87,7 @@ data class SystemUiStatus(
         obj.put("currentSubLine", currentSubLine)
         obj.put("calibrationOffsetMs", calibrationOffsetMs)
         obj.put("islandDebugInfo", islandDebugInfo)
+        obj.put("notifGridDebugInfo", notifGridDebugInfo)
         obj.put("syncDebugInfo", syncDebugInfo)
         obj.put("lastError", lastError)
         return obj.toString()
@@ -103,6 +107,7 @@ data class SystemUiStatus(
                     darkHooked = obj.optBoolean("darkHooked", false),
                     islandHooked = obj.optBoolean("islandHooked", false),
                     notifHooked = obj.optBoolean("notifHooked", false),
+                    notifGridHooked = obj.optBoolean("notifGridHooked", false),
                     mediaHooked = obj.optBoolean("mediaHooked", false),
                     activeSource = obj.optString("activeSource", "无"),
                     currentTrackTitle = obj.optString("currentTrackTitle", ""),
@@ -110,6 +115,7 @@ data class SystemUiStatus(
                     currentSubLine = obj.optString("currentSubLine", ""),
                     calibrationOffsetMs = obj.optLong("calibrationOffsetMs", 0L),
                     islandDebugInfo = obj.optString("islandDebugInfo", ""),
+                    notifGridDebugInfo = obj.optString("notifGridDebugInfo", ""),
                     syncDebugInfo = obj.optString("syncDebugInfo", ""),
                     lastError = obj.optString("lastError", "")
                 )

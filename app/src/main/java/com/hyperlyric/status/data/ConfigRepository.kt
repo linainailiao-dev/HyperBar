@@ -3,6 +3,7 @@ package com.hyperlyric.status.data
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import com.hyperlyric.status.model.AppThemeConfig
 import com.hyperlyric.status.model.IpcContract
 import com.hyperlyric.status.model.LyricConfig
 import com.hyperlyric.status.model.SystemUiStatus
@@ -21,6 +22,17 @@ class ConfigRepository private constructor(private val appContext: Context) {
 
     private val _statusFlow = MutableStateFlow(readStatusFromDisk())
     val statusFlow: StateFlow<SystemUiStatus> = _statusFlow.asStateFlow()
+
+    private val _themeFlow = MutableStateFlow(readThemeFromDisk())
+    val themeFlow: StateFlow<AppThemeConfig> = _themeFlow.asStateFlow()
+
+    fun getThemeConfig(): AppThemeConfig = _themeFlow.value
+
+    fun updateThemeConfig(transform: (AppThemeConfig) -> AppThemeConfig) {
+        val updated = transform(_themeFlow.value)
+        _themeFlow.value = updated
+        prefs.edit().putString(KEY_THEME, updated.toJson()).apply()
+    }
 
     fun getConfig(): LyricConfig = _configFlow.value
 
@@ -104,10 +116,14 @@ class ConfigRepository private constructor(private val appContext: Context) {
     private fun readStatusFromDisk(): SystemUiStatus =
         SystemUiStatus.fromJson(prefs.getString(KEY_STATUS, null))
 
+    private fun readThemeFromDisk(): AppThemeConfig =
+        AppThemeConfig.fromJson(prefs.getString(KEY_THEME, null))
+
     companion object {
         private const val PREFS_NAME = "hyper_status_lyric_prefs"
         private const val KEY_CONFIG = "lyric_config_json"
         private const val KEY_STATUS = "systemui_status_json"
+        private const val KEY_THEME = "app_theme_config_json"
 
         @Volatile
         private var instance: ConfigRepository? = null

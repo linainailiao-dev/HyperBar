@@ -4,7 +4,9 @@ import android.graphics.Color as AndroidColor
 import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,32 +29,45 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.outlined.Home
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -64,6 +79,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -85,22 +103,520 @@ import com.hyperlyric.status.ui.view.BilingualLyricView
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
+private enum class RootTab(val label: String) {
+    HOME("主页"),
+    SETTINGS("设置")
+}
+
+private enum class DetailPage {
+    NONE,
+    LYRICS,
+    NOTIF_GRID
+}
+
 private enum class PreviewWallpaper(val label: String, val darkText: Boolean) {
     DARK("深色壁纸", false),
     LIGHT("浅色反色", true),
     CRIMSON("音乐深红", false)
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(configRepository: ConfigRepository) {
-    val context = LocalContext.current
     val config by configRepository.configFlow.collectAsStateWithLifecycle()
     val status by configRepository.statusFlow.collectAsStateWithLifecycle()
+    val themeConfig by configRepository.themeFlow.collectAsStateWithLifecycle()
+    var selectedTab by remember { mutableStateOf(RootTab.HOME) }
+    var detailPage by remember { mutableStateOf(DetailPage.NONE) }
+    var isTestingRealStatusBar by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = detailPage != DetailPage.NONE || selectedTab != RootTab.HOME) {
+        if (detailPage != DetailPage.NONE) {
+            detailPage = DetailPage.NONE
+        } else {
+            selectedTab = RootTab.HOME
+        }
+    }
+
+    when (detailPage) {
+        DetailPage.LYRICS -> LyricSettingsScreen(
+            config = config,
+            status = status,
+            configRepository = configRepository,
+            isTestingRealStatusBar = isTestingRealStatusBar,
+            onTestingChanged = { isTestingRealStatusBar = it },
+            onBack = { detailPage = DetailPage.NONE }
+        )
+
+        DetailPage.NOTIF_GRID -> NotifGridSettingsScreen(
+            config = config,
+            status = status,
+            configRepository = configRepository,
+            onBack = { detailPage = DetailPage.NONE }
+        )
+
+        DetailPage.NONE -> {
+            Scaffold(
+                containerColor = MaterialTheme.colorScheme.background,
+                topBar = {
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.background,
+                            scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer
+                        ),
+                        title = {
+                            Column {
+                                Text(
+                                    text = if (selectedTab == RootTab.HOME) "HyperBar" else "设置",
+                                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                                Text(
+                                    text = if (selectedTab == RootTab.HOME) {
+                                        "HyperOS 4 状态栏增强 · 仅勾系统界面"
+                                    } else {
+                                        "外观配色 · 开源库 · 致谢与关于"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        },
+                        actions = {
+                            if (selectedTab == RootTab.HOME) {
+                                FilledTonalIconButton(
+                                    onClick = { configRepository.pingSystemUi() },
+                                    modifier = Modifier.padding(end = 8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = "刷新 SystemUI 状态"
+                                    )
+                                }
+                            }
+                        }
+                    )
+                },
+                bottomBar = {
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainer
+                    ) {
+                        NavigationBarItem(
+                            selected = selectedTab == RootTab.HOME,
+                            onClick = { selectedTab = RootTab.HOME },
+                            icon = {
+                                Icon(
+                                    imageVector = if (selectedTab == RootTab.HOME) Icons.Rounded.Home else Icons.Outlined.Home,
+                                    contentDescription = RootTab.HOME.label
+                                )
+                            },
+                            label = { Text(RootTab.HOME.label) }
+                        )
+                        NavigationBarItem(
+                            selected = selectedTab == RootTab.SETTINGS,
+                            onClick = { selectedTab = RootTab.SETTINGS },
+                            icon = {
+                                Icon(
+                                    imageVector = if (selectedTab == RootTab.SETTINGS) Icons.Rounded.Settings else Icons.Outlined.Settings,
+                                    contentDescription = RootTab.SETTINGS.label
+                                )
+                            },
+                            label = { Text(RootTab.SETTINGS.label) }
+                        )
+                    }
+                }
+            ) { innerPadding ->
+                when (selectedTab) {
+                    RootTab.HOME -> HomeHubContent(
+                        config = config,
+                        status = status,
+                        configRepository = configRepository,
+                        contentPadding = innerPadding,
+                        onOpenLyrics = { detailPage = DetailPage.LYRICS },
+                        onOpenNotifGrid = { detailPage = DetailPage.NOTIF_GRID }
+                    )
+
+                    RootTab.SETTINGS -> SettingsScreen(
+                        themeConfig = themeConfig,
+                        configRepository = configRepository,
+                        contentPadding = innerPadding
+                    )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun HomeHubContent(
+    config: LyricConfig,
+    status: SystemUiStatus,
+    configRepository: ConfigRepository,
+    contentPadding: PaddingValues,
+    onOpenLyrics: () -> Unit,
+    onOpenNotifGrid: () -> Unit
+) {
+    val active = status.connected && status.statusBarBound
+    val selfHooked = remember { ModuleStatus.isSelfHooked() }
+    val statusContainer = if (active) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        MaterialTheme.colorScheme.errorContainer
+    }
+    val onStatusContainer = if (active) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onErrorContainer
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = contentPadding.calculateTopPadding() + 8.dp,
+            bottom = contentPadding.calculateBottomPadding() + 20.dp
+        ),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // 1. MD3 Tonal Hero Activation Status Card
+        item {
+            Card(
+                shape = RoundedCornerShape(26.dp),
+                colors = CardDefaults.cardColors(containerColor = statusContainer)
+            ) {
+                Column(modifier = Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(onStatusContainer.copy(alpha = 0.12f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (active) Icons.Rounded.CheckCircle else Icons.Rounded.Warning,
+                                contentDescription = null,
+                                tint = onStatusContainer,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (active) "已激活 · SystemUI (PID ${status.systemUiPid})" else "未检测到 SystemUI 心跳",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = onStatusContainer
+                            )
+                            Text(
+                                text = if (active) {
+                                    val lyricState = if (config.enabled) "双语歌词开启" else "双语歌词关闭"
+                                    val gridState = if (config.notifGrid.enabled) "通知四宫格开启" else "通知四宫格关闭"
+                                    "$lyricState · $gridState"
+                                } else if (selfHooked) {
+                                    "请确认作用域勾选了「系统界面 (com.android.systemui)」并重启系统界面"
+                                } else {
+                                    "请在 JingMatrix/Vector 或 LSPosed 中启用 HyperBar，作用域仅勾选「系统界面」"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = onStatusContainer.copy(alpha = 0.85f)
+                            )
+                        }
+                    }
+
+                    if (active) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            HookBadge("状态栏挂载", status.statusBarBound)
+                            HookBadge("MiuiClock", status.clockHooked)
+                            HookBadge("明暗反色", status.darkHooked)
+                            HookBadge("超级岛监听", status.islandHooked)
+                            HookBadge("通知四宫格", status.notifGridHooked)
+                            HookBadge("通知歌词", status.notifHooked)
+                            HookBadge("MediaSession", status.mediaHooked)
+                        }
+                        if (status.islandDebugInfo.isNotBlank()) {
+                            Text(
+                                text = "超级岛实时状态：${status.islandDebugInfo}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = onStatusContainer.copy(alpha = 0.88f)
+                            )
+                        }
+                    }
+
+                    if (status.lastError.isNotBlank()) {
+                        Text(
+                            text = "最近诊断日志：${status.lastError}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            }
+        }
+
+        // 2. MD3 Feature Grid List Box (功能宫格列表框)
+        item {
+            SectionCard(title = "功能宫格", badge = "独立模块 · 点击配置") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    FeatureGridTile(
+                        modifier = Modifier.weight(1f),
+                        title = "状态栏双语歌词",
+                        subtitle = "时钟位双语 · 12种动效\n逐字卡拉OK与对轴",
+                        enabledContainer = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                        accentColor = MaterialTheme.colorScheme.primary,
+                        enabled = config.enabled,
+                        liveHint = if (config.enabled) {
+                            status.currentTrackTitle.ifBlank { status.activeSource.ifBlank { "待机中" } }
+                        } else {
+                            "已关闭"
+                        },
+                        iconContent = { LyricFeatureIcon(MaterialTheme.colorScheme.primary) },
+                        onToggle = { enabled ->
+                            configRepository.updateConfig { it.copy(enabled = enabled) }
+                        },
+                        onClick = onOpenLyrics
+                    )
+
+                    FeatureGridTile(
+                        modifier = Modifier.weight(1f),
+                        title = "通知四宫格",
+                        subtitle = "四个一组 2×2 折叠\n大幅省空间 · 超级岛适配",
+                        enabledContainer = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
+                        accentColor = MaterialTheme.colorScheme.tertiary,
+                        enabled = config.notifGrid.enabled,
+                        liveHint = if (config.notifGrid.enabled) {
+                            config.notifGrid.mode.label
+                        } else {
+                            "已关闭"
+                        },
+                        iconContent = { NotifGridFeatureIcon() },
+                        onToggle = { enabled ->
+                            configRepository.updateConfig {
+                                it.copy(notifGrid = it.notifGrid.copy(enabled = enabled))
+                            }
+                        },
+                        onClick = onOpenNotifGrid
+                    )
+                }
+
+                if (active && (status.currentMainLine.isNotBlank() || status.notifGridDebugInfo.isNotBlank())) {
+                    Spacer(Modifier.height(12.dp))
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (config.enabled && status.currentMainLine.isNotBlank()) {
+                                Text(
+                                    text = "歌词：${status.currentMainLine}",
+                                    style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (status.notifGridDebugInfo.isNotBlank()) {
+                                Text(
+                                    text = "通知四宫格：${status.notifGridDebugInfo}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Coexistence Quick Setting Card
+        item {
+            SectionCard(title = "模块联动", badge = "可选") {
+                ConfigSwitchRow(
+                    title = "歌词与通知四宫格同屏共存",
+                    subtitle = "关闭「放歌词时隐藏左侧通知图标」，把通知折成 2×2 宫格紧贴歌词右侧并排显示",
+                    checked = !config.hideNotificationIcons,
+                    onCheckedChange = { coexist ->
+                        configRepository.updateConfig { it.copy(hideNotificationIcons = !coexist) }
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun FeatureGridTile(
+    modifier: Modifier = Modifier,
+    title: String,
+    subtitle: String,
+    enabledContainer: Color,
+    accentColor: Color,
+    enabled: Boolean,
+    liveHint: String,
+    iconContent: @Composable () -> Unit,
+    onToggle: (Boolean) -> Unit,
+    onClick: () -> Unit
+) {
+    val borderColor = if (enabled) {
+        accentColor.copy(alpha = 0.42f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+    }
+    val bgColor = if (enabled) enabledContainer else MaterialTheme.colorScheme.surfaceContainer
+
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(22.dp),
+        color = bgColor,
+        border = BorderStroke(1.dp, borderColor)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.85f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    iconContent()
+                }
+                Md3Switch(checked = enabled, onCheckedChange = onToggle)
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    maxLines = 2
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = if (enabled) {
+                        MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.78f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHighest
+                    },
+                    shape = RoundedCornerShape(99.dp),
+                    modifier = Modifier.weight(1f, fill = false)
+                ) {
+                    Text(
+                        text = liveHint,
+                        color = if (enabled) accentColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = "进入设置",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LyricFeatureIcon(primaryColor: Color) {
+    Canvas(modifier = Modifier.size(22.dp)) {
+        val w = size.width
+        val h = size.height
+        drawRoundRect(
+            color = primaryColor,
+            topLeft = Offset(0f, h * 0.20f),
+            size = Size(w * 0.62f, h * 0.22f),
+            cornerRadius = CornerRadius(h * 0.11f, h * 0.11f)
+        )
+        drawRoundRect(
+            color = primaryColor.copy(alpha = 0.35f),
+            topLeft = Offset(w * 0.68f, h * 0.20f),
+            size = Size(w * 0.32f, h * 0.22f),
+            cornerRadius = CornerRadius(h * 0.11f, h * 0.11f)
+        )
+        drawRoundRect(
+            color = primaryColor.copy(alpha = 0.72f),
+            topLeft = Offset(0f, h * 0.58f),
+            size = Size(w * 0.78f, h * 0.18f),
+            cornerRadius = CornerRadius(h * 0.09f, h * 0.09f)
+        )
+    }
+}
+
+@Composable
+private fun NotifGridFeatureIcon() {
+    Canvas(modifier = Modifier.size(22.dp)) {
+        val gap = size.width * 0.14f
+        val cell = (size.width - gap) / 2f
+        val r = CornerRadius(cell * 0.30f, cell * 0.30f)
+        drawRoundRect(Color(0xFF07C160), Offset(0f, 0f), Size(cell, cell), r)
+        drawRoundRect(Color(0xFF12B7F5), Offset(cell + gap, 0f), Size(cell, cell), r)
+        drawRoundRect(Color(0xFFFF6B35), Offset(0f, cell + gap), Size(cell, cell), r)
+        drawRoundRect(Color(0xFFFB7299), Offset(cell + gap, cell + gap), Size(cell, cell), r)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@Composable
+private fun LyricSettingsScreen(
+    config: LyricConfig,
+    status: SystemUiStatus,
+    configRepository: ConfigRepository,
+    isTestingRealStatusBar: Boolean,
+    onTestingChanged: (Boolean) -> Unit,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
     val lyricRepo = remember(context) { LyricRepository.getInstance(context) }
 
     var cacheCount by remember { mutableIntStateOf(lyricRepo.getCachedCount()) }
-    var isTestingRealStatusBar by remember { mutableStateOf(false) }
 
     // Interactive in-app preview state
     var previewSongIndex by remember { mutableIntStateOf(0) }
@@ -136,42 +652,51 @@ fun MainScreen(configRepository: ConfigRepository) {
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .statusBarsPadding()
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Hyper 状态栏歌词",
-                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
-                    Text(
-                        text = "HyperOS 4 · 时钟位双语对照 · 多源融合",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = { configRepository.saveConfig(LyricConfig()) }) {
+            TopAppBar(
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer
+                ),
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "返回主页"
+                        )
+                    }
+                },
+                title = {
+                    Column {
+                        Text(
+                            text = "状态栏双语歌词",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                        )
+                        Text(
+                            text = "时钟位双语对照 · 多源融合",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(onClick = {
+                        configRepository.updateConfig { old -> LyricConfig(notifGrid = old.notifGrid) }
+                    }) {
                         Icon(
                             imageVector = Icons.Rounded.Refresh,
-                            contentDescription = "恢复默认配置",
+                            contentDescription = "恢复默认歌词配置",
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Switch(
+                    Md3Switch(
                         checked = config.enabled,
                         onCheckedChange = { enabled ->
                             configRepository.updateConfig { it.copy(enabled = enabled) }
-                        }
+                        },
+                        modifier = Modifier.padding(end = 12.dp)
                     )
                 }
-            }
+            )
         }
     ) { innerPadding ->
         LazyColumn(
@@ -191,10 +716,10 @@ fun MainScreen(configRepository: ConfigRepository) {
                     onToggleRealTest = {
                         if (isTestingRealStatusBar) {
                             configRepository.stopTestLyricOnStatusBar()
-                            isTestingRealStatusBar = false
+                            onTestingChanged(false)
                         } else {
                             configRepository.sendTestLyricToStatusBar(previewSongIndex, activeTrack)
-                            isTestingRealStatusBar = true
+                            onTestingChanged(true)
                         }
                     }
                 )
@@ -517,11 +1042,11 @@ private fun ActivationStatusCard(
 ) {
     val active = status.connected && status.statusBarBound
     val selfHooked = remember { ModuleStatus.isSelfHooked() }
-    val statusColor = if (active) Color(0xFF2ED573) else Color(0xFFFFB020)
+    val statusColor = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
 
     Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         border = BorderStroke(1.dp, statusColor.copy(alpha = 0.35f))
     ) {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -662,15 +1187,23 @@ private fun ActivationStatusCard(
 }
 
 @Composable
-private fun HookBadge(name: String, ok: Boolean) {
-    val bg = if (ok) Color(0xFF173628) else Color(0xFF332619)
-    val fg = if (ok) Color(0xFF4BE38E) else Color(0xFFFFB020)
-    Surface(color = bg, shape = RoundedCornerShape(8.dp)) {
+internal fun HookBadge(name: String, ok: Boolean) {
+    val bg = if (ok) {
+        MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.80f)
+    } else {
+        MaterialTheme.colorScheme.errorContainer
+    }
+    val fg = if (ok) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onErrorContainer
+    }
+    Surface(color = bg, shape = RoundedCornerShape(10.dp)) {
         Text(
             text = "${if (ok) "✓" else "!"} $name",
             color = fg,
             fontSize = 11.sp,
-            fontWeight = FontWeight.Medium,
+            fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
         )
     }
@@ -879,15 +1412,39 @@ private fun InteractiveStatusBarPreviewCard(
 }
 
 @Composable
-private fun SectionCard(
+internal fun Md3Switch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Switch(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        modifier = modifier,
+        thumbContent = if (checked) {
+            {
+                Icon(
+                    imageVector = Icons.Rounded.Check,
+                    contentDescription = null,
+                    modifier = Modifier.size(SwitchDefaults.IconSize)
+                )
+            }
+        } else {
+            null
+        }
+    )
+}
+
+@Composable
+internal fun SectionCard(
     title: String,
     badge: String,
     content: @Composable () -> Unit
 ) {
     Card(
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.55f))
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Row(
@@ -901,14 +1458,14 @@ private fun SectionCard(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Surface(
-                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f),
+                    color = MaterialTheme.colorScheme.secondaryContainer,
                     shape = RoundedCornerShape(99.dp)
                 ) {
                     Text(
                         text = badge,
-                        fontSize = 10.sp,
+                        fontSize = 10.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                     )
                 }
@@ -919,7 +1476,7 @@ private fun SectionCard(
 }
 
 @Composable
-private fun ConfigSliderRow(
+internal fun ConfigSliderRow(
     label: String,
     valueText: String,
     value: Float,
@@ -948,7 +1505,7 @@ private fun ConfigSliderRow(
 }
 
 @Composable
-private fun ConfigSwitchRow(
+internal fun ConfigSwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
@@ -975,6 +1532,6 @@ private fun ConfigSwitchRow(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        Md3Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

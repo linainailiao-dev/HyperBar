@@ -49,6 +49,7 @@ object SystemUiLyricCoordinator {
     private var hostClassLoader: ClassLoader? = null
     private var appContext: Context? = null
     private var statusBarHook: HyperOsStatusBarHook? = null
+    private var notifGridHook: HyperOsNotifGridHook? = null
     private var notificationHook: NotificationLyricHook? = null
     private var mediaTracker: SystemMediaTracker? = null
 
@@ -152,7 +153,20 @@ object SystemUiLyricCoordinator {
             classLoader = cl,
             onStatusChanged = { reportStatusAsync() }
         )
+        val gridHook = HyperOsNotifGridHook(
+            classLoader = cl,
+            onStateChanged = {
+                sbHook.refreshCoexistenceLayout()
+                reportStatusAsync()
+            }
+        )
+        sbHook.onStatusBarAttached = { sb -> gridHook.attachToStatusBar(sb) }
+        sbHook.onTintUpdated = { color -> gridHook.onTintChanged(color) }
+        sbHook.onIslandChanged = { showing, rect -> gridHook.onIslandUpdated(showing, rect) }
+        sbHook.notifGridWidthProvider = { gridHook.getRenderedWidthPx() }
+
         statusBarHook = sbHook
+        notifGridHook = gridHook
         sbHook.installCaptureHook()
 
         val ctx = appContext ?: return
@@ -201,6 +215,7 @@ object SystemUiLyricCoordinator {
         XposedEntry.log("Activating Stage 2 hooks, MediaSessionTracker, and IPC")
 
         try {
+            notifGridHook?.activateAfterUnlock()
             statusBarHook?.activateAfterUnlock()
 
             val notifHook = NotificationLyricHook(
@@ -390,6 +405,7 @@ object SystemUiLyricCoordinator {
     private fun applyNewConfig(newConfig: LyricConfig) {
         val onlineChanged = (!config.enableOnlineLookup && newConfig.enableOnlineLookup)
         config = newConfig
+        notifGridHook?.updateConfig(newConfig.notifGrid)
         statusBarHook?.updateConfig(newConfig)
         if (!newConfig.enabled) {
             statusBarHook?.setLyricVisible(false)
@@ -749,6 +765,7 @@ object SystemUiLyricCoordinator {
             darkHooked = sb?.darkHooked == true,
             islandHooked = sb?.islandHooked == true,
             notifHooked = notificationHook?.hooked == true,
+            notifGridHooked = notifGridHook?.hooked == true && notifGridHook?.attached == true,
             mediaHooked = mediaTracker?.attached == true,
             activeSource = activeSourceLabel,
             currentTrackTitle = if (isTestMode) (testTrack?.title ?: "") else (mediaTracker?.getCurrentTrack()?.title ?: ""),
@@ -756,6 +773,7 @@ object SystemUiLyricCoordinator {
             currentSubLine = displayedSub,
             calibrationOffsetMs = autoCalibrationOffsetMs,
             islandDebugInfo = sb?.islandDebugInfo.orEmpty(),
+            notifGridDebugInfo = notifGridHook?.debugInfo.orEmpty(),
             syncDebugInfo = buildSyncDebugInfo(),
             lastError = sb?.lastError.orEmpty()
         )

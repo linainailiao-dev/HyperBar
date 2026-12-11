@@ -27,7 +27,8 @@ data class LyricConfig(
     val enableExternalProtocol: Boolean = true,
     val enableAutoCalibration: Boolean = true,
     val lyricOffsetMs: Int = 0,
-    val hideWhenPausedDelayMs: Int = 600
+    val hideWhenPausedDelayMs: Int = 600,
+    val notifGrid: NotifGridConfig = NotifGridConfig()
 ) {
     fun toJson(): String {
         val obj = JSONObject()
@@ -56,6 +57,7 @@ data class LyricConfig(
         obj.put("enableAutoCalibration", enableAutoCalibration)
         obj.put("lyricOffsetMs", lyricOffsetMs)
         obj.put("hideWhenPausedDelayMs", hideWhenPausedDelayMs)
+        obj.put("notifGrid", notifGrid.toJsonObject())
         return obj.toString()
     }
 
@@ -89,7 +91,8 @@ data class LyricConfig(
                     enableExternalProtocol = obj.optBoolean("enableExternalProtocol", true),
                     enableAutoCalibration = obj.optBoolean("enableAutoCalibration", true),
                     lyricOffsetMs = obj.optInt("lyricOffsetMs", 0).coerceIn(-3000, 3000),
-                    hideWhenPausedDelayMs = obj.optInt("hideWhenPausedDelayMs", 600).coerceIn(0, 5000)
+                    hideWhenPausedDelayMs = obj.optInt("hideWhenPausedDelayMs", 600).coerceIn(0, 5000),
+                    notifGrid = NotifGridConfig.fromJsonObject(obj.optJSONObject("notifGrid"))
                 )
             } catch (_: Throwable) {
                 LyricConfig()

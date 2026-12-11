@@ -4,16 +4,39 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Rounded dark tonal background -->
     <path
-        android:fillColor="#162038"
+        android:fillColor="#141C2E"
         android:pathData="M24,0 L84,0 A24,24 0 0,1 108,24 L108,84 A24,24 0 0,1 84,108 L24,108 A24,24 0 0,1 0,84 L0,24 A24,24 0 0,1 24,0 Z" />
+    <!-- Top capsule representing HyperOS status bar / Dynamic Island -->
     <path
-        android:fillColor="#4D8DFF"
-        android:pathData="M20,34 L88,34 A6,6 0 0,1 94,40 L94,44 A6,6 0 0,1 88,50 L20,50 A6,6 0 0,1 14,44 L14,40 A6,6 0 0,1 20,34 Z" />
+        android:fillColor="#263452"
+        android:pathData="M18,24 L90,24 A10,10 0 0,1 100,34 L100,36 A10,10 0 0,1 90,46 L18,46 A10,10 0 0,1 8,36 L8,34 A10,10 0 0,1 18,24 Z" />
+    <!-- Center mini pill (island) -->
     <path
-        android:fillColor="#9BC1FF"
-        android:pathData="M20,58 L70,58 A5,5 0 0,1 75,63 L75,66 A5,5 0 0,1 70,71 L20,71 A5,5 0 0,1 15,66 L15,63 A5,5 0 0,1 20,58 Z" />
+        android:fillColor="#090D16"
+        android:pathData="M43,29 L65,29 A6,6 0 0,1 71,35 L71,35 A6,6 0 0,1 65,41 L43,41 A6,6 0 0,1 37,35 L37,35 A6,6 0 0,1 43,29 Z" />
     <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M81,55 L89,55 L89,70 A5,5 0 1,1 85,65.5 L85,59 L81,59 Z" />
+        android:fillColor="#6EA8FF"
+        android:pathData="M44,32 A3,3 0 1,1 43.99,32 Z" />
+    <!-- Left bilingual lyric bars -->
+    <path
+        android:fillColor="#5B9BFF"
+        android:pathData="M18,58 L54,58 A5,5 0 0,1 59,63 L59,64 A5,5 0 0,1 54,69 L18,69 A5,5 0 0,1 13,64 L13,63 A5,5 0 0,1 18,58 Z" />
+    <path
+        android:fillColor="#A3C7FF"
+        android:pathData="M18,75 L46,75 A4,4 0 0,1 50,79 L50,79 A4,4 0 0,1 46,83 L18,83 A4,4 0 0,1 14,79 L14,79 A4,4 0 0,1 18,75 Z" />
+    <!-- Right 2x2 notification grid emblem -->
+    <path
+        android:fillColor="#34D399"
+        android:pathData="M69,58 L77,58 A3,3 0 0,1 80,61 L80,66 A3,3 0 0,1 77,69 L69,69 A3,3 0 0,1 66,66 L66,61 A3,3 0 0,1 69,58 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M86,58 L94,58 A3,3 0 0,1 97,61 L97,66 A3,3 0 0,1 94,69 L86,69 A3,3 0 0,1 83,66 L83,61 A3,3 0 0,1 86,58 Z" />
+    <path
+        android:fillColor="#FB923C"
+        android:pathData="M69,73 L77,73 A3,3 0 0,1 80,76 L80,81 A3,3 0 0,1 77,84 L69,84 A3,3 0 0,1 66,81 L66,76 A3,3 0 0,1 69,73 Z" />
+    <path
+        android:fillColor="#F472B6"
+        android:pathData="M86,73 L94,73 A3,3 0 0,1 97,76 L97,81 A3,3 0 0,1 94,84 L86,84 A3,3 0 0,1 83,81 L83,76 A3,3 0 0,1 86,73 Z" />
 </vector>

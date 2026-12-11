@@ -339,4 +339,53 @@ class LyricEngineUnitTest {
         assertEquals(28_900L, aligned!!.lines[0].timeMs)
         assertEquals(28_900L, aligned.lines[0].words[0].startMs)
     }
+
+    @Test
+    fun notifGridConfig_modesAndDefaultsRemainIndependentFromLyrics() {
+        assertEquals(com.hyperlyric.status.model.NotifGridMode.CLEAN_2X2, com.hyperlyric.status.model.NotifGridMode.fromId("clean_2x2"))
+        assertEquals(com.hyperlyric.status.model.NotifGridMode.PILL_2X2, com.hyperlyric.status.model.NotifGridMode.fromId("pill_2x2"))
+        assertEquals(com.hyperlyric.status.model.NotifGridMode.SMART_HYBRID, com.hyperlyric.status.model.NotifGridMode.fromId("smart_hybrid"))
+        assertEquals(com.hyperlyric.status.model.NotifGridMode.SINGLE_BADGE, com.hyperlyric.status.model.NotifGridMode.fromId("single_badge"))
+        assertEquals(com.hyperlyric.status.model.NotifGridMode.CLEAN_2X2, com.hyperlyric.status.model.NotifGridMode.fromId("unknown"))
+
+        // Lyrics disabled while 2x2 notification grid enabled -> fully independent state
+        val cfg = com.hyperlyric.status.model.LyricConfig(
+            enabled = false,
+            hideNotificationIcons = false,
+            notifGrid = com.hyperlyric.status.model.NotifGridConfig(
+                enabled = true,
+                mode = com.hyperlyric.status.model.NotifGridMode.PILL_2X2,
+                miniIconSizeDp = 9.5f,
+                cellGapDp = 2.0f,
+                groupGapDp = 6.0f,
+                maxGroups = 3,
+                compactTwoIcons = true
+            )
+        )
+        assertEquals(false, cfg.enabled)
+        assertEquals(false, cfg.hideNotificationIcons)
+        assertEquals(true, cfg.notifGrid.enabled)
+        assertEquals(com.hyperlyric.status.model.NotifGridMode.PILL_2X2, cfg.notifGrid.mode)
+        assertEquals(9.5f, cfg.notifGrid.miniIconSizeDp, 0.01f)
+        assertEquals(3, cfg.notifGrid.maxGroups)
+        assertEquals(true, cfg.notifGrid.compactTwoIcons)
+
+        // Null JSON fallback must safely default to disabled notifGrid
+        val fallback = com.hyperlyric.status.model.NotifGridConfig.fromJsonObject(null)
+        assertEquals(false, fallback.enabled)
+        assertEquals(com.hyperlyric.status.model.NotifGridMode.CLEAN_2X2, fallback.mode)
+    }
+
+    @Test
+    fun appThemeConfig_defaultsToSystemDynamicColorAndParsesModes() {
+        val defaultTheme = com.hyperlyric.status.model.AppThemeConfig()
+        assertEquals(com.hyperlyric.status.model.AppThemeMode.SYSTEM, defaultTheme.themeMode)
+        assertEquals(true, defaultTheme.dynamicColor)
+        assertEquals(com.hyperlyric.status.model.AppColorSeed.HYPER_BLUE, defaultTheme.colorSeed)
+
+        assertEquals(com.hyperlyric.status.model.AppThemeMode.LIGHT, com.hyperlyric.status.model.AppThemeMode.fromId("light"))
+        assertEquals(com.hyperlyric.status.model.AppThemeMode.DARK, com.hyperlyric.status.model.AppThemeMode.fromId("dark"))
+        assertEquals(com.hyperlyric.status.model.AppThemeMode.SYSTEM, com.hyperlyric.status.model.AppThemeMode.fromId("invalid"))
+        assertEquals(com.hyperlyric.status.model.AppColorSeed.MINT_TEAL, com.hyperlyric.status.model.AppColorSeed.fromId("mint_teal"))
+    }
 }

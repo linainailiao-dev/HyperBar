@@ -46,6 +46,11 @@ class HyperOsStatusBarHook(
     @Volatile var islandDebugInfo: String = "未连接"; private set
     @Volatile var lastError: String = ""; private set
 
+    var onStatusBarAttached: ((ViewGroup) -> Unit)? = null
+    var onTintUpdated: ((Int) -> Unit)? = null
+    var onIslandChanged: ((Boolean, Rect) -> Unit)? = null
+    var notifGridWidthProvider: (() -> Int)? = null
+
     @Volatile private var stage2Activated: Boolean = false
     private var islandListenerRegistered: Boolean = false
     private var islandControllerRef: WeakReference<Any>? = null
@@ -303,6 +308,7 @@ class HyperOsStatusBarHook(
 
             syncTintFromClock(clock)
             bindLiveIslandController(statusBar)
+            onStatusBarAttached?.invoke(statusBar)
             refreshSafeWidth()
             recalculateIslandAvoidance()
             if (lyricWantsVisible) {
@@ -471,6 +477,7 @@ class HyperOsStatusBarHook(
         val prevTooTight = islandTooTight
         islandShowing = showing
         islandRect.set(rect)
+        onIslandChanged?.invoke(showing, Rect(rect))
 
         recalculateIslandAvoidance()
         if (stateChanged || rectChanged || prevTooTight != islandTooTight) {
@@ -547,13 +554,19 @@ class HyperOsStatusBarHook(
 
         val safetyMarginPx = (4f * density).roundToInt()
         val minReadableWidthPx = (30f * density).roundToInt()
+        val coexistReservePx = if (!config.hideNotificationIcons) {
+            val gridW = notifGridWidthProvider?.invoke() ?: 0
+            if (gridW > 0) gridW + (6f * density).roundToInt() else 0
+        } else {
+            0
+        }
 
-        val gapPx = if (!isRtl) {
+        val gapPx = (if (!isRtl) {
             islandRect.left - lyricStartX - safetyMarginPx
         } else {
             val lyricEndX = baseLeftX + leftContainer.width - leftContainer.paddingRight
             lyricEndX - islandRect.right - safetyMarginPx
-        }
+        }) - coexistReservePx
 
         val gapDp = (gapPx / density).roundToInt()
         if (gapPx < minReadableWidthPx) {
@@ -580,9 +593,25 @@ class HyperOsStatusBarHook(
                 else -> (leftContainer.resources.displayMetrics.widthPixels * 0.44f).roundToInt()
             }
             val marginReserve = (10 * density).roundToInt()
-            val safeW = (rawW - marginReserve).coerceAtLeast((64 * density).roundToInt())
+            val coexistReservePx = if (!config.hideNotificationIcons) {
+                val gridW = notifGridWidthProvider?.invoke() ?: 0
+                if (gridW > 0) gridW + (6f * density).roundToInt() else 0
+            } else {
+                0
+            }
+            val safeW = (rawW - marginReserve - coexistReservePx).coerceAtLeast((52 * density).roundToInt())
             lyricView.setAvailableSafeWidthPx(safeW)
         } catch (_: Throwable) {
+        }
+    }
+
+    fun refreshCoexistenceLayout() {
+        runOnMain {
+            refreshSafeWidth()
+            if (islandShowing) recalculateIslandAvoidance()
+            if (lyricWantsVisible || lyricViewRef?.get()?.visibility == View.VISIBLE) {
+                applyVisibilityImmediate(animate = false)
+            }
         }
     }
 
@@ -673,6 +702,7 @@ class HyperOsStatusBarHook(
         if (color == 0) return
         lastAppliedTint = color
         lyricViewRef?.get()?.setTintColor(color)
+        onTintUpdated?.invoke(color)
     }
 
     fun updateConfig(newConfig: LyricConfig) {

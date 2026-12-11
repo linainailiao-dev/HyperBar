@@ -1,12 +1,17 @@
 package com.hyperlyric.status.ui
 
+import android.graphics.Color
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hyperlyric.status.data.ConfigRepository
-import com.hyperlyric.status.ui.theme.HyperStatusLyricTheme
+import com.hyperlyric.status.ui.theme.HyperBarTheme
+import com.hyperlyric.status.ui.theme.resolveIsDarkTheme
 
 class MainActivity : ComponentActivity() {
 
@@ -14,13 +19,28 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-        )
         configRepository = ConfigRepository.getInstance(applicationContext)
         setContent {
-            HyperStatusLyricTheme {
+            val themeConfig by configRepository.themeFlow.collectAsStateWithLifecycle()
+            val darkTheme = resolveIsDarkTheme(themeConfig)
+
+            DisposableEffect(darkTheme) {
+                enableEdgeToEdge(
+                    statusBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (darkTheme) {
+                        SystemBarStyle.dark(Color.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                    }
+                )
+                onDispose {}
+            }
+
+            HyperBarTheme(themeConfig = themeConfig) {
                 MainScreen(configRepository = configRepository)
             }
         }
