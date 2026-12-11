@@ -23,10 +23,12 @@
   - 长句支持按真实字形像素宽度跟随演唱进度平滑滚动（唱过显示区中部后才随进度滑动）；
   - App 内可实时调整字号、间距、透明度、最大宽度、柔光玻璃底色、手动偏移等参数并热生效，附带顶部实时对轴诊断与真机状态栏一键测试。
 
-## 运行环境要求
+## 运行环境与适配版本
 
 - 设备已 Root，并安装支持 **Android 17** 的 Xposed 框架（如 **JingMatrix/Vector** 等）
-- 系统为 **HyperOS 4**（底层 `SystemUI` Hook 点基于 HyperOS 4 `com.android.systemui` 实机拆包适配，其他系统版本暂未兼容）
+- **适配系统**：**HyperOS 4（Android 17）**
+- **适配系统界面版本**：`com.android.systemui` **`17.03.260226.r`**（`versionCode: 202602260`，SDK 37）
+- 底层 `SystemUI` Hook 点基于上述 HyperOS 4 实机系统界面拆包适配；同代相邻小版本一般可通用，HyperOS 3 及更老版本或非小米系 ROM 暂未兼容。
 
 ## 使用方法
 
