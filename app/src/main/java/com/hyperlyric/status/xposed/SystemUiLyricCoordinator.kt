@@ -1,0 +1,777 @@
+package com.hyperlyric.status.xposed
+
+import android.app.Application
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.Process
+import android.os.SystemClock
+import android.os.UserManager
+import com.hyperlyric.status.data.DemoTracks
+import com.hyperlyric.status.lyric.LrcParser
+import com.hyperlyric.status.lyric.LyricMatcher
+import com.hyperlyric.status.model.IpcContract
+import com.hyperlyric.status.model.LyricConfig
+import com.hyperlyric.status.model.SystemUiStatus
+import com.hyperlyric.status.model.TimedLyricTrack
+import com.hyperlyric.status.model.TrackMetadata
+import de.robv.android.xposed.XC_MethodHook
+import de.robv.android.xposed.XposedHelpers
+import java.util.concurrent.Executors
+
+/**
+ * Boot-safe central state machine running inside com.android.systemui.
+ *
+ * Boot safety guarantee:
+ * - Stage 1 (in handleLoadPackage): hooks ONLY SystemUIApplicationImpl.onCreate() (1 hook, zero boot-classpath hooks).
+ * - Inside Application.onCreate(): installs 1 tiny WeakReference capture hook on MiuiPhoneStatusBarView,
+ *   then WAITS until UserManager.isUserUnlocked == true (ACTION_USER_UNLOCKED) + settle delay.
+ * - Stage 2 (post-unlock): installs minimal hooks, attaches BilingualLyricView, starts MediaSessionTracker & IPC.
+ *   During the entire boot animation and initial lockscreen startup, zero UI/IPC/MediaSession work runs.
+ */
+object SystemUiLyricCoordinator {
+
+    private var mainHandler: Handler? = null
+    private val ioExecutor by lazy {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "HyperLyric-IPC").apply { isDaemon = true }
+        }
+    }
+
+    @Volatile private var bootHookInstalled = false
+    @Volatile private var stage2Started = false
+
+    private var hostClassLoader: ClassLoader? = null
+    private var appContext: Context? = null
+    private var statusBarHook: HyperOsStatusBarHook? = null
+    private var notificationHook: NotificationLyricHook? = null
+    private var mediaTracker: SystemMediaTracker? = null
+
+    private var config: LyricConfig = LyricConfig()
+
+    private var activeTimedTrack: TimedLyricTrack? = null
+    private var activeTrackKey: String = ""
+    private var currentTimedLineIndex: Int = -1
+    private var autoCalibrationOffsetMs: Long = 0L
+    private var lastLiveCalibNorm: String = ""
+    private var pendingCalibDeltaMs: Long? = null
+    private var pendingCalibElapsedMs: Long = 0L
+
+    private var externalMain: String = ""
+    private var externalSub: String = ""
+    private var externalLastTimeMs: Long = 0L
+
+    private var liveFallbackMain: String = ""
+    private var liveFallbackSub: String = ""
+    private var liveFallbackSource: String = ""
+    private var liveFallbackTimeMs: Long = 0L
+
+    private var isTestMode: Boolean = false
+    private var testTrack: TimedLyricTrack? = null
+    private var testStartElapsedMs: Long = 0L
+    private var testLineIndex: Int = -1
+
+    private var activeSourceLabel: String = "待机"
+    private var displayedMain: String = ""
+    private var displayedSub: String = ""
+    private var screenInteractive: Boolean = true
+    private var tickerRunning: Boolean = false
+
+    private val pauseHideRunnable = Runnable {
+        if (!isTestMode && mediaTracker?.isCurrentlyPlaying() != true && !isExternalActive()) {
+            statusBarHook?.setLyricVisible(false)
+            activeSourceLabel = "已暂停"
+            reportStatusAsync()
+        }
+    }
+
+    private val tickRunnable = object : Runnable {
+        override fun run() {
+            if (!tickerRunning || !screenInteractive) return
+            onTick()
+            mainHandler?.postDelayed(this, 45L)
+        }
+    }
+
+    /**
+     * Stage 1 entry: called from XposedEntry.handleLoadPackage.
+     * Does ZERO heavy classloading, ZERO view manipulation, ZERO IPC.
+     */
+    fun initBootSafe(classLoader: ClassLoader) {
+        if (bootHookInstalled) return
+        bootHookInstalled = true
+        hostClassLoader = classLoader
+
+        val appCls = try {
+            XposedHelpers.findClass(
+                "com.android.systemui.application.impl.SystemUIApplicationImpl",
+                classLoader
+            )
+        } catch (_: Throwable) {
+            try {
+                XposedHelpers.findClass("com.android.systemui.SystemUIApplication", classLoader)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        if (appCls == null) {
+            XposedEntry.log("SystemUIApplication class not found; aborting safely")
+            return
+        }
+
+        try {
+            XposedHelpers.findAndHookMethod(appCls, "onCreate", object : XC_MethodHook() {
+                override fun afterHookedMethod(param: MethodHookParam) {
+                    try {
+                        val app = param.thisObject as? Application ?: return
+                        onSystemUiApplicationCreated(app)
+                    } catch (t: Throwable) {
+                        XposedEntry.logError("onSystemUiApplicationCreated failed", t)
+                    }
+                }
+            })
+            XposedEntry.log("Hooked ${appCls.name}.onCreate (boot-safe entry)")
+        } catch (t: Throwable) {
+            XposedEntry.logError("Failed to hook ${appCls.name}.onCreate", t)
+        }
+    }
+
+    private fun onSystemUiApplicationCreated(app: Application) {
+        if (appContext != null) return
+        appContext = app.applicationContext ?: app
+        mainHandler = Handler(Looper.getMainLooper())
+
+        val cl = hostClassLoader ?: app.classLoader
+        val sbHook = HyperOsStatusBarHook(
+            classLoader = cl,
+            onStatusChanged = { reportStatusAsync() }
+        )
+        statusBarHook = sbHook
+        sbHook.installCaptureHook()
+
+        val ctx = appContext ?: return
+        val userManager = ctx.getSystemService(UserManager::class.java)
+        val unlocked = try {
+            userManager?.isUserUnlocked == true
+        } catch (_: Throwable) {
+            false
+        }
+
+        if (unlocked) {
+            // Already unlocked (e.g. SystemUI restarted after boot or device has no PIN lock):
+            // Wait 4s so boot animation / launcher settle completely before installing Stage 2.
+            XposedEntry.log("User already unlocked; scheduling Stage 2 activation in 4000ms")
+            mainHandler?.postDelayed({ activateStage2(ctx, cl) }, 4000L)
+        } else {
+            // Direct Boot (still booting / at initial lockscreen): do NOTHING until user unlocks!
+            XposedEntry.log("Direct Boot detected; waiting for ACTION_USER_UNLOCKED before Stage 2")
+            val unlockFilter = IntentFilter(Intent.ACTION_USER_UNLOCKED)
+            val unlockReceiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    try {
+                        ctx.unregisterReceiver(this)
+                    } catch (_: Throwable) {
+                    }
+                    XposedEntry.log("ACTION_USER_UNLOCKED received; scheduling Stage 2 in 2000ms")
+                    mainHandler?.postDelayed({ activateStage2(ctx, cl) }, 2000L)
+                }
+            }
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    ctx.registerReceiver(unlockReceiver, unlockFilter, Context.RECEIVER_EXPORTED)
+                } else {
+                    @Suppress("DEPRECATION")
+                    ctx.registerReceiver(unlockReceiver, unlockFilter)
+                }
+            } catch (t: Throwable) {
+                XposedEntry.logError("Failed to register ACTION_USER_UNLOCKED receiver", t)
+            }
+        }
+    }
+
+    private fun activateStage2(ctx: Context, classLoader: ClassLoader) {
+        if (stage2Started) return
+        stage2Started = true
+        XposedEntry.log("Activating Stage 2 hooks, MediaSessionTracker, and IPC")
+
+        try {
+            statusBarHook?.activateAfterUnlock()
+
+            val notifHook = NotificationLyricHook(
+                classLoader = classLoader,
+                activeMediaPackageProvider = { mediaTracker?.activePackageName },
+                onLyricReceived = { pkg, rawText ->
+                    mainHandler?.post { onLiveFallbackLyric(pkg, rawText, fromNotification = true) }
+                },
+                onLyricCleared = { _ ->
+                    mainHandler?.post { clearLiveFallbackIfSource("系统通知歌词") }
+                }
+            )
+            notificationHook = notifHook
+            notifHook.install()
+
+            registerBroadcastReceivers(ctx)
+            loadConfigFromProviderAsync()
+
+            val tracker = SystemMediaTracker(
+                context = ctx,
+                listener = object : SystemMediaTracker.Listener {
+                    override fun onTrackChanged(metadata: TrackMetadata) {
+                        handleTrackChanged(metadata)
+                    }
+
+                    override fun onPlaybackStateChanged(isPlaying: Boolean, positionMs: Long, speed: Float) {
+                        handlePlaybackStateChanged(isPlaying)
+                    }
+
+                    override fun onEmbeddedLrcReceived(metadata: TrackMetadata, rawLrc: String) {
+                        val parsed = LrcParser.parseCombined(
+                            trackKey = metadata.stableKey,
+                            title = metadata.title,
+                            artist = metadata.artist,
+                            source = "媒体元数据 LRC",
+                            mainLrc = rawLrc,
+                            durationMs = metadata.durationMs
+                        )
+                        if (parsed != null) {
+                            applyTimedTrack(parsed)
+                        }
+                    }
+
+                    override fun onCarLyricLineReceived(packageName: String, lyricLine: String) {
+                        onLiveFallbackLyric(packageName, lyricLine, fromNotification = false)
+                    }
+
+                    override fun onSessionStopped() {
+                        handleSessionStopped()
+                    }
+                }
+            )
+            mediaTracker = tracker
+            tracker.start()
+
+            reportStatusAsync()
+        } catch (t: Throwable) {
+            XposedEntry.logError("activateStage2 failed", t)
+        }
+    }
+
+    private fun registerBroadcastReceivers(ctx: Context) {
+        val filter = IntentFilter().apply {
+            addAction(IpcContract.ACTION_CONFIG_CHANGED)
+            addAction(IpcContract.ACTION_TEST_LYRIC)
+            addAction(IpcContract.ACTION_STOP_TEST)
+            addAction(IpcContract.ACTION_PING_SYSTEMUI)
+            addAction(IpcContract.ACTION_REMATCH_LYRIC)
+            addAction(IpcContract.ACTION_EXTERNAL_LYRIC)
+            addAction(IpcContract.ACTION_LYRIC_SERVER_COMPAT)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+        }
+
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                try {
+                    val action = intent?.action ?: return
+                    when (action) {
+                        IpcContract.ACTION_CONFIG_CHANGED -> {
+                            val json = intent.getStringExtra(IpcContract.KEY_CONFIG_JSON)
+                            if (!json.isNullOrBlank()) {
+                                applyNewConfig(LyricConfig.fromJson(json))
+                            } else {
+                                loadConfigFromProviderAsync()
+                            }
+                        }
+
+                        IpcContract.ACTION_TEST_LYRIC -> {
+                            val songIdx = intent.getIntExtra(IpcContract.EXTRA_SONG_INDEX, 0)
+                            val trackJson = intent.getStringExtra(IpcContract.EXTRA_TRACK_JSON)
+                            val track = TimedLyricTrack.fromJson(trackJson)
+                                ?: DemoTracks.tracks.getOrElse(songIdx) { DemoTracks.tracks.first() }
+                            startTestDemo(track)
+                        }
+
+                        IpcContract.ACTION_STOP_TEST -> stopTestDemo()
+
+                        IpcContract.ACTION_PING_SYSTEMUI -> reportStatusAsync()
+
+                        IpcContract.ACTION_REMATCH_LYRIC -> {
+                            mediaTracker?.refreshSessions()
+                            val meta = mediaTracker?.getCurrentTrack()
+                            if (meta != null && config.enableOnlineLookup) {
+                                autoCalibrationOffsetMs = 0L
+                                resetCalibrationState()
+                                requestBilingualLyricAsync(meta, forceRefresh = true)
+                            }
+                            reportStatusAsync()
+                        }
+
+                        IpcContract.ACTION_EXTERNAL_LYRIC -> {
+                            if (!config.enableExternalProtocol) return
+                            val playing = intent.getBooleanExtra(IpcContract.EXTRA_PLAYING, true)
+                            if (!playing) {
+                                clearExternalLyric()
+                            } else {
+                                val main = intent.getStringExtra(IpcContract.EXTRA_MAIN).orEmpty()
+                                val sub = intent.getStringExtra(IpcContract.EXTRA_SUB).orEmpty()
+                                val dur = intent.getLongExtra(IpcContract.EXTRA_DURATION_MS, 4000L)
+                                if (main.isNotBlank()) applyExternalLyric(main, sub, dur)
+                            }
+                        }
+
+                        IpcContract.ACTION_LYRIC_SERVER_COMPAT -> {
+                            if (!config.enableExternalProtocol) return
+                            val type = intent.getStringExtra("Lyric_Type").orEmpty()
+                            val data = intent.getStringExtra("Lyric_Data").orEmpty()
+                            if (type.equals("stop", ignoreCase = true) || data.isBlank()) {
+                                clearExternalLyric()
+                            } else {
+                                val (m, s) = LrcParser.splitBilingualInline(data)
+                                applyExternalLyric(m, s, 4000L)
+                            }
+                        }
+
+                        Intent.ACTION_SCREEN_OFF -> {
+                            screenInteractive = false
+                            statusBarHook?.setScreenInteractive(false)
+                            stopTicker()
+                        }
+
+                        Intent.ACTION_SCREEN_ON -> {
+                            screenInteractive = true
+                            statusBarHook?.setScreenInteractive(true)
+                            refreshTickerState()
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                ctx.registerReceiver(receiver, filter, Context.RECEIVER_EXPORTED)
+            } else {
+                @Suppress("DEPRECATION")
+                ctx.registerReceiver(receiver, filter)
+            }
+        } catch (t: Throwable) {
+            XposedEntry.logError("registerBroadcastReceivers", t)
+        }
+    }
+
+    private fun loadConfigFromProviderAsync() {
+        val ctx = appContext ?: return
+        ioExecutor.execute {
+            try {
+                val res = ctx.contentResolver.call(
+                    IpcContract.PROVIDER_URI,
+                    IpcContract.METHOD_GET_CONFIG,
+                    null,
+                    null
+                )
+                val json = res?.getString(IpcContract.KEY_CONFIG_JSON)
+                if (!json.isNullOrBlank()) {
+                    val loaded = LyricConfig.fromJson(json)
+                    mainHandler?.post { applyNewConfig(loaded) }
+                }
+            } catch (t: Throwable) {
+                XposedEntry.log("Config provider not ready yet (using defaults): ${t.message}")
+            }
+        }
+    }
+
+    private fun applyNewConfig(newConfig: LyricConfig) {
+        val onlineChanged = (!config.enableOnlineLookup && newConfig.enableOnlineLookup)
+        config = newConfig
+        statusBarHook?.updateConfig(newConfig)
+        if (!newConfig.enabled) {
+            statusBarHook?.setLyricVisible(false)
+            stopTicker()
+        } else {
+            if (onlineChanged) {
+                mediaTracker?.getCurrentTrack()?.let { requestBilingualLyricAsync(it) }
+            }
+            refreshTickerState()
+        }
+        reportStatusAsync()
+    }
+
+    private fun startTestDemo(track: TimedLyricTrack) {
+        isTestMode = true
+        testTrack = track
+        testStartElapsedMs = SystemClock.elapsedRealtime()
+        testLineIndex = -1
+        mainHandler?.removeCallbacks(pauseHideRunnable)
+        statusBarHook?.updateTrackLines(track.lines, 0)
+        statusBarHook?.setLyricVisible(true)
+        activeSourceLabel = "实时测试演示"
+        refreshTickerState()
+        onTick()
+        reportStatusAsync()
+    }
+
+    private fun stopTestDemo() {
+        if (!isTestMode) return
+        isTestMode = false
+        testTrack = null
+        testLineIndex = -1
+        if (mediaTracker?.isCurrentlyPlaying() == true && activeTimedTrack != null) {
+            statusBarHook?.updateTrackLines(activeTimedTrack!!.lines, currentTimedLineIndex.coerceAtLeast(0))
+            refreshTickerState()
+        } else {
+            statusBarHook?.clearLyric()
+            activeSourceLabel = "待机"
+            stopTicker()
+        }
+        reportStatusAsync()
+    }
+
+    private fun isExternalActive(): Boolean =
+        config.enableExternalProtocol &&
+            externalMain.isNotBlank() &&
+            (SystemClock.elapsedRealtime() - externalLastTimeMs) < 15_000L
+
+    private fun applyExternalLyric(main: String, sub: String, durationMs: Long) {
+        if (isTestMode) return
+        externalMain = main.trim()
+        externalSub = sub.trim()
+        externalLastTimeMs = SystemClock.elapsedRealtime()
+        mainHandler?.removeCallbacks(pauseHideRunnable)
+        activeSourceLabel = "外部协议 (SuperLyric/广播)"
+        showLine(externalMain, externalSub, durationMs, animate = true, lineIndex = 0, isTimed = false)
+        statusBarHook?.updateLineProgress(1f, isTimed = false)
+        statusBarHook?.setLyricVisible(true)
+        reportStatusAsync()
+    }
+
+    private fun clearExternalLyric() {
+        externalMain = ""
+        externalSub = ""
+        externalLastTimeMs = 0L
+        if (!isTestMode && mediaTracker?.isCurrentlyPlaying() != true) {
+            statusBarHook?.setLyricVisible(false)
+        }
+    }
+
+    private fun handleTrackChanged(metadata: TrackMetadata) {
+        if (isTestMode) return
+        activeTrackKey = metadata.stableKey
+        activeTimedTrack = null
+        currentTimedLineIndex = -1
+        autoCalibrationOffsetMs = 0L
+        resetCalibrationState()
+        liveFallbackMain = ""
+        liveFallbackSub = ""
+        statusBarHook?.updateTrackLines(emptyList(), 0)
+
+        if (config.enableOnlineLookup && metadata.title.isNotBlank()) {
+            requestBilingualLyricAsync(metadata, forceRefresh = false)
+        }
+        reportStatusAsync()
+    }
+
+    private fun resetCalibrationState() {
+        lastLiveCalibNorm = ""
+        pendingCalibDeltaMs = null
+        pendingCalibElapsedMs = 0L
+    }
+
+    private fun requestBilingualLyricAsync(metadata: TrackMetadata, forceRefresh: Boolean = false) {
+        val ctx = appContext ?: return
+        val requestedKey = metadata.stableKey
+        ioExecutor.execute {
+            try {
+                val extras = Bundle().apply {
+                    putString(IpcContract.KEY_TITLE, metadata.title)
+                    putString(IpcContract.KEY_ARTIST, metadata.artist)
+                    putString(IpcContract.KEY_ALBUM, metadata.album)
+                    putLong(IpcContract.KEY_DURATION_MS, metadata.durationMs)
+                    putString(IpcContract.KEY_PACKAGE_NAME, metadata.packageName)
+                    putBoolean(IpcContract.KEY_FORCE_REFRESH, forceRefresh)
+                }
+                val res = ctx.contentResolver.call(
+                    IpcContract.PROVIDER_URI,
+                    IpcContract.METHOD_FETCH_LYRIC,
+                    null,
+                    extras
+                )
+                val lyricJson = res?.getString(IpcContract.KEY_LYRIC_JSON)
+                val track = TimedLyricTrack.fromJson(lyricJson)
+                if (track != null) {
+                    mainHandler?.post {
+                        if (activeTrackKey == requestedKey) {
+                            applyTimedTrack(track)
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                XposedEntry.log("Bilingual lyric fetch skipped/failed: ${t.message}")
+            }
+        }
+    }
+
+    private fun applyTimedTrack(track: TimedLyricTrack) {
+        activeTimedTrack = track
+        currentTimedLineIndex = -1
+        autoCalibrationOffsetMs = 0L
+        resetCalibrationState()
+        statusBarHook?.updateTrackLines(track.lines, 0)
+        if (!isTestMode && mediaTracker?.isCurrentlyPlaying() == true) {
+            refreshTickerState()
+            onTick()
+        }
+        reportStatusAsync()
+    }
+
+    private fun handlePlaybackStateChanged(isPlaying: Boolean) {
+        if (isTestMode) return
+        if (isPlaying) {
+            mainHandler?.removeCallbacks(pauseHideRunnable)
+            if (activeTimedTrack != null || liveFallbackMain.isNotBlank() || isExternalActive()) {
+                statusBarHook?.setLyricVisible(true)
+            }
+            refreshTickerState()
+        } else {
+            stopTicker()
+            mainHandler?.removeCallbacks(pauseHideRunnable)
+            mainHandler?.postDelayed(pauseHideRunnable, config.hideWhenPausedDelayMs.toLong())
+        }
+    }
+
+    private fun handleSessionStopped() {
+        if (isTestMode) return
+        activeTimedTrack = null
+        activeTrackKey = ""
+        currentTimedLineIndex = -1
+        liveFallbackMain = ""
+        liveFallbackSub = ""
+        stopTicker()
+        if (!isExternalActive()) {
+            statusBarHook?.clearLyric()
+            activeSourceLabel = "待机"
+        }
+        reportStatusAsync()
+    }
+
+    private fun onLiveFallbackLyric(pkg: String, rawText: String, fromNotification: Boolean) {
+        if (isTestMode || !config.enabled) return
+        if (fromNotification && !config.enableNotificationLyric) return
+        if (!fromNotification && !config.enableCarLyric) return
+        if (isExternalActive()) return
+
+        val (main, sub) = LrcParser.splitBilingualInline(rawText)
+        if (main.isBlank()) return
+
+        val sourceName = if (fromNotification) "系统通知歌词" else "车载蓝牙歌词"
+        liveFallbackMain = main
+        liveFallbackSub = sub
+        liveFallbackSource = sourceName
+        liveFallbackTimeMs = SystemClock.elapsedRealtime()
+
+        val track = activeTimedTrack
+        if (track != null && track.lines.isNotEmpty()) {
+            // Strict deduplication + 2-consecutive-line consensus prevents repeated notification refreshes
+            // from poisoning autoCalibrationOffsetMs!
+            val normMain = LyricMatcher.normalize(main)
+            if (config.enableAutoCalibration && normMain.length >= 3 && normMain != lastLiveCalibNorm) {
+                lastLiveCalibNorm = normMain
+                val rawPos = mediaTracker?.computeCurrentPositionMs(allowLivePoll = true) ?: 0L
+                val delta = LyricMatcher.computeCalibrationOffsetMs(track, main, rawPos)
+                val now = SystemClock.elapsedRealtime()
+                if (delta != null && kotlin.math.abs(delta) <= 5_000L) {
+                    val prevDelta = pendingCalibDeltaMs
+                    val recent = (now - pendingCalibElapsedMs) <= 25_000L
+                    if (prevDelta != null && recent && kotlin.math.abs(delta - prevDelta) <= 700L) {
+                        val consensus = (prevDelta + delta) / 2L
+                        pendingCalibDeltaMs = null
+                        if (kotlin.math.abs(consensus - autoCalibrationOffsetMs) >= 220L) {
+                            autoCalibrationOffsetMs = consensus
+                            XposedEntry.log("2-line consensus calibration applied: ${consensus}ms via $sourceName")
+                            onTick()
+                            reportStatusAsync()
+                        }
+                    } else {
+                        pendingCalibDeltaMs = delta
+                        pendingCalibElapsedMs = now
+                    }
+                }
+            }
+            return
+        }
+
+        if (mediaTracker?.isCurrentlyPlaying() == true || fromNotification) {
+            mainHandler?.removeCallbacks(pauseHideRunnable)
+            activeSourceLabel = sourceName
+            showLine(main, sub, 4000L, animate = true, lineIndex = 0, isTimed = false)
+            statusBarHook?.updateLineProgress(1f, isTimed = false)
+            statusBarHook?.setLyricVisible(true)
+            reportStatusAsync()
+        }
+    }
+
+    private fun clearLiveFallbackIfSource(source: String) {
+        if (liveFallbackSource == source) {
+            liveFallbackMain = ""
+            liveFallbackSub = ""
+            if (!isTestMode && activeTimedTrack == null && !isExternalActive()) {
+                statusBarHook?.setLyricVisible(false)
+            }
+        }
+    }
+
+    private fun refreshTickerState() {
+        val shouldTick = config.enabled && screenInteractive && (
+            isTestMode || (mediaTracker?.isCurrentlyPlaying() == true && activeTimedTrack != null && !isExternalActive())
+            )
+        if (shouldTick && !tickerRunning) {
+            tickerRunning = true
+            mainHandler?.post(tickRunnable)
+        } else if (!shouldTick && tickerRunning) {
+            stopTicker()
+        }
+    }
+
+    private fun stopTicker() {
+        tickerRunning = false
+        mainHandler?.removeCallbacks(tickRunnable)
+    }
+
+    private fun onTick() {
+        if (isTestMode) {
+            val track = testTrack ?: return
+            val totalDur = track.lines.lastOrNull()?.endTimeMs?.coerceAtLeast(1000L) ?: 10_000L
+            val pos = (SystemClock.elapsedRealtime() - testStartElapsedMs) % totalDur
+            val idx = track.findLineIndexAt(pos).coerceAtLeast(0)
+            val line = track.lines[idx]
+            if (idx != testLineIndex) {
+                val animate = testLineIndex >= 0
+                testLineIndex = idx
+                showLine(line.main, line.sub, line.durationMs, animate = animate, lineIndex = idx, isTimed = true)
+            }
+            val sample = track.computeLineProgress(idx, pos)
+            statusBarHook?.updateLineProgress(sample.ratio, isTimed = true, charProgress = sample.charProgress)
+            return
+        }
+
+        if (isExternalActive()) return
+        val track = activeTimedTrack ?: return
+        val tracker = mediaTracker ?: return
+        if (!tracker.isCurrentlyPlaying()) return
+
+        val rawPos = tracker.computeCurrentPositionMs(allowLivePoll = true)
+        val effectivePos = (rawPos + config.lyricOffsetMs + autoCalibrationOffsetMs).coerceAtLeast(0L)
+        val idx = track.findLineIndexAt(effectivePos)
+        if (idx < 0) {
+            // User seeked back into song intro before first lyric line -> clear stale lyric cleanly
+            if (currentTimedLineIndex != -1) {
+                currentTimedLineIndex = -1
+                displayedMain = ""
+                displayedSub = ""
+                statusBarHook?.clearLyric()
+            }
+            return
+        }
+
+        val line = track.lines[idx]
+        if (idx != currentTimedLineIndex) {
+            val animate = currentTimedLineIndex >= 0
+            currentTimedLineIndex = idx
+            activeSourceLabel = track.source
+            showLine(line.main, line.sub, line.durationMs, animate = animate, lineIndex = idx, isTimed = true)
+            statusBarHook?.setLyricVisible(true)
+            reportStatusAsync()
+        }
+        val sample = track.computeLineProgress(idx, effectivePos)
+        statusBarHook?.updateLineProgress(sample.ratio, isTimed = true, charProgress = sample.charProgress)
+    }
+
+    private fun showLine(
+        main: String,
+        sub: String,
+        durationMs: Long,
+        animate: Boolean,
+        lineIndex: Int,
+        isTimed: Boolean
+    ) {
+        displayedMain = main
+        displayedSub = sub
+        statusBarHook?.updateLyricContent(main, sub, durationMs, animate, lineIndex, isTimed)
+    }
+
+    private fun buildSyncDebugInfo(): String {
+        val pkg = mediaTracker?.activePackageName.orEmpty()
+        val playerLabel = when {
+            pkg.contains("netease") -> "网易云"
+            pkg.contains("qqmusic") -> "QQ音乐"
+            pkg.contains("kugou") -> "酷狗"
+            pkg.contains("apple") -> "AppleMusic"
+            pkg.contains("luna") -> "汽水音乐"
+            pkg.isNotBlank() -> pkg.substringAfterLast('.')
+            else -> "无播放器"
+        }
+        val posMs = mediaTracker?.computeCurrentPositionMs(allowLivePoll = false) ?: 0L
+        val track = activeTimedTrack
+        val curLine = track?.lines?.getOrNull(currentTimedLineIndex)
+        val mode = when {
+            track == null -> "无时间轴"
+            track.lines.any { it.hasWordTimings } -> "逐字(${track.lines.size}行)"
+            else -> "逐行(${track.lines.size}行)"
+        }
+        val lineTs = if (curLine != null) formatMs(curLine.timeMs) else "--:--"
+        return "$playerLabel · $mode · 播放 ${formatMs(posMs)} / 词行 $lineTs · 自动${autoCalibrationOffsetMs}ms 手动${config.lyricOffsetMs}ms"
+    }
+
+    private fun formatMs(ms: Long): String {
+        val clamped = ms.coerceAtLeast(0L)
+        val sec = clamped / 1000L
+        val m = sec / 60L
+        val s = sec % 60L
+        val tenth = (clamped % 1000L) / 100L
+        return "%02d:%02d.%d".format(m, s, tenth)
+    }
+
+    private fun reportStatusAsync() {
+        val ctx = appContext ?: return
+        val sb = statusBarHook
+        val status = SystemUiStatus(
+            connected = true,
+            systemUiPid = Process.myPid(),
+            timestampMs = System.currentTimeMillis(),
+            statusBarBound = sb?.statusBarBound == true,
+            clockHooked = sb?.clockHooked == true,
+            darkHooked = sb?.darkHooked == true,
+            islandHooked = sb?.islandHooked == true,
+            notifHooked = notificationHook?.hooked == true,
+            mediaHooked = mediaTracker?.attached == true,
+            activeSource = activeSourceLabel,
+            currentTrackTitle = if (isTestMode) (testTrack?.title ?: "") else (mediaTracker?.getCurrentTrack()?.title ?: ""),
+            currentMainLine = displayedMain,
+            currentSubLine = displayedSub,
+            calibrationOffsetMs = autoCalibrationOffsetMs,
+            islandDebugInfo = sb?.islandDebugInfo.orEmpty(),
+            syncDebugInfo = buildSyncDebugInfo(),
+            lastError = sb?.lastError.orEmpty()
+        )
+        ioExecutor.execute {
+            try {
+                val bundle = Bundle().apply {
+                    putString(IpcContract.KEY_STATUS_JSON, status.toJson())
+                }
+                ctx.contentResolver.call(
+                    IpcContract.PROVIDER_URI,
+                    IpcContract.METHOD_REPORT_STATUS,
+                    null,
+                    bundle
+                )
+            } catch (_: Throwable) {
+            }
+        }
+    }
+}

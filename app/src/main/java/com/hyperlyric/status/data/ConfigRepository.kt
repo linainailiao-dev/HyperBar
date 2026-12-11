@@ -1,0 +1,120 @@
+package com.hyperlyric.status.data
+
+import android.content.Context
+import android.content.Intent
+import android.content.SharedPreferences
+import com.hyperlyric.status.model.IpcContract
+import com.hyperlyric.status.model.LyricConfig
+import com.hyperlyric.status.model.SystemUiStatus
+import com.hyperlyric.status.model.TimedLyricTrack
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+class ConfigRepository private constructor(private val appContext: Context) {
+
+    private val prefs: SharedPreferences =
+        appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    private val _configFlow = MutableStateFlow(readConfigFromDisk())
+    val configFlow: StateFlow<LyricConfig> = _configFlow.asStateFlow()
+
+    private val _statusFlow = MutableStateFlow(readStatusFromDisk())
+    val statusFlow: StateFlow<SystemUiStatus> = _statusFlow.asStateFlow()
+
+    fun getConfig(): LyricConfig = _configFlow.value
+
+    fun updateConfig(transform: (LyricConfig) -> LyricConfig) {
+        val updated = transform(_configFlow.value)
+        saveConfig(updated)
+    }
+
+    fun saveConfig(config: LyricConfig) {
+        _configFlow.value = config
+        val json = config.toJson()
+        prefs.edit().putString(KEY_CONFIG, json).apply()
+        broadcastConfigToSystemUi(json)
+    }
+
+    fun getStatus(): SystemUiStatus = _statusFlow.value
+
+    fun saveStatus(status: SystemUiStatus) {
+        _statusFlow.value = status
+        prefs.edit().putString(KEY_STATUS, status.toJson()).apply()
+    }
+
+    fun pingSystemUi() {
+        val intent = Intent(IpcContract.ACTION_PING_SYSTEMUI).apply {
+            setPackage(IpcContract.SYSTEMUI_PACKAGE)
+        }
+        try {
+            appContext.sendBroadcast(intent)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun rematchCurrentTrackLyric() {
+        val intent = Intent(IpcContract.ACTION_REMATCH_LYRIC).apply {
+            setPackage(IpcContract.SYSTEMUI_PACKAGE)
+        }
+        try {
+            appContext.sendBroadcast(intent)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun sendTestLyricToStatusBar(songIndex: Int, track: TimedLyricTrack? = null) {
+        val intent = Intent(IpcContract.ACTION_TEST_LYRIC).apply {
+            setPackage(IpcContract.SYSTEMUI_PACKAGE)
+            putExtra(IpcContract.EXTRA_SONG_INDEX, songIndex)
+            if (track != null) {
+                putExtra(IpcContract.EXTRA_TRACK_JSON, track.toJson())
+            }
+        }
+        try {
+            appContext.sendBroadcast(intent)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun stopTestLyricOnStatusBar() {
+        val intent = Intent(IpcContract.ACTION_STOP_TEST).apply {
+            setPackage(IpcContract.SYSTEMUI_PACKAGE)
+        }
+        try {
+            appContext.sendBroadcast(intent)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun broadcastConfigToSystemUi(configJson: String) {
+        val intent = Intent(IpcContract.ACTION_CONFIG_CHANGED).apply {
+            setPackage(IpcContract.SYSTEMUI_PACKAGE)
+            putExtra(IpcContract.KEY_CONFIG_JSON, configJson)
+        }
+        try {
+            appContext.sendBroadcast(intent)
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun readConfigFromDisk(): LyricConfig =
+        LyricConfig.fromJson(prefs.getString(KEY_CONFIG, null))
+
+    private fun readStatusFromDisk(): SystemUiStatus =
+        SystemUiStatus.fromJson(prefs.getString(KEY_STATUS, null))
+
+    companion object {
+        private const val PREFS_NAME = "hyper_status_lyric_prefs"
+        private const val KEY_CONFIG = "lyric_config_json"
+        private const val KEY_STATUS = "systemui_status_json"
+
+        @Volatile
+        private var instance: ConfigRepository? = null
+
+        fun getInstance(context: Context): ConfigRepository =
+            instance ?: synchronized(this) {
+                instance ?: ConfigRepository(context.applicationContext).also { instance = it }
+            }
+    }
+}

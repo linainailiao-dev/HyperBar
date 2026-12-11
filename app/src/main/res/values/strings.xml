@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hyper状态栏歌词</string>
+    <string name="xposed_description">HyperOS 4 状态栏双语对照歌词（时钟位替换、12种切换动效与无限滚动、多源混合歌词引擎）</string>
+</resources>
