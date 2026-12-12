@@ -137,6 +137,10 @@ private val ACKNOWLEDGEMENTS = listOf(
         url = "https://github.com/BYVoid/OpenCC"
     ),
     ThanksEntry(
+        name = "轨迹",
+        role = "QQ：13******14"
+    ),
+    ThanksEntry(
         name = "HyperOS 玩机社区与实机测试反馈者",
         role = "感谢每一位反馈开机兼容、超级岛避让、长句对轴与四宫格体验的朋友"
     )
