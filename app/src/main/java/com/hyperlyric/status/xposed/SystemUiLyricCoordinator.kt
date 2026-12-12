@@ -57,6 +57,7 @@ object SystemUiLyricCoordinator {
     private var exhaustedTrackKey: String = ""
     private var pendingRetryRunnable: Runnable? = null
     private var watchdogRunning: Boolean = false
+    private var recheckTrackMetadata = false
     private var liveFallbackPackage: String = ""
 
     private var hostClassLoader: ClassLoader? = null
@@ -111,7 +112,7 @@ object SystemUiLyricCoordinator {
     /**
      * Lightweight standby watchdog (2.2s interval, screen-on only) that reconciles MediaSessions
      * if Android/HyperOS fails to deliver OnActiveSessionsChangedListener when switching apps.
-     * Automatically pauses itself whenever playback is actively ticking with a loaded track.
+     * Re-read once after a track change: some players fill in the album or duration silently.
      */
     private val sessionWatchdogRunnable = object : Runnable {
         override fun run() {
@@ -119,7 +120,8 @@ object SystemUiLyricCoordinator {
             try {
                 if (config.enabled && !isTestMode) {
                     val playing = mediaTracker?.isCurrentlyPlaying() == true
-                    if (!playing || activeTimedTrack == null) {
+                    if (!playing || activeTimedTrack == null || recheckTrackMetadata) {
+                        recheckTrackMetadata = false
                         mediaTracker?.refreshSessions()
                         val meta = mediaTracker?.getCurrentTrack()
                         if (meta != null &&
@@ -130,7 +132,7 @@ object SystemUiLyricCoordinator {
                             exhaustedTrackKey != meta.stableKey &&
                             pendingRetryRunnable == null
                         ) {
-                            requestBilingualLyricAsync(meta, forceRefresh = false, retryAttempt = 0)
+                            requestBilingualLyricAsync(meta)
                         }
                     }
                 }
@@ -358,7 +360,9 @@ object SystemUiLyricCoordinator {
 
                         IpcContract.ACTION_STOP_TEST -> stopTestDemo()
 
-                        IpcContract.ACTION_PING_SYSTEMUI -> reportStatusAsync()
+                        IpcContract.ACTION_PING_SYSTEMUI -> reportStatusAsync(
+                            intent.getStringExtra(IpcContract.KEY_RESTART_REQUEST)
+                        )
 
                         IpcContract.ACTION_REMATCH_LYRIC -> {
                             cancelPendingRetry()
@@ -369,7 +373,6 @@ object SystemUiLyricCoordinator {
                                 activeTrackKey = meta.stableKey
                                 requestBilingualLyricAsync(
                                     metadata = meta,
-                                    forceRefresh = true,
                                     explicitRematch = true,
                                     retryAttempt = 0
                                 )
@@ -581,6 +584,7 @@ object SystemUiLyricCoordinator {
         inFlightTrackKey = ""
         mainHandler?.removeCallbacks(pauseHideRunnable)
         activeTrackKey = metadata.stableKey
+        recheckTrackMetadata = true
         exhaustedTrackKey = ""
         if (!sameSongDurationResolved) {
             activeTimedTrack = null
@@ -597,7 +601,7 @@ object SystemUiLyricCoordinator {
         }
 
         if (config.enableOnlineLookup && metadata.title.isNotBlank()) {
-            requestBilingualLyricAsync(metadata, forceRefresh = false, retryAttempt = 0)
+            requestBilingualLyricAsync(metadata)
         }
         reportStatusAsync()
     }
@@ -621,15 +625,15 @@ object SystemUiLyricCoordinator {
 
     private fun requestBilingualLyricAsync(
         metadata: TrackMetadata,
-        forceRefresh: Boolean = false,
         explicitRematch: Boolean = false,
         retryAttempt: Int = 0
     ) {
         val ctx = appContext ?: return
         val requestedKey = metadata.stableKey
-        val requestEpoch = lyricRequestEpoch.begin(explicitRematch = explicitRematch)
+        val requestEpoch = lyricRequestEpoch.begin()
         inFlightTrackKey = requestedKey
         lyricExecutor.execute {
+            if (!lyricRequestEpoch.isCurrent(requestEpoch)) return@execute
             var delivered = false
             try {
                 val extras = Bundle().apply {
@@ -638,7 +642,6 @@ object SystemUiLyricCoordinator {
                     putString(IpcContract.KEY_ALBUM, metadata.album)
                     putLong(IpcContract.KEY_DURATION_MS, metadata.durationMs)
                     putString(IpcContract.KEY_PACKAGE_NAME, metadata.packageName)
-                    putBoolean(IpcContract.KEY_FORCE_REFRESH, forceRefresh)
                 }
                 val res = ctx.contentResolver.call(
                     IpcContract.PROVIDER_URI,
@@ -648,7 +651,7 @@ object SystemUiLyricCoordinator {
                 )
                 val lyricJson = res?.getString(IpcContract.KEY_LYRIC_JSON)
                 val track = TimedLyricTrack.fromJson(lyricJson)
-                if (track != null) {
+                if (track != null && track.trackKey == requestedKey && track.lines.isNotEmpty()) {
                     delivered = true
                     mainHandler?.post {
                         handleLyricLookupSuccess(
@@ -686,10 +689,11 @@ object SystemUiLyricCoordinator {
         if (!lyricRequestEpoch.isCurrent(requestEpoch)) return
         if (inFlightTrackKey == requestedKey) inFlightTrackKey = ""
         lyricRequestEpoch.finish(requestEpoch)
-        if (activeTrackKey == requestedKey && (explicitRematch || activeTimedTrack?.source != EMBEDDED_LYRIC_SOURCE)) {
-            cancelPendingRetry()
-            applyTimedTrack(track)
-        }
+        if (activeTrackKey != requestedKey || track.trackKey != requestedKey) return
+        // The trigger affects diagnostics only. Both paths use the same online timeline.
+        cancelPendingRetry()
+        exhaustedTrackKey = ""
+        applyTimedTrack(if (explicitRematch) track.copy(userRematched = true) else track)
     }
 
     private fun handleLyricLookupFailure(
@@ -701,15 +705,15 @@ object SystemUiLyricCoordinator {
     ) {
         if (!lyricRequestEpoch.isCurrent(requestEpoch)) return
         if (inFlightTrackKey == requestedKey) inFlightTrackKey = ""
-        if (activeTrackKey == requestedKey && activeTimedTrack == null && retryAttempt < 2) {
+        if (activeTrackKey == requestedKey && config.enableOnlineLookup && retryAttempt < 2) {
             val delayMs = if (retryAttempt == 0) 1800L else 4000L
             cancelPendingRetry()
             val retryTask = Runnable {
+                if (!lyricRequestEpoch.isCurrent(requestEpoch)) return@Runnable
                 pendingRetryRunnable = null
-                if (lyricRequestEpoch.isCurrent(requestEpoch) && activeTrackKey == requestedKey && activeTimedTrack == null && config.enableOnlineLookup) {
+                if (activeTrackKey == requestedKey && config.enableOnlineLookup) {
                     requestBilingualLyricAsync(
                         metadata = metadata,
-                        forceRefresh = true,
                         explicitRematch = explicitRematch,
                         retryAttempt = retryAttempt + 1
                     )
@@ -719,27 +723,22 @@ object SystemUiLyricCoordinator {
             mainHandler?.postDelayed(retryTask, delayMs)
         } else {
             lyricRequestEpoch.finish(requestEpoch)
-            if (activeTrackKey == requestedKey && activeTimedTrack == null) {
-                exhaustedTrackKey = requestedKey
-            }
+            if (activeTrackKey == requestedKey) exhaustedTrackKey = requestedKey
         }
+        reportStatusAsync()
     }
 
     private fun applyEmbeddedTimedTrack(trackKey: String, track: TimedLyricTrack) {
-        if (activeTrackKey != trackKey) return
-        if (inFlightTrackKey != trackKey || lyricRequestEpoch.invalidateUnlessExplicitRematch()) {
-            lyricRequestEpoch.invalidate()
-            if (inFlightTrackKey == trackKey) {
-                inFlightTrackKey = ""
-            }
-        }
-        cancelPendingRetry()
+        if (activeTrackKey != trackKey || track.trackKey != trackKey) return
+        val current = activeTimedTrack
+        // Embedded LRC is a fallback, even when it arrives after the network response.
+        if (config.enableOnlineLookup && current?.trackKey == trackKey && current.source != EMBEDDED_LYRIC_SOURCE) return
         applyTimedTrack(track)
     }
 
     private fun applyTimedTrack(track: TimedLyricTrack) {
-        exhaustedTrackKey = ""
         activeTimedTrack = track
+        activeSourceLabel = track.source
         currentTimedLineIndex = -1
         statusBarHook?.updateTrackLines(track.lines, 0)
         val playingNow = mediaTracker?.refreshPlaybackStateNow() == true || mediaTracker?.isCurrentlyPlaying() == true
@@ -760,9 +759,11 @@ object SystemUiLyricCoordinator {
                 statusBarHook?.setLyricVisible(true)
             } else if (config.enableOnlineLookup) {
                 val meta = mediaTracker?.getCurrentTrack()
-                if (meta != null && inFlightTrackKey != meta.stableKey && exhaustedTrackKey != meta.stableKey) {
+                if (meta != null && pendingRetryRunnable == null &&
+                    inFlightTrackKey != meta.stableKey && exhaustedTrackKey != meta.stableKey
+                ) {
                     activeTrackKey = meta.stableKey
-                    requestBilingualLyricAsync(meta, forceRefresh = false, retryAttempt = 0)
+                    requestBilingualLyricAsync(meta)
                 }
             }
             refreshTickerState()
@@ -883,8 +884,8 @@ object SystemUiLyricCoordinator {
         val effectivePos = (rawPos + config.lyricOffsetMs).coerceAtLeast(0L)
         val idx = track.findLineIndexAt(effectivePos)
         if (idx < 0) {
-            // User seeked back into song intro before first lyric line -> clear stale lyric cleanly
-            if (currentTimedLineIndex != -1) {
+            // A replacement timeline may still be in its intro after an early fallback line.
+            if (currentTimedLineIndex != -1 || displayedMain.isNotEmpty() || displayedSub.isNotEmpty()) {
                 currentTimedLineIndex = -1
                 displayedMain = ""
                 displayedSub = ""
@@ -955,7 +956,15 @@ object SystemUiLyricCoordinator {
             else -> "逐行(${track.lines.size}行)"
         }
         val lineTs = if (curLine != null) formatMs(curLine.timeMs) else "--:--"
-        return "$playerLabel · $mode · 播放 ${formatMs(posMs)} / 词行 $lineTs · 手动${config.lyricOffsetMs}ms"
+        val selection = when {
+            activeTrackKey.isNotEmpty() && inFlightTrackKey == activeTrackKey -> "在线匹配中"
+            pendingRetryRunnable != null -> "等待重试"
+            activeTrackKey.isNotEmpty() && exhaustedTrackKey == activeTrackKey -> "在线匹配失败"
+            track?.userRematched == true -> "手动重匹"
+            track?.source == EMBEDDED_LYRIC_SOURCE -> "播放器内嵌"
+            else -> "自动"
+        }
+        return "$playerLabel · $selection · $mode · 播放 ${formatMs(posMs)} / 词行 $lineTs · 手动${config.lyricOffsetMs}ms"
     }
 
     private fun formatMs(ms: Long): String {
@@ -967,7 +976,7 @@ object SystemUiLyricCoordinator {
         return "%02d:%02d.%d".format(m, s, tenth)
     }
 
-    private fun reportStatusAsync() {
+    private fun reportStatusAsync(restartRequest: String? = null) {
         val ctx = appContext ?: return
         val sb = statusBarHook
         val status = SystemUiStatus(
@@ -997,13 +1006,20 @@ object SystemUiLyricCoordinator {
             try {
                 val bundle = Bundle().apply {
                     putString(IpcContract.KEY_STATUS_JSON, status.toJson())
+                    if (restartRequest != null) putString(IpcContract.KEY_RESTART_REQUEST, restartRequest)
                 }
-                ctx.contentResolver.call(
+                val result = ctx.contentResolver.call(
                     IpcContract.PROVIDER_URI,
                     IpcContract.METHOD_REPORT_STATUS,
                     null,
                     bundle
                 )
+                // A broadcast alone must never restart SystemUI. Require a one-use app approval.
+                if (restartRequest != null && result?.getBoolean(IpcContract.KEY_RESTART_APPROVED) == true &&
+                    Application.getProcessName() == IpcContract.SYSTEMUI_PACKAGE
+                ) {
+                    Process.killProcess(Process.myPid())
+                }
             } catch (_: Throwable) {
             }
         }

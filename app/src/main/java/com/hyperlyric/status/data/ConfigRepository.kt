@@ -20,7 +20,11 @@ class ConfigRepository private constructor(private val appContext: Context) {
     private val _configFlow = MutableStateFlow(readConfigFromDisk())
     val configFlow: StateFlow<LyricConfig> = _configFlow.asStateFlow()
 
-    private val _statusFlow = MutableStateFlow(readStatusFromDisk())
+    init {
+        if (prefs.contains(KEY_STATUS)) prefs.edit().remove(KEY_STATUS).apply()
+    }
+
+    private val _statusFlow = MutableStateFlow(SystemUiStatus())
     val statusFlow: StateFlow<SystemUiStatus> = _statusFlow.asStateFlow()
 
     private val _themeFlow = MutableStateFlow(readThemeFromDisk())
@@ -66,8 +70,15 @@ class ConfigRepository private constructor(private val appContext: Context) {
 
     fun saveStatus(status: SystemUiStatus) {
         _statusFlow.value = status
-        prefs.edit().putString(KEY_STATUS, status.toJson()).apply()
     }
+
+    internal val systemUiRestart = SystemUiRestart(sendRequest = { requestId ->
+        appContext.sendBroadcast(Intent(IpcContract.ACTION_PING_SYSTEMUI).apply {
+            setPackage(IpcContract.SYSTEMUI_PACKAGE)
+            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+            putExtra(IpcContract.KEY_RESTART_REQUEST, requestId)
+        })
+    })
 
     fun pingSystemUi() {
         val intent = Intent(IpcContract.ACTION_PING_SYSTEMUI).apply {
@@ -126,9 +137,6 @@ class ConfigRepository private constructor(private val appContext: Context) {
 
     private fun readConfigFromDisk(): LyricConfig =
         LyricConfig.fromJson(prefs.getString(KEY_CONFIG, null))
-
-    private fun readStatusFromDisk(): SystemUiStatus =
-        SystemUiStatus.fromJson(prefs.getString(KEY_STATUS, null))
 
     private fun readThemeFromDisk(): AppThemeConfig =
         AppThemeConfig.fromJson(prefs.getString(KEY_THEME, null))

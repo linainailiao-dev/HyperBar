@@ -324,7 +324,9 @@ class OnlineLyricFetcher {
         candTitle: String,
         candArtist: String,
         candDurMs: Long,
-        rankBonus: Int
+        rankBonus: Int,
+        targetAlbum: String = "",
+        candAlbum: String = ""
     ): Int {
         val normTargetTitle = LyricMatcher.normalize(targetTitle)
         val normTargetArtist = LyricMatcher.normalize(targetArtist)
@@ -332,6 +334,9 @@ class OnlineLyricFetcher {
         val normCandArtist = LyricMatcher.normalize(candArtist)
 
         var score = rankBonus
+        if (targetAlbum.isNotBlank() && candAlbum.isNotBlank() &&
+            LyricMatcher.normalize(targetAlbum) == LyricMatcher.normalize(candAlbum)
+        ) score += 20
         if (normCandTitle == normTargetTitle) score += 70
         else if (normCandTitle.contains(normTargetTitle) || normTargetTitle.contains(normCandTitle)) score += 35
         else score -= 40
@@ -629,7 +634,9 @@ class OnlineLyricFetcher {
                     candTitle = sName,
                     candArtist = artistNames,
                     candDurMs = sDurMs,
-                    rankBonus = (8 - i) * 2
+                    rankBonus = (8 - i) * 2,
+                    targetAlbum = metadata.album,
+                    candAlbum = song.optString("albumname").ifBlank { song.optJSONObject("album")?.optString("name").orEmpty() }
                 )
                 if (score > bestScore) {
                     bestScore = score
@@ -808,7 +815,9 @@ class OnlineLyricFetcher {
                     candTitle = sName,
                     candArtist = artistNames,
                     candDurMs = sDur,
-                    rankBonus = (8 - i) * 2
+                    rankBonus = (8 - i) * 2,
+                    targetAlbum = metadata.album,
+                    candAlbum = song.optJSONObject("album")?.optString("name").orEmpty()
                 )
 
                 if (score > bestScore) {
@@ -932,7 +941,9 @@ class OnlineLyricFetcher {
                     candTitle = item.optString("trackName"),
                     candArtist = candArtist,
                     candDurMs = candDurMs,
-                    rankBonus = if (synced.contains('<')) 12 else 0
+                    rankBonus = if (synced.contains('<')) 12 else 0,
+                    targetAlbum = metadata.album,
+                    candAlbum = item.optString("albumName")
                 )
                 if (score > bestScore) {
                     bestScore = score

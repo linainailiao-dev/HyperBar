@@ -144,6 +144,16 @@ class LyricEngineUnitTest {
     }
 
     @Test
+    fun exactAlbumBeatsSearchOrderForSimilarDurationRecordings() {
+        val fetcher = OnlineLyricFetcher()
+        fun score(album: String, rank: Int) = fetcher.scoreCandidate(
+            "Song", "Artist", 200_100L, "Song", "Artist", 200_000L, rank,
+            targetAlbum = "Concert", candAlbum = album
+        )
+        assertTrue(score("Concert", 2) > score("Studio", 16))
+    }
+
+    @Test
     fun onlineFetcher_cleansNoisySongTitlesAndMapsEnums() {
         assertEquals("Lemon", OnlineLyricFetcher.cleanSongTitle("Lemon (Live Ver.)"))
         assertEquals("Yellow", OnlineLyricFetcher.cleanSongTitle("Yellow - feat. Someone"))
@@ -156,7 +166,7 @@ class LyricEngineUnitTest {
         assertEquals(IslandAvoidanceMode.HIDE, IslandAvoidanceMode.fromId("hide"))
 
         val meta = TrackMetadata("com.netease.cloudmusic", " Lemon ", " 米津玄師 ", durationMs = 255_400L)
-        assertEquals("com.netease.cloudmusic|lemon|米津玄師|255", meta.stableKey)
+        assertEquals("com.netease.cloudmusic|lemon|米津玄師||255400", meta.stableKey)
     }
 
     @Test

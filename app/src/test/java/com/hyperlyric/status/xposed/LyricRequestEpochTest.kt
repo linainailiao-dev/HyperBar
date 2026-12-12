@@ -26,18 +26,13 @@ class LyricRequestEpochTest {
     }
 
     @Test
-    fun embeddedLyricsInvalidateNormalLookupButPreserveExplicitRematchUntilFinished() {
+    fun staleCompletionCannotFinishANewerRequestAndDuplicateResultsAreIgnored() {
         val epochs = LyricRequestEpoch()
-        val autoRequest = epochs.begin(explicitRematch = false)
-        assertTrue(epochs.invalidateUnlessExplicitRematch())
-        assertFalse(epochs.isCurrent(autoRequest))
-
-        val rematchRequest = epochs.begin(explicitRematch = true)
-        assertFalse(epochs.invalidateUnlessExplicitRematch())
-        assertTrue(epochs.isCurrent(rematchRequest))
-
-        epochs.finish(rematchRequest)
-        assertTrue(epochs.invalidateUnlessExplicitRematch())
-        assertFalse(epochs.isCurrent(rematchRequest))
+        val stale = epochs.begin()
+        val current = epochs.begin()
+        epochs.finish(stale)
+        assertTrue(epochs.isCurrent(current))
+        epochs.finish(current)
+        assertFalse(epochs.isCurrent(current))
     }
 }

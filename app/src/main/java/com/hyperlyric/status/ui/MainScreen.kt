@@ -44,7 +44,6 @@ import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -106,9 +105,10 @@ import com.hyperlyric.status.ModuleStatus
 import com.hyperlyric.status.data.ConfigRepository
 import com.hyperlyric.status.data.DemoTracks
 import com.hyperlyric.status.data.ReleaseUpdateInfo
+import com.hyperlyric.status.data.RestartState
+import com.hyperlyric.status.data.SystemUiRestart
 import com.hyperlyric.status.data.UpdateCheckResult
 import com.hyperlyric.status.data.UpdateChecker
-import com.hyperlyric.status.lyric.LyricRepository
 import com.hyperlyric.status.model.AnimationMode
 import com.hyperlyric.status.model.IslandAvoidanceMode
 import com.hyperlyric.status.model.LeftIslandClickAction
@@ -119,6 +119,53 @@ import com.hyperlyric.status.ui.view.BilingualLyricView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
+
+@Composable
+private fun RestartSystemUiDialog(restart: SystemUiRestart, state: RestartState, closePrompt: () -> Unit) {
+    val busy = state == RestartState.REQUESTING || state == RestartState.RECONNECTING ||
+        state == RestartState.ROOT_RUNNING
+    val confirm = state == RestartState.IDLE || state == RestartState.OFFER_ROOT
+    val (title, message) = when (state) {
+        RestartState.IDLE -> "重启系统界面？" to "状态栏和导航栏会短暂消失，不会重启手机。"
+        RestartState.REQUESTING -> "正在连接系统界面" to "等待 HyperBar 模块响应…"
+        RestartState.RECONNECTING -> "正在重启系统界面" to "等待新的系统界面进程连接…"
+        RestartState.OFFER_ROOT -> "改用 Root 重启？" to
+            "系统界面未响应，可能仍在运行旧版模块。可授权 HyperBar 使用 Root 重启系统界面，也可以取消后手动重启手机。"
+        RestartState.ROOT_RUNNING -> "正在通过 Root 重启" to "请确认授权，等待状态栏恢复。"
+        RestartState.SUCCESS -> "系统界面已重启" to "已检测到新的系统界面进程。"
+        RestartState.UNCONFIRMED -> "未能确认重启结果" to "请先检查状态栏是否恢复，以及模块作用域是否勾选了系统界面。"
+        RestartState.ROOT_FAILED -> "Root 重启失败" to "请检查 Root 授权，或手动重启手机。"
+    }
+    val close = { closePrompt(); restart.dismiss() }
+    AlertDialog(
+        onDismissRequest = { if (!busy) close() },
+        icon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
+        title = { Text(title) },
+        text = { Text(message) },
+        confirmButton = {
+            if (busy) {
+                androidx.compose.material3.CircularProgressIndicator(modifier = Modifier.size(24.dp))
+            } else {
+                TextButton(onClick = {
+                    when (state) {
+                        RestartState.IDLE -> { restart.start(); closePrompt() }
+                        RestartState.OFFER_ROOT -> restart.confirmRoot()
+                        else -> close()
+                    }
+                }) {
+                    Text(when (state) {
+                        RestartState.IDLE -> "重启"
+                        RestartState.OFFER_ROOT -> "使用 Root 重启"
+                        else -> "知道了"
+                    })
+                }
+            }
+        },
+        dismissButton = {
+            if (confirm) TextButton(onClick = close) { Text("取消") }
+        }
+    )
+}
 
 private enum class RootTab(val label: String) {
     HOME("主页"),
@@ -146,6 +193,13 @@ fun MainScreen(configRepository: ConfigRepository) {
     val status by configRepository.statusFlow.collectAsStateWithLifecycle()
     val themeConfig by configRepository.themeFlow.collectAsStateWithLifecycle()
     val autoCheckUpdate by configRepository.autoCheckUpdateFlow.collectAsStateWithLifecycle()
+
+    val restart = configRepository.systemUiRestart
+    val restartState by restart.state.collectAsStateWithLifecycle()
+    var confirmRestart by remember { mutableStateOf(false) }
+    if (confirmRestart || restartState != RestartState.IDLE) {
+        RestartSystemUiDialog(restart, restartState) { confirmRestart = false }
+    }
 
     var selectedTab by remember { mutableStateOf(RootTab.HOME) }
     var detailPage by remember { mutableStateOf(DetailPage.NONE) }
@@ -271,12 +325,13 @@ fun MainScreen(configRepository: ConfigRepository) {
                         actions = {
                             if (selectedTab == RootTab.HOME) {
                                 FilledTonalIconButton(
-                                    onClick = { configRepository.pingSystemUi() },
+                                    onClick = { confirmRestart = true },
+                                    enabled = restartState == RestartState.IDLE,
                                     modifier = Modifier.padding(end = 8.dp)
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Refresh,
-                                        contentDescription = "刷新 SystemUI 状态"
+                                        contentDescription = "重启系统界面"
                                     )
                                 }
                             }
@@ -719,11 +774,6 @@ private fun LyricSettingsScreen(
     onTestingChanged: (Boolean) -> Unit,
     onBack: () -> Unit
 ) {
-    val context = LocalContext.current
-    val lyricRepo = remember(context) { LyricRepository.getInstance(context) }
-
-    var cacheCount by remember { mutableIntStateOf(lyricRepo.getCachedCount()) }
-
     // Interactive in-app preview state
     var previewSongIndex by remember { mutableIntStateOf(0) }
     var previewLineIndex by remember { mutableIntStateOf(0) }
@@ -1181,8 +1231,8 @@ private fun LyricSettingsScreen(
             item {
                 SectionCard(title = "多源混合歌词引擎", badge = "免 Hook 音乐 App") {
                     ConfigSwitchRow(
-                        title = "在线双语词库与缓存（推荐主力）",
-                        subtitle = "优先拉取酷狗 KRC / 网易云 YRC 真实逐字时间轴+中文翻译，兜底 LRCLIB 并本地缓存",
+                        title = "在线双语词库",
+                        subtitle = "切歌时在线匹配逐字歌词与翻译，优先使用当前播放器的词源",
                         checked = config.enableOnlineLookup,
                         onCheckedChange = { c -> configRepository.updateConfig { it.copy(enableOnlineLookup = c) } }
                     )
@@ -1220,38 +1270,6 @@ private fun LyricSettingsScreen(
                             configRepository.updateConfig { it.copy(lyricOffsetMs = snapped) }
                         }
                     )
-                    HorizontalDivider(
-                        modifier = Modifier.padding(vertical = 8.dp),
-                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column {
-                            Text(
-                                text = "本地双语歌词缓存：$cacheCount 首",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = "已缓存歌曲离线秒开，不消耗流量",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                lyricRepo.clearCache()
-                                cacheCount = lyricRepo.getCachedCount()
-                            }
-                        ) {
-                            Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("清空", fontSize = 12.sp)
-                        }
-                    }
                 }
             }
 

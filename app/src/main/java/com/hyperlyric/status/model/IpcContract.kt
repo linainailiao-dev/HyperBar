@@ -19,13 +19,14 @@ object IpcContract {
     // Bundle keys
     const val KEY_CONFIG_JSON = "config_json"
     const val KEY_STATUS_JSON = "status_json"
+    const val KEY_RESTART_REQUEST = "restart_request"
+    const val KEY_RESTART_APPROVED = "restart_approved"
     const val KEY_LYRIC_JSON = "lyric_json"
     const val KEY_TITLE = "title"
     const val KEY_ARTIST = "artist"
     const val KEY_ALBUM = "album"
     const val KEY_DURATION_MS = "duration_ms"
     const val KEY_PACKAGE_NAME = "package_name"
-    const val KEY_FORCE_REFRESH = "force_refresh"
 
     // Broadcast actions
     const val ACTION_CONFIG_CHANGED = "com.hyperlyric.status.ACTION_CONFIG_CHANGED"

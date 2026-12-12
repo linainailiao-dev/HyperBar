@@ -4,9 +4,9 @@ import com.hyperlyric.status.model.LyricConfig
 import com.hyperlyric.status.model.LyricLine
 import com.hyperlyric.status.model.TimedLyricTrack
 import com.hyperlyric.status.model.TrackMetadata
+import com.hyperlyric.status.model.WordTiming
 import org.junit.After
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -21,10 +21,10 @@ class SystemUiLyricCoordinatorTest {
     fun prepareCoordinator() {
         listOf(
             "activeTimedTrack", "activeTrackKey", "currentTimedLineIndex",
-            "inFlightTrackKey", "exhaustedTrackKey", "pendingRetryRunnable",
+            "inFlightTrackKey", "exhaustedTrackKey", "pendingRetryRunnable", "recheckTrackMetadata",
             "liveFallbackMain", "liveFallbackSub", "liveFallbackSource",
             "liveFallbackPackage", "liveFallbackTimeMs", "config",
-            "isTestMode", "externalMain"
+            "isTestMode", "externalMain", "activeSourceLabel", "displayedMain", "displayedSub"
         ).forEach { name -> savedFields[name] = field(name).get(coordinator) }
         set("isTestMode", false)
         set("externalMain", "")
@@ -57,7 +57,7 @@ class SystemUiLyricCoordinatorTest {
     }
 
     @Test
-    fun embeddedLyricsInvalidateTheOutstandingLookup() {
+    fun embeddedLyricsDisplayWhileAutomaticLookupChecksForPreferredTimings() {
         val embedded = timedTrack("媒体元数据 LRC")
         set("activeTrackKey", embedded.trackKey)
         set("inFlightTrackKey", embedded.trackKey)
@@ -65,8 +65,8 @@ class SystemUiLyricCoordinatorTest {
 
         invoke("applyEmbeddedTimedTrack", embedded.trackKey, embedded)
 
-        assertFalse(epochs().isCurrent(request))
-        assertEquals("", field("inFlightTrackKey").get(coordinator))
+        assertTrue(epochs().isCurrent(request))
+        assertEquals(embedded.trackKey, field("inFlightTrackKey").get(coordinator))
         assertSame(embedded, field("activeTimedTrack").get(coordinator))
     }
 
@@ -77,7 +77,7 @@ class SystemUiLyricCoordinatorTest {
         val rematched = timedTrack("酷狗逐字双语 (KRC)", trackKey)
         set("activeTrackKey", trackKey)
         set("inFlightTrackKey", trackKey)
-        val rematchEpoch = epochs().begin(explicitRematch = true)
+        val rematchEpoch = epochs().begin()
 
         invoke("applyEmbeddedTimedTrack", trackKey, embedded)
 
@@ -87,22 +87,27 @@ class SystemUiLyricCoordinatorTest {
 
         invoke("handleLyricLookupSuccess", rematchEpoch, trackKey, true, rematched)
 
-        assertSame(rematched, field("activeTimedTrack").get(coordinator))
+        assertEquals(rematched.copy(userRematched = true), field("activeTimedTrack").get(coordinator))
         assertEquals("", field("inFlightTrackKey").get(coordinator))
     }
 
     @Test
-    fun automaticLookupOrRetryCannotOverwriteExistingEmbeddedLyrics() {
-        val trackKey = "pkg.music|title|artist|200"
-        val embedded = timedTrack("媒体元数据 LRC", trackKey)
-        val online = timedTrack("网易云官方词库", trackKey)
-        set("activeTrackKey", trackKey)
-        set("activeTimedTrack", embedded)
-        val retryEpoch = epochs().begin(explicitRematch = false)
-
-        invoke("handleLyricLookupSuccess", retryEpoch, trackKey, false, online)
-
-        assertSame(embedded, field("activeTimedTrack").get(coordinator))
+    fun automaticAndManualLookupSelectSameOnlineLrcOverEarlyEmbeddedLyrics() {
+        val online = timedTrack("网易云官方词库")
+        val embedded = online.copy(source = "媒体元数据 LRC", lines = online.lines.map {
+            it.copy(timeMs = it.timeMs - 2000L)
+        })
+        set("activeTrackKey", online.trackKey)
+        fun select(manual: Boolean): TimedLyricTrack {
+            set("activeTimedTrack", embedded)
+            invoke("handleLyricLookupSuccess", epochs().begin(), online.trackKey, manual, online)
+            return field("activeTimedTrack").get(coordinator) as TimedLyricTrack
+        }
+        val manual = select(true)
+        val automatic = select(false)
+        assertEquals(10_000L, manual.lines.first().timeMs)
+        assertEquals(manual.lines.first().timeMs, automatic.lines.first().timeMs)
+        assertSame(online, automatic)
     }
 
     @Test
@@ -112,13 +117,13 @@ class SystemUiLyricCoordinatorTest {
         val rematched = timedTrack("rematched", trackKey)
         set("activeTrackKey", trackKey)
         set("inFlightTrackKey", trackKey)
-        val oldEpoch = epochs().begin(explicitRematch = false)
-        val rematchEpoch = epochs().begin(explicitRematch = true)
+        val oldEpoch = epochs().begin()
+        val rematchEpoch = epochs().begin()
 
         invoke("handleLyricLookupSuccess", rematchEpoch, trackKey, true, rematched)
         invoke("handleLyricLookupSuccess", oldEpoch, trackKey, false, stale)
 
-        assertSame(rematched, field("activeTimedTrack").get(coordinator))
+        assertEquals(rematched.copy(userRematched = true), field("activeTimedTrack").get(coordinator))
     }
 
     @Test
@@ -152,6 +157,105 @@ class SystemUiLyricCoordinatorTest {
 
         assertTrue(epochs().isCurrent(request))
         assertSame(current, field("activeTimedTrack").get(coordinator))
+    }
+
+    private fun vocalTrack() = timedTrack("KRC").copy(
+        lines = listOf("First line", "Second line", "Third line", "Last line").mapIndexed { i, text ->
+            val start = 10_000L + i * 5000L
+            LyricLine(start, start + 5000L, text, words = listOf(
+                WordTiming(start, 500L, text.take(5)), WordTiming(start + 2000L, 500L, text.drop(5))
+            ))
+        }
+    )
+
+    private fun lineOnly(track: TimedLyricTrack) = track.copy(
+        source = "媒体元数据 LRC", lines = track.lines.map { it.copy(words = emptyList()) }
+    )
+
+    @Test
+    fun automaticWordTimingsCanUpgradeMatchingEmbeddedLinesInEitherOrder() {
+        val words = vocalTrack()
+        val embedded = lineOnly(words)
+        set("activeTrackKey", words.trackKey)
+        set("inFlightTrackKey", words.trackKey)
+        val request = epochs().begin()
+        invoke("applyEmbeddedTimedTrack", words.trackKey, embedded)
+        invoke("handleLyricLookupSuccess", request, words.trackKey, false, words)
+        val selected = field("activeTimedTrack").get(coordinator) as TimedLyricTrack
+        assertEquals(5f, selected.computeLineProgress(0, 11_000L).charProgress, 0.01f)
+        invoke("applyEmbeddedTimedTrack", words.trackKey, embedded)
+        assertSame(words, field("activeTimedTrack").get(coordinator))
+    }
+
+    @Test
+    fun lateEmbeddedLinesCannotUndoSuccessfulRematch() {
+        val track = timedTrack("rematch")
+        val embedded = track.copy(source = "媒体元数据 LRC", lines = track.lines.map {
+            it.copy(timeMs = it.timeMs + 2000L)
+        })
+        set("activeTrackKey", track.trackKey)
+        set("inFlightTrackKey", track.trackKey)
+        val request = epochs().begin()
+        invoke("handleLyricLookupSuccess", request, track.trackKey, true, track)
+        invoke("applyEmbeddedTimedTrack", track.trackKey, embedded)
+        val selected = field("activeTimedTrack").get(coordinator) as TimedLyricTrack
+        assertEquals(0, selected.findLineIndexAt(11_000L))
+    }
+
+    @Test
+    fun lateEmbeddedLyricsCannotMoveAutomaticWordTimingEarlier() {
+        val online = vocalTrack()
+        val embedded = lineOnly(online).copy(lines = online.lines.map {
+            it.copy(timeMs = it.timeMs - 2500L, words = emptyList())
+        })
+        set("activeTrackKey", online.trackKey)
+        invoke("handleLyricLookupSuccess", epochs().begin(), online.trackKey, false, online)
+        invoke("applyEmbeddedTimedTrack", online.trackKey, embedded)
+        val active = field("activeTimedTrack").get(coordinator) as TimedLyricTrack
+        assertEquals(-1, active.findLineIndexAt(9_000L))
+        assertSame(online, active)
+    }
+
+    @Test
+    fun wrongRecordingKeyCannotReplaceCurrentEmbeddedLyrics() {
+        val embedded = timedTrack("媒体元数据 LRC")
+        set("activeTrackKey", embedded.trackKey)
+        set("activeTimedTrack", embedded)
+        val mismatch = vocalTrack().copy(trackKey = "other-recording")
+        invoke("handleLyricLookupSuccess", epochs().begin(), embedded.trackKey, false, mismatch)
+        assertSame(embedded, field("activeTimedTrack").get(coordinator))
+    }
+
+    @Test
+    fun embeddedLyricsDoNotSuppressOrCancelOnlineRetry() {
+        val meta = TrackMetadata("player", "Title", "Artist")
+        val embedded = timedTrack("媒体元数据 LRC", meta.stableKey)
+        set("activeTrackKey", meta.stableKey)
+        set("activeTimedTrack", embedded)
+        val epoch = epochs().begin()
+        invoke("handleLyricLookupFailure", meta, epoch, meta.stableKey, false, 0)
+        val retry = field("pendingRetryRunnable").get(coordinator)
+        assertTrue(retry is Runnable)
+        invoke("applyEmbeddedTimedTrack", meta.stableKey, embedded)
+        assertSame(retry, field("pendingRetryRunnable").get(coordinator))
+        invoke("handleTrackChanged", meta.copy(title = "Next"))
+        assertNull(field("pendingRetryRunnable").get(coordinator))
+    }
+
+    @Test
+    fun returningToASongDoesNotRestoreThePreviousRematch() {
+        val first = TrackMetadata("player", "First", "Artist")
+        val track = timedTrack("online", first.stableKey)
+        set("activeTrackKey", first.stableKey)
+        invoke("handleLyricLookupSuccess", epochs().begin(), first.stableKey, true, track)
+        assertEquals(track.copy(userRematched = true), field("activeTimedTrack").get(coordinator))
+        val next = TrackMetadata("player", "Next", "Artist")
+        invoke("handleTrackChanged", next)
+        val nextEmbedded = timedTrack("媒体元数据 LRC", next.stableKey)
+        invoke("applyEmbeddedTimedTrack", next.stableKey, nextEmbedded)
+        assertSame(nextEmbedded, field("activeTimedTrack").get(coordinator))
+        invoke("handleTrackChanged", first)
+        assertNull(field("activeTimedTrack").get(coordinator))
     }
 
     private fun epochs(): LyricRequestEpoch = field("lyricRequestEpoch").get(coordinator) as LyricRequestEpoch

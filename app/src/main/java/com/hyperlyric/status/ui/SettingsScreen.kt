@@ -26,7 +26,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Refresh
@@ -44,7 +43,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -59,7 +57,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hyperlyric.status.BuildConfig
 import com.hyperlyric.status.data.ConfigRepository
-import com.hyperlyric.status.lyric.LyricRepository
 import com.hyperlyric.status.model.AppColorSeed
 import com.hyperlyric.status.model.AppThemeConfig
 import com.hyperlyric.status.model.AppThemeMode
@@ -155,8 +152,6 @@ fun SettingsScreen(
     contentPadding: PaddingValues
 ) {
     val context = LocalContext.current
-    val lyricRepo = remember(context) { LyricRepository.getInstance(context) }
-    var cacheCount by remember { mutableIntStateOf(lyricRepo.getCachedCount()) }
     var showResetDialog by remember { mutableStateOf(false) }
 
     fun openUrl(url: String) {
@@ -314,27 +309,14 @@ fun SettingsScreen(
             }
         }
 
-        // 2. Maintenance & Cache
+        // 2. Maintenance
         item {
-            SectionCard(title = "数据与维护", badge = "本地存储") {
+            SectionCard(title = "模块维护", badge = "系统界面") {
                 SettingsActionRow(
                     icon = Icons.Rounded.Refresh,
                     title = "重新连接 SystemUI 心跳",
                     subtitle = "立即向系统界面发送状态探测广播并刷新各项 Hook 诊断",
                     onClick = { configRepository.pingSystemUi() }
-                )
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 6.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)
-                )
-                SettingsActionRow(
-                    icon = Icons.Rounded.Delete,
-                    title = "清空本地歌词缓存",
-                    subtitle = "当前已缓存 $cacheCount 首双语/逐字歌词，清空后将在下次听歌时重新匹配",
-                    onClick = {
-                        lyricRepo.clearCache()
-                        cacheCount = lyricRepo.getCachedCount()
-                    }
                 )
                 HorizontalDivider(
                     modifier = Modifier.padding(vertical = 6.dp),

@@ -4,9 +4,10 @@ import android.content.ContentProvider
 import android.content.ContentValues
 import android.database.Cursor
 import android.net.Uri
+import android.os.Binder
 import android.os.Bundle
 import com.hyperlyric.status.data.ConfigRepository
-import com.hyperlyric.status.lyric.LyricRepository
+import com.hyperlyric.status.lyric.OnlineLyricFetcher
 import com.hyperlyric.status.model.IpcContract
 import com.hyperlyric.status.model.SystemUiStatus
 import com.hyperlyric.status.model.TrackMetadata
@@ -15,10 +16,12 @@ import com.hyperlyric.status.model.TrackMetadata
  * Cross-process bridge between com.android.systemui (Xposed hook) and this companion app.
  * Allows SystemUI to:
  * 1. Fetch current LyricConfig without needing world-readable SharedPreferences
- * 2. Request bilingual synced lyrics (cached + online lookup executed safely in companion app process)
+ * 2. Request bilingual synced lyrics (fresh online lookup in the companion app process)
  * 3. Report live hook telemetry & activation heartbeat back to the companion UI
  */
 class LyricProvider : ContentProvider() {
+
+    private val fetcher by lazy { OnlineLyricFetcher() }
 
     override fun onCreate(): Boolean = true
 
@@ -46,18 +49,14 @@ class LyricProvider : ContentProvider() {
                 val album = extras?.getString(IpcContract.KEY_ALBUM).orEmpty()
                 val durationMs = extras?.getLong(IpcContract.KEY_DURATION_MS, 0L) ?: 0L
                 val pkg = extras?.getString(IpcContract.KEY_PACKAGE_NAME).orEmpty()
-                val force = extras?.getBoolean(IpcContract.KEY_FORCE_REFRESH, false) ?: false
-
-                val repo = LyricRepository.getInstance(ctx)
-                val track = repo.getOrFetch(
+                val track = fetcher.fetchBilingualLyric(
                     TrackMetadata(
                         packageName = pkg,
                         title = title,
                         artist = artist,
                         album = album,
                         durationMs = durationMs
-                    ),
-                    forceRefresh = force
+                    )
                 )
                 Bundle().apply {
                     if (track != null) {
@@ -69,10 +68,18 @@ class LyricProvider : ContentProvider() {
             IpcContract.METHOD_REPORT_STATUS -> {
                 if (!isTrustedCaller) return Bundle()
                 val statusJson = extras?.getString(IpcContract.KEY_STATUS_JSON)
-                if (!statusJson.isNullOrBlank()) {
-                    configRepo.saveStatus(SystemUiStatus.fromJson(statusJson))
+                if (statusJson.isNullOrBlank()) return Bundle()
+                val status = SystemUiStatus.fromJson(statusJson)
+                configRepo.saveStatus(status)
+                val approved = caller == IpcContract.SYSTEMUI_PACKAGE && status.connected &&
+                    status.systemUiPid == Binder.getCallingPid() &&
+                    configRepo.systemUiRestart.onSystemUiReport(
+                        status.systemUiPid, extras.getString(IpcContract.KEY_RESTART_REQUEST)
+                    )
+                Bundle().apply {
+                    putBoolean("ok", true)
+                    if (approved) putBoolean(IpcContract.KEY_RESTART_APPROVED, true)
                 }
-                Bundle().apply { putBoolean("ok", true) }
             }
 
             IpcContract.METHOD_GET_STATUS -> {

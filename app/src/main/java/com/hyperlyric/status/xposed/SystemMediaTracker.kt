@@ -470,6 +470,13 @@ class SystemMediaTracker(
                         durationMs = canonicalDurationMs
                     )
                 )
+            } else if (rawTitle == canonicalTitle && rawAlbum.isNotEmpty() && rawAlbum != canonicalAlbum &&
+                (rawArtist.isEmpty() || sameArtist) && (durationMs == 0L || sameDuration)
+            ) {
+                // A player may supply the album later, without changing title or playback state.
+                canonicalAlbum = rawAlbum
+                lastEmbeddedLrc = ""
+                getCurrentTrack()?.let { listener.onTrackChanged(it) }
             } else if (rawTitle != canonicalTitle || (!sameDuration && durationMs > 0L) || (!sameArtist && rawArtist.isNotEmpty())) {
                 canonicalTitle = rawTitle
                 canonicalArtist = rawArtist

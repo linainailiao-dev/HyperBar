@@ -48,7 +48,8 @@ data class TimedLyricTrack(
     val title: String,
     val artist: String,
     val source: String,
-    val lines: List<LyricLine>
+    val lines: List<LyricLine>,
+    val userRematched: Boolean = false
 ) {
     fun findLineIndexAt(positionMs: Long): Int {
         if (lines.isEmpty()) return -1
@@ -197,5 +198,7 @@ data class TrackMetadata(
     val durationMs: Long = 0L
 ) {
     val stableKey: String
-        get() = "${packageName.trim().lowercase()}|${title.trim().lowercase()}|${artist.trim().lowercase()}|${durationMs / 1000L}"
+        get() = listOf(packageName, title, artist, album).joinToString("|", postfix = "|$durationMs") {
+            it.trim().lowercase().replace("%", "%25").replace("|", "%7C")
+        }
 }
