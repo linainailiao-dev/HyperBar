@@ -6,16 +6,16 @@ import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
 import android.os.Bundle
-import com.hyperlyric.status.data.ConfigRepository
-import com.hyperlyric.status.lyric.OnlineLyricFetcher
-import com.hyperlyric.status.model.IpcContract
-import com.hyperlyric.status.model.SystemUiStatus
-import com.hyperlyric.status.model.TrackMetadata
+import com.hyperlyric.status.common.config.ConfigRepository
+import com.hyperlyric.status.common.ipc.IpcContract
+import com.hyperlyric.status.common.ipc.SystemUiStatus
+import com.hyperlyric.status.lyric.engine.OnlineLyricFetcher
+import com.hyperlyric.status.lyric.model.TrackMetadata
 
 /**
  * Cross-process bridge between com.android.systemui (Xposed hook) and this companion app.
  * Allows SystemUI to:
- * 1. Fetch current LyricConfig without needing world-readable SharedPreferences
+ * 1. Fetch current AppConfig without needing world-readable SharedPreferences
  * 2. Request bilingual synced lyrics (fresh online lookup in the companion app process)
  * 3. Report live hook telemetry & activation heartbeat back to the companion UI
  */

@@ -9,9 +9,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import com.hyperlyric.status.data.ConfigRepository
-import com.hyperlyric.status.ui.theme.HyperBarTheme
-import com.hyperlyric.status.ui.theme.resolveIsDarkTheme
+import com.hyperlyric.status.common.config.ConfigRepository
+import com.hyperlyric.status.home.MainScreen
+import com.hyperlyric.status.home.theme.HyperBarTheme
+import com.hyperlyric.status.home.theme.resolveIsDarkTheme
 
 class MainActivity : ComponentActivity() {
 

@@ -1,7 +1,9 @@
 package com.hyperlyric.status.xposed
 
 import android.util.Log
-import com.hyperlyric.status.model.IpcContract
+import com.hyperlyric.status.common.hook.HookBridge
+import com.hyperlyric.status.common.ipc.IpcContract
+import com.hyperlyric.status.common.systemui.coordinator.SystemUiLyricCoordinator
 import io.github.libxposed.api.XposedInterface
 import io.github.libxposed.api.XposedModule
 import io.github.libxposed.api.XposedModuleInterface

@@ -2,8 +2,23 @@
 -keep class com.hyperlyric.status.xposed.** { *; }
 -keep class com.hyperlyric.status.ModuleStatus { *; }
 -keep class com.hyperlyric.status.ipc.** { *; }
--keep class com.hyperlyric.status.model.** { *; }
--keep class com.hyperlyric.status.ui.view.** { *; }
+-keep class com.hyperlyric.status.common.hook.** { *; }
+-keep class com.hyperlyric.status.common.systemui.coordinator.** { *; }
+-keep class com.hyperlyric.status.common.ipc.** { *; }
+-keep class com.hyperlyric.status.common.config.AppConfig { *; }
+-keep class com.hyperlyric.status.home.theme.AppThemeConfig { *; }
+-keep class com.hyperlyric.status.home.theme.AppThemeMode { *; }
+-keep class com.hyperlyric.status.home.theme.AppColorSeed { *; }
+-keep class com.hyperlyric.status.lyric.model.** { *; }
+-keep class com.hyperlyric.status.lyric.island.** { *; }
+-keep class com.hyperlyric.status.lyric.hook.** { *; }
+-keep class com.hyperlyric.status.lyric.engine.LyricRequestEpoch { *; }
+-keep class com.hyperlyric.status.lyric.media.** { *; }
+-keep class com.hyperlyric.status.lyric.renderer.** { *; }
+-keep class com.hyperlyric.status.lyric.animation.** { *; }
+-keep class com.hyperlyric.status.notifgrid.model.** { *; }
+-keep class com.hyperlyric.status.notifgrid.hook.** { *; }
+-keep class com.hyperlyric.status.notifgrid.renderer.** { *; }
 -keep class com.hyperlyric.status.HyperLyricApp { *; }
 -keep class com.hyperlyric.status.ui.MainActivity { *; }
 

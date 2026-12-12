@@ -1,6 +1,8 @@
 package com.hyperlyric.status.xposed
 
-import com.hyperlyric.status.model.IpcContract
+import com.hyperlyric.status.common.hook.HookBridge
+import com.hyperlyric.status.common.ipc.IpcContract
+import com.hyperlyric.status.common.systemui.coordinator.SystemUiLyricCoordinator
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XC_MethodReplacement
