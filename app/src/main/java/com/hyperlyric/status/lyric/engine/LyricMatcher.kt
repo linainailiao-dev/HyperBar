@@ -7,7 +7,7 @@ import kotlin.math.abs
 /**
  * Provides:
  * 1. Text normalization & similarity scoring across CJK/JP/KR/EN
- * 2. Live car/notification lyric offset matching (used with 2-line consensus in coordinator)
+ * 2. Text offset estimation for standalone comparisons, never for the playback clock
  * 3. Cross-platform word-by-word timeline alignment (shifts Kugou KRC onto official NetEase/QQ LRC
  *    timeline when >=3 lines agree tightly within ±450ms, rejecting mismatched cuts/covers)
  */
@@ -117,10 +117,9 @@ object LyricMatcher {
             return null
         }
 
-        // Line-level LRC timestamps routinely pre-roll 100-300ms before the actual first vocal syllable,
-        // whereas KRC/YRC word timestamps mark exact vocal emission. Preserve KRC exact timing when the
-        // two masters already agree within ±350ms, and only shift on genuine mastering/intro offsets!
-        val effectiveShift = if (abs(medianDelta) <= 350L) 0L else medianDelta
+        // Delta = official line start - word start. Allow a small LRC pre-roll, but much less
+        // slack in the other direction: early words are not explained by a pre-rolled LRC.
+        val effectiveShift = if (medianDelta in -220L..120L) 0L else medianDelta
 
         // Shift every line & word timestamp in wordTrack by effectiveShift, and inherit reference translation if missing
         val refHasTrans = referenceTrack.lines.any { it.sub.isNotBlank() }
@@ -155,7 +154,7 @@ object LyricMatcher {
             "同轴校验"
         }
         return wordTrack.copy(
-            source = "${wordTrack.source}·$shiftNote",
+            source = "${wordTrack.source}→${referenceTrack.source}·$shiftNote",
             lines = shiftedLines
         )
     }

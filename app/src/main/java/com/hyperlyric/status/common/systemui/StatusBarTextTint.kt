@@ -19,19 +19,32 @@ internal class StatusBarTextTint {
         nextSearch = 0L
     }
 
-    /** Re-read the color every draw. Only the search for a new reference is throttled. */
+    val hasReference: Boolean get() = reference != null
+
+    /** This path is safe in the low-frequency pre-draw fallback: it can never walk the tree. */
+    fun cachedColor(): Int? {
+        val source = reference?.get()
+        val color = source?.let { colorIfShown(it) }
+        if (color == null) reference = null
+        return color
+    }
+
     fun sample(icons: View?, clock: TextView? = null, header: View? = null): Int? {
+        cachedColor()?.let { return it }
         val now = SystemClock.uptimeMillis()
-        val previous = reference?.get()
         if (now < nextSearch) {
-            if (previous == null) return clock?.let { colorIfShown(it) }
-            colorIfShown(previous)?.let { return it }
+            // A GONE clock can become visible before the next search. It is already a direct reference.
+            if (clock == null) return null
+            val color = colorIfShown(clock) ?: return null
+            reference = WeakReference(clock)
+            return color
         }
-        nextSearch = now + 250L
         val source = findText(icons, clocksOnly = false)
             ?: clock?.takeIf { colorIfShown(it) != null }
             ?: findText(header, clocksOnly = true)
         reference = source?.let { WeakReference(it) }
+        // Only demand-driven calls can retry. In particular, no timer is posted for a hidden clock.
+        nextSearch = if (source == null) now + 4_000L else 0L
         return source?.let { opaqueColor(it) }
     }
 

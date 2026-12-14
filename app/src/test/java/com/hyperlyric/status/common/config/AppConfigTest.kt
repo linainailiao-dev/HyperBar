@@ -30,4 +30,19 @@ class AppConfigTest {
         assertEquals(3, cfg.notifGrid.maxGroups)
         assertEquals(true, cfg.notifGrid.compactTwoIcons)
     }
+
+    @Test
+    fun lyricFontWeightsUseExpectedDefaultsAndClampSafely() {
+        val defaults = LyricConfig()
+        assertEquals(700, defaults.mainFontWeight)
+        assertEquals(400, defaults.subFontWeight)
+
+        val custom = defaults.copy(mainFontWeight = 500, subFontWeight = 350)
+        assertEquals(500, custom.mainFontWeight)
+        assertEquals(350, custom.subFontWeight)
+
+        assertEquals(900, LyricConfig.normalizeFontWeight(1200))
+        assertEquals(300, LyricConfig.normalizeFontWeight(50))
+        assertEquals(550, LyricConfig.normalizeFontWeight(550))
+    }
 }

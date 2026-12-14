@@ -21,13 +21,16 @@ class SystemUiLyricCoordinatorTest {
     @Before
     fun prepareCoordinator() {
         listOf(
-            "activeTimedTrack", "activeTrackKey", "currentTimedLineIndex",
+            "activeTimedTrack", "activeTrackKey", "currentTimedLineIndex", "activeMetadata",
+            "playbackActive", "sessionActive", "tickerRunning", "tickQueued", "requestAutomaticLookup",
             "inFlightTrackKey", "exhaustedTrackKey", "pendingRetryRunnable", "recheckTrackMetadata",
             "liveFallbackMain", "liveFallbackSub", "liveFallbackSource",
             "liveFallbackPackage", "liveFallbackTimeMs", "config",
             "isTestMode", "externalMain", "activeSourceLabel", "displayedMain", "displayedSub"
         ).forEach { name -> savedFields[name] = field(name).get(coordinator) }
         set("isTestMode", false)
+        set("playbackActive", false)
+        set("activeMetadata", null)
         set("externalMain", "")
         set("config", LyricConfig(lyricOffsetMs = 1000))
         epochs().invalidate()
@@ -37,6 +40,65 @@ class SystemUiLyricCoordinatorTest {
     fun restoreCoordinator() {
         savedFields.forEach { (name, value) -> set(name, value) }
         epochs().invalidate()
+    }
+
+    // Intercept the automatic request *before* the Android Context / IPC boundary. A missing
+    // appContext would otherwise make a spurious request in a paused session look like a pass.
+    private fun recordAutomaticRequests(): List<TrackMetadata> {
+        val requests = mutableListOf<TrackMetadata>()
+        val record: (TrackMetadata) -> Unit = { requests.add(it) }
+        set("requestAutomaticLookup", record)
+        return requests
+    }
+
+    @Test
+    fun pausedMetadataDoesNotStartAutomaticLookup() {
+        val requests = recordAutomaticRequests()
+        val song = TrackMetadata("player", "First", "Artist")
+        invoke("handleTrackChanged", song)
+        invoke("handlePlaybackStateChanged", false)
+        invoke("ensurePlayingLookup") // delayed session check while still paused
+        assertTrue(requests.isEmpty())
+        assertEquals(song.stableKey, field("activeTrackKey").get(coordinator))
+    }
+
+    @Test
+    fun resumeLooksUpOnlyLatestPausedSongOnceWithoutAnotherMetadataCallback() {
+        val requests = recordAutomaticRequests()
+        val first = TrackMetadata("player", "First", "Artist")
+        val next = first.copy(title = "Next")
+        invoke("handleTrackChanged", first)
+        invoke("handleTrackChanged", next)
+        assertTrue(requests.isEmpty())
+        invoke("handlePlaybackStateChanged", true)
+        assertEquals(listOf(next), requests)
+        set("inFlightTrackKey", next.stableKey)
+        invoke("handlePlaybackStateChanged", true) // seek or new anchor
+        invoke("ensurePlayingLookup")
+        assertEquals(listOf(next), requests)
+    }
+
+    @Test
+    fun switchingPlayersDiscardsDeferredSongBeforePlaybackCallback() {
+        val requests = recordAutomaticRequests()
+        invoke("handleTrackChanged", TrackMetadata("old", "Old", "Artist"))
+        invoke("handleSessionSwitched", "new")
+        invoke("handlePlaybackStateChanged", true)
+        assertTrue(requests.isEmpty())
+        val next = TrackMetadata("new", "Next", "Artist")
+        invoke("handleTrackChanged", next)
+        assertEquals(listOf(next), requests)
+    }
+
+    @Test
+    fun staticSleepNeverMissesTheNextPollAndWakesOnceBeforeLineBoundary() {
+        assertEquals(350L, SystemUiLyricCoordinator.nextTickDelayMs(5_000L, 1f, 350L))
+        assertEquals(800L, SystemUiLyricCoordinator.nextTickDelayMs(5_000L, 1f, 800L))
+        assertEquals(117L, SystemUiLyricCoordinator.nextTickDelayMs(5_000L, 1f, 117L))
+        assertEquals(267L, SystemUiLyricCoordinator.nextTickDelayMs(600L, 2f, 800L))
+        assertEquals(33L, SystemUiLyricCoordinator.nextTickDelayMs(66L, 2f, 800L))
+        assertEquals(17L, SystemUiLyricCoordinator.nextTickDelayMs(25L, 1.5f, 800L))
+        assertEquals(350L, SystemUiLyricCoordinator.nextTickDelayMs(10L, 0f, 350L))
     }
 
     @Test
@@ -133,18 +195,21 @@ class SystemUiLyricCoordinatorTest {
         val loaded = timedTrack("online", initial.stableKey)
         set("activeTrackKey", initial.stableKey)
         set("activeTimedTrack", loaded)
+        set("activeSourceLabel", loaded.source)
 
         val resolved = TrackMetadata("PKG.Music", "Song", "Artist", durationMs = 210_000L)
         invoke("handleTrackChanged", resolved)
 
         assertEquals(resolved.stableKey, field("activeTrackKey").get(coordinator))
         assertSame(loaded, field("activeTimedTrack").get(coordinator))
+        assertEquals(loaded.source, field("activeSourceLabel").get(coordinator))
 
         val anotherZeroDur = TrackMetadata("PKG.Music", "Song", "Artist", durationMs = 0L)
         set("activeTrackKey", anotherZeroDur.stableKey)
         set("activeTimedTrack", loaded)
         invoke("handleTrackChanged", anotherZeroDur)
         assertNull(field("activeTimedTrack").get(coordinator))
+        assertEquals("暂无歌词", field("activeSourceLabel").get(coordinator))
     }
 
     @Test

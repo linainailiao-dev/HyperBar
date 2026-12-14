@@ -21,7 +21,7 @@ object LrcParser {
     private val ENHANCED_TIME_TAG_REGEX = Regex("""<(\d{1,3}):(\d{1,2})(?:[.:](\d{1,6}))?>""")
     private val OFFSET_TAG_REGEX = Regex("""\[offset:\s*([+-]?\d+)\s*]""", RegexOption.IGNORE_CASE)
     private val YRC_LINE_REGEX = Regex("""^\[(\d+),(\d+)](.*)$""")
-    private val YRC_WORD_REGEX = Regex("""\((\d+),(\d+),\d+\)([^(]*)""")
+    private val YRC_WORD_REGEX = Regex("""\((\d+),(\d+),\d+\)((?:(?!\(\d+,\d+,\d+\)).)*)""")
     private val KRC_LINE_REGEX = Regex("""^\[(\d+),(\d+)](.*)$""")
     private val KRC_WORD_REGEX = Regex("""<(\d+),(\d+),\d+>([^<]*)""")
 
@@ -316,11 +316,13 @@ object LrcParser {
                 else -> {
                     val gapMs = naturalEnd - line.timeMs
                     val estSingMs = estimateVocalDurationMs(line.main)
-                    val effectiveSingMs = if (gapMs > estSingMs + 1200L) {
-                        estSingMs
-                    } else {
-                        (gapMs * 0.90f).toLong().coerceAtLeast(400L)
-                    }
+                    // Leave room for sustained vowels. Only cap a gap that exceeds both the
+                    // relative and absolute margin; explicit markers and words take precedence.
+                    val naturalSingMs = (gapMs * 0.90f).toLong().coerceAtLeast(400L)
+                    val interludeThreshold = maxOf((estSingMs * 1.6f).toLong(), estSingMs + 2800L)
+                    val effectiveSingMs = if (gapMs > interludeThreshold) {
+                        minOf(naturalSingMs, (estSingMs * 1.35f).toLong(), 8500L)
+                    } else naturalSingMs
                     (line.timeMs + effectiveSingMs).coerceAtMost(naturalEnd)
                 }
             }

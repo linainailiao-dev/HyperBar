@@ -39,6 +39,10 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
         xfermode = PorterDuffXfermode(PorterDuff.Mode.DST_IN)
     }
 
+    private val mainMetrics = Paint.FontMetrics()
+    private val subMetrics = Paint.FontMetrics()
+    private var mainHeight = 0f
+    private var subHeight = 0f
     private var cachedMaskHeight = -1
     private var colors = LyricColors()
     private var tintColor = Color.WHITE
@@ -59,7 +63,7 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
 
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            if (!isRunning || !screenInteractive || !isAttachedToWindow || visibility != VISIBLE || cycleHeightPx <= 1f) {
+            if (!isRunning || !screenInteractive || !isAttachedToWindow || !isShown || windowVisibility != VISIBLE || cycleHeightPx <= 1f) {
                 isRunning = false
                 return
             }
@@ -78,16 +82,8 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
     fun applyConfig(config: LyricConfig, baseTypeface: Typeface?) {
         mainPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, config.mainTextSizeSp, resources.displayMetrics)
         subPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, config.subTextSizeSp, resources.displayMetrics)
-        mainPaint.typeface = if (baseTypeface != null) {
-            Typeface.create(baseTypeface, Typeface.BOLD)
-        } else {
-            Typeface.create("sans-serif-medium", Typeface.BOLD)
-        }
-        subPaint.typeface = if (baseTypeface != null) {
-            Typeface.create(baseTypeface, Typeface.NORMAL)
-        } else {
-            Typeface.create("sans-serif", Typeface.NORMAL)
-        }
+        mainPaint.typeface = KaraokeMarqueeLineView.resolveWeightedTypeface(baseTypeface, config.mainFontWeight)
+        subPaint.typeface = KaraokeMarqueeLineView.resolveWeightedTypeface(baseTypeface, config.subFontWeight)
         colors = config.lyricColors
         subOpacity = config.subOpacity
         showTranslation = config.showTranslation
@@ -128,20 +124,14 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
         updateRunningState()
     }
 
-    private fun measureItemHeight(line: LyricLine): Float {
-        val mFm = mainPaint.fontMetrics
-        val mH = ceil((mFm.bottom - mFm.top).toDouble()).toFloat()
-        val hasSub = showTranslation && line.sub.isNotBlank()
-        val sH = if (hasSub) {
-            val sFm = subPaint.fontMetrics
-            gapPx + ceil((sFm.bottom - sFm.top).toDouble()).toFloat()
-        } else {
-            0f
-        }
-        return itemPadVPx * 2f + mH + sH
-    }
+    private fun measureItemHeight(line: LyricLine): Float = itemPadVPx * 2f + mainHeight +
+        if (showTranslation && line.sub.isNotBlank()) gapPx + subHeight else 0f
 
     private fun recomputeCycleHeight() {
+        mainPaint.getFontMetrics(mainMetrics)
+        subPaint.getFontMetrics(subMetrics)
+        mainHeight = ceil(mainMetrics.bottom - mainMetrics.top)
+        subHeight = ceil(subMetrics.bottom - subMetrics.top)
         if (lines.isEmpty()) {
             cycleHeightPx = 0f
             return
@@ -158,7 +148,7 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
     }
 
     private fun updateRunningState() {
-        val shouldRun = isAttachedToWindow && visibility == VISIBLE && screenInteractive && lines.isNotEmpty() && cycleHeightPx > 1f
+        val shouldRun = isAttachedToWindow && isShown && windowVisibility == VISIBLE && screenInteractive && lines.isNotEmpty() && cycleHeightPx > 1f
         if (shouldRun && !isRunning) {
             isRunning = true
             lastFrameNanos = 0L
@@ -193,6 +183,11 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
         super.onDetachedFromWindow()
     }
 
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        updateRunningState()
+    }
+
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
         updateRunningState()
@@ -204,9 +199,9 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
         val availW = (width - paddingLeft - paddingRight).toFloat().coerceAtLeast(1f)
         val saveLayer = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
 
-        val mFm = mainPaint.fontMetrics
-        val mH = ceil((mFm.bottom - mFm.top).toDouble()).toFloat()
-        val sFm = subPaint.fontMetrics
+        val mFm = mainMetrics
+        val mH = mainHeight
+        val sFm = subMetrics
 
         val count = lines.size
         var y = -scrollYPx

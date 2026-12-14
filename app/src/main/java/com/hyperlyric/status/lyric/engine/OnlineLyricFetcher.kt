@@ -3,8 +3,10 @@ package com.hyperlyric.status.lyric.engine
 import com.hyperlyric.status.lyric.model.TimedLyricTrack
 import com.hyperlyric.status.lyric.model.TrackMetadata
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import okhttp3.Call
 import okhttp3.FormBody
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -14,198 +16,108 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
-/**
- * Platform-aware multi-source bilingual & word-by-word lyric fetcher:
- * - Respects the actual playing music app (NetEase / QQ Music / Kugou) so the primary timeline
- *   matches the exact audio master (0ms platform offset).
- * - When the playing platform only returns line-level LRC, fetches Kugou KRC (strict artist & duration match)
- *   and mathematically aligns Kugou KRC onto the official platform timeline via median delta verification,
- *   rejecting any mismatched cut/cover/live version automatically.
- */
-class OnlineLyricFetcher {
+/** All players race the same sources; only the choice of authoritative recording clock differs. */
+class OnlineLyricFetcher(
+    private val onReference: (TimedLyricTrack) -> Unit = {}
+) : LyricLookup {
+    // One fetcher per lookup. Connections are pooled, but cancellation never spans songs.
+    @Volatile private var cancelled = false
+    private val calls = ConcurrentHashMap.newKeySet<Call>()
+    // Rate limits apply to this lookup and this provider only, including alternate query spellings.
+    private val limitedCatalogs = ConcurrentHashMap.newKeySet<String>()
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(5, TimeUnit.SECONDS)
-        .readTimeout(7, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .build()
+    override fun cancel() {
+        cancelled = true
+        calls.forEach { it.cancel() }
+    }
 
-    private data class ScoredTrack(
-        val track: TimedLyricTrack,
-        val artistMatched: Boolean,
-        val score: Int
-    )
+    private fun execute(request: Request): String? {
+        if (cancelled) return null
+        val host = request.url.host
+        val catalog = when {
+            host.endsWith("music.163.com") -> "netease"
+            host.endsWith(".qq.com") -> "qqmusic"
+            host.endsWith(".kugou.com") -> "kugou"
+            else -> host
+        }
+        if (catalog in limitedCatalogs) return null
+        val call = client.newCall(request)
+        calls.add(call)
+        try {
+            if (cancelled) return null
+            return call.execute().use { response ->
+                if (response.code == 405 || response.code == 429) limitedCatalogs.add(catalog)
+                if (response.isSuccessful) response.body?.string() else null
+            }
+        } finally {
+            calls.remove(call)
+        }
+    }
 
     private data class CandidatePick(
         val id: String,
-        val accessKey: String = "",
-        val artistMatched: Boolean,
+        val accessKey: String,
         val score: Int
     )
 
-    fun fetchBilingualLyric(metadata: TrackMetadata): TimedLyricTrack? {
+    override fun fetchBilingualLyric(metadata: TrackMetadata): TimedLyricTrack? {
         val rawTitle = metadata.title.trim()
-        if (rawTitle.isEmpty()) return null
+        if (cancelled || rawTitle.isEmpty()) return null
         val cleanedTitle = cleanSongTitle(rawTitle)
         val artist = metadata.artist.trim()
-        val pkg = metadata.packageName.lowercase()
+        val variants = buildQueryVariants(rawTitle, cleanedTitle, artist)
+        // A failed Kugou keyword also costs a song search and a hash lookup. For lyric
+        // captions try the short spelling there while QQ and NetEase try the full one.
+        val kugouVariants = if (metadata.durationMs > 0L && artist.isNotBlank() && lyricCaptionBase(rawTitle) != null) {
+            buildQueryVariants(cleanedTitle, rawTitle, artist)
+        } else variants
 
-        return when {
-            pkg.contains("netease") -> fetchForNeteasePlayer(metadata, rawTitle, cleanedTitle, artist)
-            pkg.contains("qqmusic") -> fetchForQqPlayer(metadata, rawTitle, cleanedTitle, artist)
-            pkg.contains("kugou") -> fetchForKugouPlayer(metadata, rawTitle, cleanedTitle, artist)
-            else -> fetchForGenericPlayer(metadata, rawTitle, cleanedTitle, artist)
-        }
-    }
-
-    private fun fetchForNeteasePlayer(
-        metadata: TrackMetadata,
-        rawTitle: String,
-        cleanedTitle: String,
-        artist: String
-    ): TimedLyricTrack? {
-        val fallbacks = mutableListOf<ScoredTrack>()
-
-        // 1. Official NetEase timeline first — ONLY short-circuit when artist actually matches!
-        //    (Prevents copyright-missing artists like Jay Chou on NetEase from returning covers like 郑冰冰!)
-        val netease = fetchFromNeteaseWithFallback(metadata, rawTitle, cleanedTitle, artist)
-        if (netease != null && netease.artistMatched) {
-            if (netease.track.lines.any { it.hasWordTimings }) return netease.track
-            val kugou = fetchFromKugouWithFallback(metadata, rawTitle, cleanedTitle, artist, maxDurationDiffMs = 12_000L)
-            if (kugou != null && kugou.artistMatched) {
-                LyricMatcher.alignWordTrackToReference(kugou.track, netease.track)?.let { return it }
+        // Race providers, not spellings of the same query against one provider.
+        fun search(
+            fetch: (TrackMetadata, String, String) -> TimedLyricTrack?,
+            queries: List<Pair<String, String>> = variants
+        ): TimedLyricTrack? {
+            for ((title, singer) in queries) {
+                if (cancelled) return null
+                fetch(metadata, title, singer)?.let { return it }
             }
-            return netease.track
+            return null
         }
-        if (netease != null) fallbacks.add(netease)
 
-        // 2. NetEase lacked an original artist match -> query QQ Official & Kugou KRC for the real artist!
-        val qq = fetchFromQqWithFallback(metadata, rawTitle, cleanedTitle, artist)
-        val kugouMaxDiff = if (qq != null && qq.artistMatched) 12_000L else 2500L
-        val kugou = fetchFromKugouWithFallback(metadata, rawTitle, cleanedTitle, artist, maxDurationDiffMs = kugouMaxDiff)
-        resolveVerifiedPair(qq, kugou)?.let { return it }
-        if (qq != null) fallbacks.add(qq)
-        if (kugou != null) fallbacks.add(kugou)
-
-        // 3. LRCLIB fallback
-        val lrclib = fetchFromLrclibWithFallback(metadata, rawTitle, cleanedTitle, artist)
-        if (lrclib != null && lrclib.artistMatched) return lrclib.track
-        if (lrclib != null) fallbacks.add(lrclib)
-
-        return pickBestFallback(fallbacks)
-    }
-
-    private fun fetchForQqPlayer(
-        metadata: TrackMetadata,
-        rawTitle: String,
-        cleanedTitle: String,
-        artist: String
-    ): TimedLyricTrack? {
-        val fallbacks = mutableListOf<ScoredTrack>()
-
-        // 1. Official QQ Music timeline first — only trust as primary if artist matches
-        val qq = fetchFromQqWithFallback(metadata, rawTitle, cleanedTitle, artist)
-        val kugouMaxDiff = if (qq != null && qq.artistMatched) 12_000L else 2500L
-        val kugou = fetchFromKugouWithFallback(metadata, rawTitle, cleanedTitle, artist, maxDurationDiffMs = kugouMaxDiff)
-        resolveVerifiedPair(qq, kugou)?.let { return it }
-        if (qq != null) fallbacks.add(qq)
-        if (kugou != null) fallbacks.add(kugou)
-
-        // 2. QQ & Kugou lacked a verified artist match -> query NetEase (e.g. NetEase-exclusive artists)
-        val netease = fetchFromNeteaseWithFallback(metadata, rawTitle, cleanedTitle, artist)
-        if (netease != null && netease.artistMatched) {
-            if (kugou != null && kugou.artistMatched && !netease.track.lines.any { it.hasWordTimings }) {
-                LyricMatcher.alignWordTrackToReference(kugou.track, netease.track)?.let { return it }
+        val qq = { search(::fetchFromQqMusic) }
+        val netease = { search(::fetchFromNetease) }
+        val kugou = { search(::fetchFromKugouKrc, kugouVariants) }
+        val primarySource = when {
+            metadata.packageName.contains("netease", ignoreCase = true) -> netease
+            metadata.packageName.contains("qqmusic", ignoreCase = true) -> qq
+            metadata.packageName.contains("kugou", ignoreCase = true) -> kugou
+            else -> null
+        }
+        return ParallelLyricSearch.find(
+            sources = listOf(qq, netease, kugou),
+            primarySource = primarySource,
+            preview = onReference,
+            cancelRemaining = ::cancel,
+            fallback = {
+                val baseTitle = cleanedTitle.ifEmpty { rawTitle }
+                search(::fetchFromLrclib, buildQueryVariants(baseTitle, baseTitle, artist))
             }
-            return netease.track
-        }
-        if (netease != null) fallbacks.add(netease)
-
-        val lrclib = fetchFromLrclibWithFallback(metadata, rawTitle, cleanedTitle, artist)
-        if (lrclib != null && lrclib.artistMatched) return lrclib.track
-        if (lrclib != null) fallbacks.add(lrclib)
-
-        return pickBestFallback(fallbacks)
+        )
     }
 
-    private fun fetchForKugouPlayer(
-        metadata: TrackMetadata,
-        rawTitle: String,
-        cleanedTitle: String,
-        artist: String
-    ): TimedLyricTrack? {
-        val fallbacks = mutableListOf<ScoredTrack>()
-
-        val kugou = fetchFromKugouWithFallback(metadata, rawTitle, cleanedTitle, artist, maxDurationDiffMs = 3000L)
-        if (kugou != null && kugou.artistMatched) return kugou.track
-        if (kugou != null) fallbacks.add(kugou)
-
-        val netease = fetchFromNeteaseWithFallback(metadata, rawTitle, cleanedTitle, artist)
-        if (netease != null && netease.artistMatched) return netease.track
-        if (netease != null) fallbacks.add(netease)
-
-        val qq = fetchFromQqWithFallback(metadata, rawTitle, cleanedTitle, artist)
-        if (qq != null && qq.artistMatched) return qq.track
-        if (qq != null) fallbacks.add(qq)
-
-        val lrclib = fetchFromLrclibWithFallback(metadata, rawTitle, cleanedTitle, artist)
-        if (lrclib != null && lrclib.artistMatched) return lrclib.track
-        if (lrclib != null) fallbacks.add(lrclib)
-
-        return pickBestFallback(fallbacks)
-    }
-
-    private fun fetchForGenericPlayer(
-        metadata: TrackMetadata,
-        rawTitle: String,
-        cleanedTitle: String,
-        artist: String
-    ): TimedLyricTrack? {
-        val fallbacks = mutableListOf<ScoredTrack>()
-
-        // 1. Try NetEase first, but NEVER short-circuit on a cover singer when artist didn't match!
-        val netease = fetchFromNeteaseWithFallback(metadata, rawTitle, cleanedTitle, artist)
-        if (netease != null && netease.artistMatched) {
-            if (netease.track.lines.any { it.hasWordTimings }) return netease.track
-            val kugou = fetchFromKugouWithFallback(metadata, rawTitle, cleanedTitle, artist, maxDurationDiffMs = 12_000L)
-            if (kugou != null && kugou.artistMatched) {
-                LyricMatcher.alignWordTrackToReference(kugou.track, netease.track)?.let { return it }
-            }
-            return netease.track
-        }
-        if (netease != null) fallbacks.add(netease)
-
-        // 2. Try QQ Official & Kugou KRC (covers Jay Chou & Tencent-exclusive artists cleanly!)
-        val qq = fetchFromQqWithFallback(metadata, rawTitle, cleanedTitle, artist)
-        val kugouMaxDiff = if (qq != null && qq.artistMatched) 12_000L else 2500L
-        val kugou = fetchFromKugouWithFallback(metadata, rawTitle, cleanedTitle, artist, maxDurationDiffMs = kugouMaxDiff)
-        resolveVerifiedPair(qq, kugou)?.let { return it }
-        if (qq != null) fallbacks.add(qq)
-        if (kugou != null) fallbacks.add(kugou)
-
-        // 3. LRCLIB fallback
-        val lrclib = fetchFromLrclibWithFallback(metadata, rawTitle, cleanedTitle, artist)
-        if (lrclib != null && lrclib.artistMatched) return lrclib.track
-        if (lrclib != null) fallbacks.add(lrclib)
-
-        return pickBestFallback(fallbacks)
-    }
-
-    private fun resolveVerifiedPair(official: ScoredTrack?, kugou: ScoredTrack?): TimedLyricTrack? {
-        val officialOk = official != null && official.artistMatched
-        val kugouOk = kugou != null && kugou.artistMatched
-        if (officialOk && kugouOk) {
-            LyricMatcher.alignWordTrackToReference(kugou!!.track, official!!.track)?.let { return it }
-            return official.track
-        }
-        if (officialOk) return official!!.track
-        if (kugouOk) return kugou!!.track
-        return null
-    }
-
-    private fun pickBestFallback(fallbacks: List<ScoredTrack>): TimedLyricTrack? {
-        if (fallbacks.isEmpty()) return null
-        return fallbacks.maxByOrNull { (if (it.artistMatched) 1000 else 0) + it.score + scoreTrackQuality(it.track) }?.track
+    /** A quick cover or a different live cut must not win simply by responding first. */
+    internal fun acceptsVersion(metadata: TrackMetadata, title: String, artist: String, duration: Long): Boolean {
+        if (title.isBlank() || !isArtistMatched(metadata.artist, artist)) return false
+        val knownDuration = metadata.durationMs > 0L && duration > 0L
+        if (knownDuration && abs(metadata.durationMs - duration) > MAX_DURATION_DIFF_MS) return false
+        if (!knownDuration && metadata.artist.isBlank()) return false
+        if (LyricMatcher.normalize(metadata.title) == LyricMatcher.normalize(title)) return true
+        if (hasVariantKeyword(metadata.title) || hasVariantKeyword(title)) return false
+        // Dropping an unlabelled caption is weaker evidence than an exact title.
+        // Only allow that extra equivalence with a matched singer AND both durations.
+        val allowCaption = knownDuration && LyricMatcher.normalize(metadata.artist).isNotEmpty()
+        val base = LyricMatcher.normalize(cleanSongTitle(metadata.title, allowCaption))
+        return base.isNotEmpty() && base == LyricMatcher.normalize(cleanSongTitle(title, allowCaption))
     }
 
     /**
@@ -229,76 +141,6 @@ class OnlineLyricFetcher {
         if (simpRaw.isNotEmpty()) variants.add(simpRaw to simpArtist)
         if (simpCleaned.isNotEmpty()) variants.add(simpCleaned to simpArtist)
         return variants.toList()
-    }
-
-    private fun fetchFromKugouWithFallback(
-        metadata: TrackMetadata,
-        rawTitle: String,
-        cleanedTitle: String,
-        artist: String,
-        maxDurationDiffMs: Long
-    ): ScoredTrack? {
-        var bestFallback: ScoredTrack? = null
-        for ((qTitle, qArtist) in buildQueryVariants(rawTitle, cleanedTitle, artist)) {
-            val res = fetchFromKugouKrc(metadata, qTitle, qArtist, maxDurationDiffMs) ?: continue
-            if (res.artistMatched) return res
-            if (bestFallback == null || res.score > bestFallback.score) bestFallback = res
-        }
-        return bestFallback
-    }
-
-    private fun fetchFromNeteaseWithFallback(
-        metadata: TrackMetadata,
-        rawTitle: String,
-        cleanedTitle: String,
-        artist: String
-    ): ScoredTrack? {
-        var bestFallback: ScoredTrack? = null
-        for ((qTitle, qArtist) in buildQueryVariants(rawTitle, cleanedTitle, artist)) {
-            val res = fetchFromNetease(metadata, qTitle, qArtist) ?: continue
-            if (res.artistMatched) return res
-            if (bestFallback == null || res.score > bestFallback.score) bestFallback = res
-        }
-        return bestFallback
-    }
-
-    private fun fetchFromQqWithFallback(
-        metadata: TrackMetadata,
-        rawTitle: String,
-        cleanedTitle: String,
-        artist: String
-    ): ScoredTrack? {
-        var bestFallback: ScoredTrack? = null
-        for ((qTitle, qArtist) in buildQueryVariants(rawTitle, cleanedTitle, artist)) {
-            val res = fetchFromQqMusic(metadata, qTitle, qArtist) ?: continue
-            if (res.artistMatched) return res
-            if (bestFallback == null || res.score > bestFallback.score) bestFallback = res
-        }
-        return bestFallback
-    }
-
-    private fun fetchFromLrclibWithFallback(
-        metadata: TrackMetadata,
-        rawTitle: String,
-        cleanedTitle: String,
-        artist: String
-    ): ScoredTrack? {
-        val baseTitle = cleanedTitle.ifEmpty { rawTitle }
-        var bestFallback: ScoredTrack? = null
-        for ((qTitle, qArtist) in buildQueryVariants(baseTitle, baseTitle, artist)) {
-            val res = fetchFromLrclib(metadata, qTitle, qArtist) ?: continue
-            if (res.artistMatched) return res
-            if (bestFallback == null || res.score > bestFallback.score) bestFallback = res
-        }
-        return bestFallback
-    }
-
-    private fun scoreTrackQuality(track: TimedLyricTrack): Int {
-        var score = 0
-        if (track.lines.any { it.hasWordTimings }) score += 100
-        if (track.lines.any { it.sub.isNotBlank() }) score += 60
-        score += minOf(track.lines.size, 40)
-        return score
     }
 
     internal fun isArtistMatched(targetArtist: String, candArtist: String): Boolean {
@@ -364,9 +206,11 @@ class OnlineLyricFetcher {
         if (targetDurMs > 0L && candDurMs > 0L) {
             val diff = abs(candDurMs - targetDurMs)
             when {
-                diff <= 1000L -> score += 65
-                diff <= 2500L -> score += 35
-                diff <= 5000L -> score += 5
+                diff <= 300L -> score += 85
+                diff <= 800L -> score += 60
+                diff <= 1500L -> score += 30
+                diff <= 2500L -> score += 5
+                diff <= 5000L -> score -= 10
                 diff <= 12000L -> score -= 25
                 else -> score -= 110
             }
@@ -387,7 +231,8 @@ class OnlineLyricFetcher {
 
     private fun hasVariantKeyword(title: String): Boolean {
         val lower = ChineseScriptNormalizer.toSimplified(title).lowercase()
-        return lower.contains("live") ||
+        return lower.contains("remaster") || lower.contains("version") || lower.contains("ver.") ||
+            lower.contains("live") ||
             lower.contains("dj") ||
             lower.contains("remix") ||
             lower.contains("beat") ||
@@ -410,9 +255,8 @@ class OnlineLyricFetcher {
     private fun fetchFromKugouKrc(
         metadata: TrackMetadata,
         titleQuery: String,
-        artistQuery: String,
-        maxDurationDiffMs: Long
-    ): ScoredTrack? {
+        artistQuery: String
+    ): TimedLyricTrack? {
         return try {
             val keyword = if (artistQuery.isNotEmpty()) "$titleQuery $artistQuery" else titleQuery
             val searchBuilder = "http://lyrics.kugou.com/search".toHttpUrl().newBuilder()
@@ -427,35 +271,12 @@ class OnlineLyricFetcher {
             val directCandidates = executeGet(searchBuilder.build().toString())
                 ?.let { JSONObject(it).optJSONArray("candidates") }
 
-            var bestPick = pickBestKugouCandidate(
-                candidates = directCandidates,
-                titleQuery = titleQuery,
-                artistQuery = artistQuery,
-                targetDurMs = metadata.durationMs,
-                maxDurationDiffMs = maxDurationDiffMs
-            )
-
-            // Fallback when keyword-only search returns empty, fails duration guard, OR only finds a cover:
-            // resolve exact song FileHash via song_search_v2 and query candidates by hash.
-            if (bestPick == null || !bestPick.artistMatched) {
-                val hashCandidates = fetchKugouCandidatesBySongHash(
-                    titleQuery = titleQuery,
-                    artistQuery = artistQuery,
-                    targetDurMs = metadata.durationMs,
-                    maxDurationDiffMs = maxDurationDiffMs
-                )
-                val hashPick = pickBestKugouCandidate(
-                    candidates = hashCandidates,
-                    titleQuery = titleQuery,
-                    artistQuery = artistQuery,
-                    targetDurMs = metadata.durationMs,
-                    maxDurationDiffMs = maxDurationDiffMs
-                )
-                if (hashPick != null && (bestPick == null || hashPick.artistMatched || hashPick.score > bestPick.score)) {
-                    bestPick = hashPick
-                }
-            }
-            val chosen = bestPick ?: return null
+            // If the keyword search has no verified match, try the song hash.
+            val chosen = pickBestKugouCandidate(directCandidates, titleQuery, artistQuery, metadata)
+                ?: pickBestKugouCandidate(
+                    fetchKugouCandidatesBySongHash(titleQuery, artistQuery, metadata.durationMs),
+                    titleQuery, artistQuery, metadata
+                ) ?: return null
 
             val dlUrl = "http://lyrics.kugou.com/download".toHttpUrl().newBuilder()
                 .addQueryParameter("ver", "1")
@@ -471,14 +292,13 @@ class OnlineLyricFetcher {
             if (b64.isBlank()) return null
 
             val krcText = LrcParser.decryptKrcBase64(b64) ?: return null
-            val parsed = LrcParser.parseKrc(
+            LrcParser.parseKrc(
                 trackKey = metadata.stableKey,
                 title = metadata.title,
                 artist = metadata.artist,
                 rawKrc = krcText,
                 durationMs = metadata.durationMs
-            ) ?: return null
-            ScoredTrack(parsed, chosen.artistMatched, chosen.score)
+            )
         } catch (_: Throwable) {
             null
         }
@@ -488,9 +308,9 @@ class OnlineLyricFetcher {
         candidates: JSONArray?,
         titleQuery: String,
         artistQuery: String,
-        targetDurMs: Long,
-        maxDurationDiffMs: Long
+        metadata: TrackMetadata
     ): CandidatePick? {
+        val targetDurMs = metadata.durationMs
         if (candidates == null || candidates.length() == 0) return null
         var bestPick: CandidatePick? = null
 
@@ -505,13 +325,8 @@ class OnlineLyricFetcher {
             val singer = cand.optString("singer")
             val dur = cand.optLong("duration", 0L)
             val kugouScore = cand.optInt("score", 0)
+            if (!acceptsVersion(metadata, song, singer, dur)) continue
 
-            // Hard duration guard when player reported real song duration
-            if (targetDurMs > 0L && dur > 0L && abs(dur - targetDurMs) > maxDurationDiffMs) {
-                continue
-            }
-
-            val artistOk = isArtistMatched(artistQuery, singer)
             val score = scoreCandidate(
                 targetTitle = titleQuery,
                 targetArtist = artistQuery,
@@ -519,11 +334,11 @@ class OnlineLyricFetcher {
                 candTitle = song,
                 candArtist = singer,
                 candDurMs = dur,
-                rankBonus = (kugouScore / 4)
+                rankBonus = (kugouScore / 4).coerceAtMost(25)
             )
 
             if (bestPick == null || score > bestPick.score) {
-                bestPick = CandidatePick(id = id, accessKey = accessKey, artistMatched = artistOk, score = score)
+                bestPick = CandidatePick(id, accessKey, score)
             }
         }
         return bestPick?.takeIf { it.score >= 20 }
@@ -532,8 +347,7 @@ class OnlineLyricFetcher {
     private fun fetchKugouCandidatesBySongHash(
         titleQuery: String,
         artistQuery: String,
-        targetDurMs: Long,
-        maxDurationDiffMs: Long
+        targetDurMs: Long
     ): JSONArray? {
         return try {
             val keyword = if (artistQuery.isNotEmpty()) "$titleQuery $artistQuery" else titleQuery
@@ -558,7 +372,7 @@ class OnlineLyricFetcher {
                 val sArtist = item.optString("SingerName")
                 val sDurMs = item.optLong("Duration", 0L) * 1000L
 
-                if (targetDurMs > 0L && sDurMs > 0L && abs(sDurMs - targetDurMs) > maxDurationDiffMs) {
+                if (targetDurMs > 0L && sDurMs > 0L && abs(sDurMs - targetDurMs) > MAX_DURATION_DIFF_MS) {
                     continue
                 }
 
@@ -599,7 +413,7 @@ class OnlineLyricFetcher {
         metadata: TrackMetadata,
         titleQuery: String,
         artistQuery: String
-    ): ScoredTrack? {
+    ): TimedLyricTrack? {
         return try {
             val query = if (artistQuery.isNotEmpty()) "$titleQuery $artistQuery" else titleQuery
             val list = searchQqViaClientCp(query)?.takeIf { it.length() > 0 }
@@ -608,7 +422,6 @@ class OnlineLyricFetcher {
             if (list.length() == 0) return null
 
             var bestMid = ""
-            var bestArtistMatched = false
             var bestScore = Int.MIN_VALUE
 
             for (i in 0 until list.length()) {
@@ -626,7 +439,7 @@ class OnlineLyricFetcher {
                         }
                     }
                 }
-                val artistOk = isArtistMatched(artistQuery, artistNames)
+                if (!acceptsVersion(metadata, sName, artistNames, sDurMs)) continue
                 val score = scoreCandidate(
                     targetTitle = titleQuery,
                     targetArtist = artistQuery,
@@ -641,7 +454,6 @@ class OnlineLyricFetcher {
                 if (score > bestScore) {
                     bestScore = score
                     bestMid = mid
-                    bestArtistMatched = artistOk
                 }
             }
 
@@ -683,7 +495,7 @@ class OnlineLyricFetcher {
             }
 
             val sourceLabel = if (!trans.isNullOrBlank()) "QQ官方双语词库" else "QQ官方词库"
-            val parsed = LrcParser.parseCombined(
+            LrcParser.parseCombined(
                 trackKey = metadata.stableKey,
                 title = metadata.title,
                 artist = metadata.artist,
@@ -691,8 +503,7 @@ class OnlineLyricFetcher {
                 mainLrc = lrc,
                 transLrc = trans,
                 durationMs = metadata.durationMs
-            ) ?: return null
-            ScoredTrack(parsed, bestArtistMatched, bestScore)
+            )
         } catch (_: Throwable) {
             null
         }
@@ -767,11 +578,21 @@ class OnlineLyricFetcher {
         }
     }
 
+    private fun neteaseResponse(body: String): JSONObject? {
+        val json = JSONObject(body)
+        // The search API can return HTTP 200 with a business-level 405.
+        return when (json.optInt("code")) {
+            405, 429 -> { limitedCatalogs.add("netease"); null }
+            else -> json
+        }
+    }
+
     private fun fetchFromNetease(
         metadata: TrackMetadata,
         titleQuery: String,
         artistQuery: String
-    ): ScoredTrack? {
+    ): TimedLyricTrack? {
+        if ("netease" in limitedCatalogs) return null
         return try {
             val keywords = if (artistQuery.isNotEmpty()) "$titleQuery $artistQuery" else titleQuery
             val searchUrl = "https://music.163.com/api/search/get/web".toHttpUrl().newBuilder()
@@ -782,12 +603,11 @@ class OnlineLyricFetcher {
                 .build()
 
             val searchBody = executeGet(searchUrl.toString(), referer = "https://music.163.com/") ?: return null
-            val root = JSONObject(searchBody)
+            val root = neteaseResponse(searchBody) ?: return null
             val songs = root.optJSONObject("result")?.optJSONArray("songs") ?: return null
             if (songs.length() == 0) return null
 
             var bestSongId = -1L
-            var bestArtistMatched = false
             var bestScore = Int.MIN_VALUE
 
             for (i in 0 until songs.length()) {
@@ -807,7 +627,7 @@ class OnlineLyricFetcher {
                     }
                 }
 
-                val artistOk = isArtistMatched(artistQuery, artistNames)
+                if (!acceptsVersion(metadata, sName, artistNames, sDur)) continue
                 val score = scoreCandidate(
                     targetTitle = titleQuery,
                     targetArtist = artistQuery,
@@ -823,7 +643,6 @@ class OnlineLyricFetcher {
                 if (score > bestScore) {
                     bestScore = score
                     bestSongId = id
-                    bestArtistMatched = artistOk
                 }
             }
 
@@ -843,7 +662,7 @@ class OnlineLyricFetcher {
 
             val lyricBody = executePost("https://interface3.music.163.com/api/song/lyric", form, referer = "https://music.163.com/")
                 ?: return null
-            val lyricJson = JSONObject(lyricBody)
+            val lyricJson = neteaseResponse(lyricBody) ?: return null
             val lrc = lyricJson.optJSONObject("lrc")?.optString("lyric").orEmpty()
             val yrc = lyricJson.optJSONObject("yrc")?.optString("lyric").orEmpty()
             val ytlrc = lyricJson.optJSONObject("ytlrc")?.optString("lyric").orEmpty()
@@ -865,7 +684,7 @@ class OnlineLyricFetcher {
                 else -> "网易云官方词库"
             }
 
-            val parsed = LrcParser.parseCombined(
+            LrcParser.parseCombined(
                 trackKey = metadata.stableKey,
                 title = metadata.title,
                 artist = metadata.artist,
@@ -874,8 +693,7 @@ class OnlineLyricFetcher {
                 transLrc = chosenTrans,
                 yrcLrc = yrc.takeIf { it.isNotBlank() },
                 durationMs = metadata.durationMs
-            ) ?: return null
-            ScoredTrack(parsed, bestArtistMatched, bestScore)
+            )
         } catch (_: Throwable) {
             null
         }
@@ -885,7 +703,7 @@ class OnlineLyricFetcher {
         metadata: TrackMetadata,
         titleQuery: String,
         artistQuery: String
-    ): ScoredTrack? {
+    ): TimedLyricTrack? {
         return try {
             val builder = "https://lrclib.net/api/get".toHttpUrl().newBuilder()
                 .addQueryParameter("track_name", titleQuery)
@@ -904,11 +722,12 @@ class OnlineLyricFetcher {
             if (body != null) {
                 val obj = JSONObject(body)
                 val synced = obj.optString("syncedLyrics")
-                if (synced.isNotBlank()) {
-                    val artistOk = isArtistMatched(artistQuery, obj.optString("artistName"))
-                    parseLrclibTrack(metadata, synced)?.let {
-                        return ScoredTrack(it, artistOk, if (artistOk) 150 else 30)
-                    }
+                if (synced.isNotBlank() && acceptsVersion(
+                        metadata, obj.optString("trackName"), obj.optString("artistName"),
+                        (obj.optDouble("duration", 0.0) * 1000.0).toLong()
+                    )
+                ) {
+                    parseLrclibTrack(metadata, synced)?.let { return it }
                 }
             }
 
@@ -921,7 +740,6 @@ class OnlineLyricFetcher {
             val searchBody = executeGet(searchUrl.toString()) ?: return null
             val arr = JSONArray(searchBody)
             var bestSynced = ""
-            var bestArtistMatched = false
             var bestScore = Int.MIN_VALUE
 
             for (i in 0 until minOf(arr.length(), 15)) {
@@ -929,11 +747,8 @@ class OnlineLyricFetcher {
                 val synced = item.optString("syncedLyrics")
                 if (synced.isBlank()) continue
                 val candDurMs = (item.optDouble("duration", 0.0) * 1000.0).toLong()
-                if (metadata.durationMs > 0L && candDurMs > 0L && abs(candDurMs - metadata.durationMs) > 6000L) {
-                    continue
-                }
                 val candArtist = item.optString("artistName")
-                val artistOk = isArtistMatched(artistQuery, candArtist)
+                if (!acceptsVersion(metadata, item.optString("trackName"), candArtist, candDurMs)) continue
                 val score = scoreCandidate(
                     targetTitle = titleQuery,
                     targetArtist = artistQuery,
@@ -948,11 +763,10 @@ class OnlineLyricFetcher {
                 if (score > bestScore) {
                     bestScore = score
                     bestSynced = synced
-                    bestArtistMatched = artistOk
                 }
             }
             if (bestSynced.isNotBlank() && bestScore >= 10) {
-                parseLrclibTrack(metadata, bestSynced)?.let { ScoredTrack(it, bestArtistMatched, bestScore) }
+                parseLrclibTrack(metadata, bestSynced)
             } else {
                 null
             }
@@ -986,10 +800,7 @@ class OnlineLyricFetcher {
             )
             .header("Accept", "application/json, text/plain, */*")
         if (referer != null) reqBuilder.header("Referer", referer)
-        client.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            return resp.body?.string()
-        }
+        return execute(reqBuilder.build())
     }
 
     private fun executePost(url: String, formBody: FormBody, referer: String? = null): String? {
@@ -1002,10 +813,7 @@ class OnlineLyricFetcher {
             )
             .header("Accept", "application/json, text/plain, */*")
         if (referer != null) reqBuilder.header("Referer", referer)
-        client.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            return resp.body?.string()
-        }
+        return execute(reqBuilder.build())
     }
 
     private fun executePostJson(url: String, jsonBody: String, referer: String? = null): String? {
@@ -1018,20 +826,42 @@ class OnlineLyricFetcher {
             )
             .header("Accept", "application/json, text/plain, */*")
         if (referer != null) reqBuilder.header("Referer", referer)
-        client.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            return resp.body?.string()
-        }
+        return execute(reqBuilder.build())
     }
 
     companion object {
+        private const val MAX_DURATION_DIFF_MS = 2_500L
+
+        private val client by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(7, TimeUnit.SECONDS)
+                .build()
+        }
+
         private val BRACKET_SUFFIX = Regex("""\s*[\[(（【][^\]）)】]*(?:live|remaster|ver\.|version|feat\.|ft\.|伴奏|dj|remix|現場|现场|純音樂|纯音乐|主題曲|主题曲|插曲|片尾曲|片頭曲|片头曲)[^\]）)】]*[\])）】]""", RegexOption.IGNORE_CASE)
         private val FEAT_SUFFIX = Regex("""\s*[-–—]\s*(?:feat\.|ft\.|live).*$""", RegexOption.IGNORE_CASE)
 
-        fun cleanSongTitle(raw: String): String {
-            var s = BRACKET_SUFFIX.replace(raw, "")
-            s = FEAT_SUFFIX.replace(s, "")
-            return s.trim()
+        // Some catalogs append a line of lyrics to the title. Only consider a final,
+        // non-nested phrase, not an arbitrary parenthesis, track number or edition.
+        private val CAPTION_SUFFIX = Regex("""[(（\[【]([^()（）\[\]【】]+)[)）\]】]$""")
+        private val EDITION_MARKER = Regex(
+            """\d|版|加速|降速|减速|变速|慢速|升调|降调|重制|重录|混音|改编|串烧|翻唱|伴奏|现场|演唱会|纯音乐|合唱|独唱|清唱|片段|铃声|live|remix|cover|feat\.|ft\.|dj|remaster|ver\.|version""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private fun lyricCaptionBase(title: String): String? {
+            val suffix = CAPTION_SUFFIX.find(title) ?: return null
+            val caption = ChineseScriptNormalizer.toSimplified(suffix.groupValues[1])
+            if (caption.count { it in '\u4E00'..'\u9FFF' } < 4 || EDITION_MARKER.containsMatchIn(caption)) return null
+            return title.substring(0, suffix.range.first).trimEnd().takeIf { it.isNotBlank() }
+        }
+
+        fun cleanSongTitle(raw: String): String = cleanSongTitle(raw, allowCaption = true)
+
+        private fun cleanSongTitle(raw: String, allowCaption: Boolean): String {
+            val title = FEAT_SUFFIX.replace(BRACKET_SUFFIX.replace(raw, ""), "").trim()
+            return if (allowCaption) lyricCaptionBase(title) ?: title else title
         }
 
         private fun unescapeCommonHtmlEntities(raw: String): String {

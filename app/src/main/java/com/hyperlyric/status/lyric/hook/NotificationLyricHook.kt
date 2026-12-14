@@ -81,6 +81,8 @@ class NotificationLyricHook(
             }
 
             val ticker = notif.tickerText?.toString()?.trim().orEmpty()
+            // NetEase's normal MediaStyle notification is not a status-bar lyric.
+            if (isPlaybackNotice(pkg, ticker)) return
             if (explicitFlag) {
                 if (ticker.isNotEmpty()) {
                     lastLyricSenderPkg = pkg
@@ -115,6 +117,11 @@ class NotificationLyricHook(
     }
 
     companion object {
+        private val NETEASE_NOTICE = Regex("""网易云音乐\s*正在播放(?:中)?[.…。]*""")
+
+        internal fun isPlaybackNotice(pkg: String, ticker: String): Boolean =
+            pkg.startsWith("com.netease.cloudmusic") && NETEASE_NOTICE.matches(ticker.trim())
+
         private const val FLAG_ALWAYS_SHOW_TICKER = 0x01000000
         private const val FLAG_ONLY_UPDATE_TICKER = 0x02000000
     }

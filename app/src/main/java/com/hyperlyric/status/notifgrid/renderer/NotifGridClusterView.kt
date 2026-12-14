@@ -13,6 +13,7 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.util.SparseArray
 import android.view.View
 import com.hyperlyric.status.notifgrid.model.NotifGridConfig
 import com.hyperlyric.status.notifgrid.model.NotifGridMode
@@ -54,6 +55,10 @@ class NotifGridClusterView(context: Context) : View(context) {
     private val tempRectF = RectF()
     private val clipPath = Path()
     private val savedBounds = Rect()
+    private val badgeMetrics = Paint.FontMetrics()
+    private val tintFilters = SparseArray<PorterDuffColorFilter>()
+    private var drawPlan = LayoutPlan()
+    private var badgeLabel = ""
 
     private var lastRenderedGroupCount: Int = 0
     private var lastRenderedWidthPx: Int = 0
@@ -88,8 +93,25 @@ class NotifGridClusterView(context: Context) : View(context) {
     }
 
     fun setIcons(newIcons: List<IconItem>) {
+        val sizeChanged = icons.size != newIcons.size
+        if (!sizeChanged && icons.indices.all { i ->
+                val old = icons[i]
+                val next = newIcons[i]
+                old.drawable === next.drawable && old.colorFilter == next.colorFilter &&
+                    old.tintList == next.tintList && old.isMonochrome == next.isMonochrome
+            }) return
+
         icons = newIcons
-        requestLayout()
+        // Prime every tint used by this snapshot outside onDraw. Discard historical theme colors.
+        if (tintFilters.size() > 32) tintFilters.clear()
+        for (item in icons) {
+            if (item.colorFilter != null) continue
+            val color = item.tintList?.defaultColor ?: continue
+            if (color != 0 && tintFilters.get(color) == null) {
+                tintFilters.put(color, PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN))
+            }
+        }
+        if (sizeChanged) requestLayout()
         invalidate()
     }
 
@@ -252,6 +274,19 @@ class NotifGridClusterView(context: Context) : View(context) {
         setMeasuredDimension(measuredW, measuredH)
     }
 
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        val innerW = (min(width, maxAvailableWidthPx) - paddingLeft - paddingRight).coerceAtLeast(0)
+        drawPlan = buildLayoutPlan(innerW)
+        val count = drawPlan.overflowCount
+        badgeLabel = when {
+            count <= 0 -> ""
+            drawPlan.useSingleCellOverflow && count > 9 -> "9+"
+            count > 99 -> "99+"
+            else -> "+$count"
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         if (icons.isEmpty() || width <= 0 || height <= 0) {
             lastRenderedGroupCount = 0
@@ -259,8 +294,7 @@ class NotifGridClusterView(context: Context) : View(context) {
             return
         }
 
-        val innerW = (min(width, maxAvailableWidthPx) - paddingLeft - paddingRight).coerceAtLeast(0)
-        val plan = buildLayoutPlan(innerW)
+        val plan = drawPlan
         lastRenderedGroupCount = plan.visibleClusterCount
         lastRenderedWidthPx = plan.totalWidthPx
         if (plan.visibleClusterCount <= 0 || plan.totalWidthPx <= 0) return
@@ -319,9 +353,10 @@ class NotifGridClusterView(context: Context) : View(context) {
                 val r = plan.miniPx * 0.28f
                 tempRectF.set(x, y, x + plan.miniPx, y + plan.miniPx)
                 canvas.drawRoundRect(tempRectF, r, r, badgeBgPaint)
-                val label = if (plan.overflowCount > 9) "9+" else "+${plan.overflowCount}"
+                val label = badgeLabel
                 badgeTextPaint.textSize = plan.miniPx * 0.66f
-                val fm = badgeTextPaint.fontMetrics
+                val fm = badgeMetrics
+                badgeTextPaint.getFontMetrics(fm)
                 val baseline = y + (plan.miniPx - fm.bottom - fm.top) / 2f
                 canvas.drawText(label, x + plan.miniPx / 2f, baseline, badgeTextPaint)
             }
@@ -333,13 +368,14 @@ class NotifGridClusterView(context: Context) : View(context) {
         if (!plan.useSingleCellOverflow && plan.overflowCount > 0 && plan.overflowBadgeW > 0f) {
             val badgeH = 14f * density
             val top = centerY - badgeH / 2f
-            val label = if (plan.overflowCount > 99) "99+" else "+${plan.overflowCount}"
+            val label = badgeLabel
             badgeTextPaint.textSize = 8.5f * density
             val textW = badgeTextPaint.measureText(label)
             val pillW = (textW + 7f * density).coerceAtLeast(16f * density).coerceAtMost(plan.overflowBadgeW + 6f * density)
             tempRectF.set(cursorX, top, cursorX + pillW, top + badgeH)
             canvas.drawRoundRect(tempRectF, badgeH / 2f, badgeH / 2f, badgeBgPaint)
-            val fm = badgeTextPaint.fontMetrics
+            val fm = badgeMetrics
+            badgeTextPaint.getFontMetrics(fm)
             val baseline = top + (badgeH - fm.bottom - fm.top) / 2f
             canvas.drawText(label, cursorX + pillW / 2f, baseline, badgeTextPaint)
         }
@@ -374,7 +410,7 @@ class NotifGridClusterView(context: Context) : View(context) {
                 item.tintList != null -> {
                     val color = item.tintList.defaultColor
                     if (color != 0) {
-                        d.colorFilter = PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN)
+                        d.colorFilter = tintFilters.get(color)
                     }
                 }
             }

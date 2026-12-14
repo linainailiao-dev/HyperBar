@@ -10,12 +10,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import android.os.UserManager
 import com.hyperlyric.status.combinedstatus.hook.CombinedStatusHook
 import com.hyperlyric.status.common.config.AppConfig
 import com.hyperlyric.status.common.hook.HookBridge
+import com.hyperlyric.status.common.ipc.AsyncLyricClient
 import com.hyperlyric.status.common.ipc.IpcContract
 import com.hyperlyric.status.common.ipc.SystemUiStatus
 import com.hyperlyric.status.lyric.engine.LrcParser
@@ -30,7 +32,6 @@ import com.hyperlyric.status.lyric.model.TrackMetadata
 import com.hyperlyric.status.lyric.preview.DemoTracks
 import com.hyperlyric.status.notifgrid.hook.HyperOsNotifGridHook
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Boot-safe central state machine running inside com.android.systemui.
@@ -45,18 +46,26 @@ import java.util.concurrent.atomic.AtomicInteger
 object SystemUiLyricCoordinator {
     private const val EMBEDDED_LYRIC_SOURCE = "媒体元数据 LRC"
 
+    private const val COMPANION_WATCH_MS = 60_000L
+    private const val STATUS_INTERVAL_MS = 450L
+    private const val STATIC_TICK_MS = 800L
+    private const val PROGRESS_TICK_MS = 33L
+    private const val EXTERNAL_TIMEOUT_MS = 15_000L
+
     private var mainHandler: Handler? = null
+    @Volatile private var companionWatchUntilMs = 0L
+    private var statusPending = false
+    private var lastReportedStatus: SystemUiStatus? = null // statusExecutor only, without timestamp
+    private val statusRunnable = Runnable {
+        statusPending = false
+        sendStatus(null, immediate = false)
+    }
     private val statusExecutor by lazy {
         Executors.newSingleThreadExecutor { r ->
             Thread(r, "HyperBar-Status").apply { isDaemon = true }
         }
     }
-    private val lyricExecutor by lazy {
-        val idGen = AtomicInteger(1)
-        Executors.newFixedThreadPool(2) { r ->
-            Thread(r, "HyperBar-Lyric-${idGen.getAndIncrement()}").apply { isDaemon = true }
-        }
-    }
+    private val lyricClient by lazy { AsyncLyricClient() }
     private val lyricRequestEpoch = LyricRequestEpoch()
 
     @Volatile private var bootHookInstalled = false
@@ -64,7 +73,10 @@ object SystemUiLyricCoordinator {
     @Volatile private var inFlightTrackKey: String = ""
     private var exhaustedTrackKey: String = ""
     private var pendingRetryRunnable: Runnable? = null
-    private var watchdogRunning: Boolean = false
+    private var watchdogRunning = false
+    private var checkingSessions = false
+    private var sessionActive = false
+    private var playbackActive = false
     private var recheckTrackMetadata = false
     private var liveFallbackPackage: String = ""
 
@@ -80,6 +92,10 @@ object SystemUiLyricCoordinator {
 
     private var activeTimedTrack: TimedLyricTrack? = null
     private var activeTrackKey: String = ""
+    // Keep the canonical metadata delivered by the tracker, not a MediaController or its artwork.
+    // A paused player may resume without another metadata callback.
+    private var activeMetadata: TrackMetadata? = null
+    private var requestAutomaticLookup: (TrackMetadata) -> Unit = { requestBilingualLyricAsync(it) }
     private var currentTimedLineIndex: Int = -1
 
     private var externalMain: String = ""
@@ -112,42 +128,32 @@ object SystemUiLyricCoordinator {
 
     private val tickRunnable = object : Runnable {
         override fun run() {
+            tickQueued = false
             if (!tickerRunning || !screenInteractive) return
-            onTick()
-            mainHandler?.postDelayed(this, 25L)
+            val delayMs = onTick()
+            // A playback callback or a visibility change during onTick may already have rescheduled us.
+            if (tickerRunning && screenInteractive && !tickQueued) scheduleTick(delayMs)
         }
     }
+    private var tickQueued = false
+    private var waitingStaticTick = false
 
-    /**
-     * Lightweight standby watchdog (2.2s interval, screen-on only) that reconciles MediaSessions
-     * if Android/HyperOS fails to deliver OnActiveSessionsChangedListener when switching apps.
-     * Re-read once after a track change: some players fill in the album or duration silently.
-     */
-    private val sessionWatchdogRunnable = object : Runnable {
-        override fun run() {
-            if (!watchdogRunning || !screenInteractive) return
+    private val expireExternal = Runnable {
+        if (!isExternalActive()) clearExternalLyric()
+    }
+
+    /** One delayed check per transition. No self-posting, including when no player exists. */
+    private val sessionWatchdogRunnable = Runnable {
+        watchdogRunning = false
+        if (screenInteractive && config.enabled && !isTestMode) {
+            checkingSessions = true
             try {
-                if (config.enabled && !isTestMode) {
-                    val playing = mediaTracker?.isCurrentlyPlaying() == true
-                    if (!playing || activeTimedTrack == null || recheckTrackMetadata) {
-                        recheckTrackMetadata = false
-                        mediaTracker?.refreshSessions()
-                        val meta = mediaTracker?.getCurrentTrack()
-                        if (meta != null &&
-                            mediaTracker?.isCurrentlyPlaying() == true &&
-                            activeTimedTrack == null &&
-                            config.enableOnlineLookup &&
-                            inFlightTrackKey != meta.stableKey &&
-                            exhaustedTrackKey != meta.stableKey &&
-                            pendingRetryRunnable == null
-                        ) {
-                            requestBilingualLyricAsync(meta)
-                        }
-                    }
-                }
-            } catch (_: Throwable) {
+                mediaTracker?.refreshSessions()
+            } finally {
+                checkingSessions = false
+                recheckTrackMetadata = false
             }
-            mainHandler?.postDelayed(this, 2200L)
+            ensurePlayingLookup()
         }
     }
 
@@ -208,6 +214,18 @@ object SystemUiLyricCoordinator {
         sbHook.onStatusBarAttached = { sb ->
             gridHook.attachToStatusBar(sb)
             combinedHook?.attachToStatusBar(sb)
+            // A theme can replace the entire bar mid-line without causing a media event.
+            val track = if (isTestMode) testTrack else activeTimedTrack
+            val index = if (isTestMode) testLineIndex else currentTimedLineIndex
+            if (track != null && !isExternalActive()) {
+                sbHook.updateTrackLines(track.lines, index.coerceAtLeast(0))
+                track.lines.getOrNull(index)?.let { line ->
+                    sbHook.updateLyricContent(line.main, line.sub, line.durationMs, false, index, true)
+                }
+            } else if (displayedMain.isNotBlank()) {
+                sbHook.updateLyricContent(displayedMain, displayedSub, 4000L, false, 0, false)
+            }
+            refreshTickerState()
         }
         sbHook.onTintUpdated = { color ->
             gridHook.onTintChanged(color)
@@ -215,7 +233,10 @@ object SystemUiLyricCoordinator {
         }
         sbHook.onIslandChanged = { showing, rect -> gridHook.onIslandUpdated(showing, rect) }
         sbHook.notifGridWidthProvider = { gridHook.getRenderedWidthPx() }
+        sbHook.onNotificationAreaAvailable = gridHook::requestRefresh
+        sbHook.onBeforeStatusBarDraw = gridHook::beforeStatusBarDraw
         sbHook.onLeftIslandClicked = { handleLeftIslandClicked() }
+        sbHook.onLyricDisplayChanged = { refreshTickerState() }
 
         statusBarHook = sbHook
         notifGridHook = gridHook
@@ -270,6 +291,10 @@ object SystemUiLyricCoordinator {
         HookBridge.log("Activating Stage 2 hooks, MediaSessionTracker, and IPC")
 
         try {
+            screenInteractive = ctx.getSystemService(PowerManager::class.java)?.isInteractive != false
+            statusBarHook?.setScreenInteractive(screenInteractive)
+            notifGridHook?.setScreenInteractive(screenInteractive)
+            combinedHook?.setScreenInteractive(screenInteractive)
             runCatching { combinedHook?.activate(ctx, classLoader) }
                 .onFailure { HookBridge.logError("CombinedStatus activation", it) }
             notifGridHook?.activateAfterUnlock()
@@ -306,6 +331,19 @@ object SystemUiLyricCoordinator {
                         handlePlaybackStateChanged(isPlaying)
                     }
 
+                    override fun canReadTrackAnchor(): Boolean =
+                        config.enabled && screenInteractive && !isTestMode && !isExternalActive() &&
+                            statusBarHook?.canShowFirstLine() == true
+
+                    override fun onPlaybackAnchorAdjusted() {
+                        // A sub-frame correction changes the next line deadline. Continuous sweeps
+                        // already see it within one frame; hidden copies need no extra callbacks.
+                        if (!isTestMode && tickerRunning && tickQueued && waitingStaticTick &&
+                            (statusBarHook?.isLyricActuallyShown() == true ||
+                                (currentTimedLineIndex < 0 && statusBarHook?.canShowFirstLine() == true))
+                        ) refreshTickerState()
+                    }
+
                     override fun onEmbeddedLrcReceived(metadata: TrackMetadata, rawLrc: String) {
                         val parsed = LrcParser.parseCombined(
                             trackKey = metadata.stableKey,
@@ -325,8 +363,8 @@ object SystemUiLyricCoordinator {
                     }
 
                     override fun onArtworkChanged(artwork: Bitmap?, accentColor: Int) {
-                        statusBarHook?.updateMediaVisuals(artwork, accentColor)
-                                    }
+                        if (!isTestMode) statusBarHook?.updateMediaVisuals(artwork, accentColor)
+                    }
 
                     override fun onSessionStopped() {
                         handleSessionStopped()
@@ -335,9 +373,6 @@ object SystemUiLyricCoordinator {
             )
             mediaTracker = tracker
             tracker.start()
-            startSessionWatchdog()
-
-            reportStatusAsync()
         } catch (t: Throwable) {
             HookBridge.logError("activateStage2 failed", t)
         }
@@ -354,12 +389,19 @@ object SystemUiLyricCoordinator {
             addAction(IpcContract.ACTION_LYRIC_SERVER_COMPAT)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
         }
 
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 try {
                     val action = intent?.action ?: return
+                    // External lyric, media, layout and screen events never open the IPC window.
+                    when (action) {
+                        IpcContract.ACTION_PING_SYSTEMUI, IpcContract.ACTION_CONFIG_CHANGED,
+                        IpcContract.ACTION_TEST_LYRIC, IpcContract.ACTION_STOP_TEST,
+                        IpcContract.ACTION_REMATCH_LYRIC -> openCompanionWindow()
+                    }
                     when (action) {
                         IpcContract.ACTION_CONFIG_CHANGED -> {
                             val json = intent.getStringExtra(IpcContract.KEY_CONFIG_JSON)
@@ -381,7 +423,7 @@ object SystemUiLyricCoordinator {
                         IpcContract.ACTION_STOP_TEST -> stopTestDemo()
 
                         IpcContract.ACTION_PING_SYSTEMUI -> reportStatusAsync(
-                            intent.getStringExtra(IpcContract.KEY_RESTART_REQUEST)
+                            intent.getStringExtra(IpcContract.KEY_RESTART_REQUEST), immediate = true
                         )
 
                         IpcContract.ACTION_REMATCH_LYRIC -> {
@@ -390,6 +432,7 @@ object SystemUiLyricCoordinator {
                             mediaTracker?.refreshSessions()
                             val meta = mediaTracker?.getCurrentTrack()
                             if (meta != null && config.enableOnlineLookup) {
+                                activeMetadata = meta
                                 activeTrackKey = meta.stableKey
                                 requestBilingualLyricAsync(
                                     metadata = meta,
@@ -425,9 +468,15 @@ object SystemUiLyricCoordinator {
                             }
                         }
 
+                        // SCREEN_ON can precede keyguard dismissal by an arbitrary amount. No media
+                        // rescan or companion IPC is needed when only the phone icons return.
+                        Intent.ACTION_USER_PRESENT -> notifGridHook?.requestRefresh()
+
                         Intent.ACTION_SCREEN_OFF -> {
                             screenInteractive = false
-                                        statusBarHook?.setScreenInteractive(false)
+                            statusBarHook?.setScreenInteractive(false)
+                            notifGridHook?.setScreenInteractive(false)
+                            combinedHook?.setScreenInteractive(false)
                             stopTicker()
                             stopSessionWatchdog()
                         }
@@ -435,6 +484,9 @@ object SystemUiLyricCoordinator {
                         Intent.ACTION_SCREEN_ON -> {
                             screenInteractive = true
                             statusBarHook?.setScreenInteractive(true)
+                            notifGridHook?.setScreenInteractive(true)
+                            combinedHook?.setScreenInteractive(true)
+                            if (externalMain.isNotBlank() && !isExternalActive()) clearExternalLyric()
                             mediaTracker?.refreshSessions()
                             startSessionWatchdog()
                             refreshTickerState()
@@ -480,11 +532,13 @@ object SystemUiLyricCoordinator {
 
     private fun applyNewConfig(appConfig: AppConfig) {
         val newConfig = appConfig.lyric
-        val onlineChanged = (!config.enableOnlineLookup && newConfig.enableOnlineLookup)
-        val onlineDisabled = (config.enableOnlineLookup && !newConfig.enableOnlineLookup)
+        val wasEnabled = config.enabled
+        val wasOnline = config.enabled && config.enableOnlineLookup
+        val nowOnline = newConfig.enabled && newConfig.enableOnlineLookup
+        val onlineChanged = !wasOnline && nowOnline
+        val onlineDisabled = wasOnline && !nowOnline
         if (onlineDisabled) {
-            lyricRequestEpoch.invalidate()
-            inFlightTrackKey = ""
+            invalidateLookup()
             exhaustedTrackKey = ""
             cancelPendingRetry()
         } else if (onlineChanged) {
@@ -494,23 +548,27 @@ object SystemUiLyricCoordinator {
         config = newConfig
         notifGridHook?.updateConfig(appConfig.notifGrid)
         statusBarHook?.updateConfig(newConfig)
+        if (!newConfig.enableExternalProtocol && externalMain.isNotEmpty()) clearExternalLyric()
         if (!newConfig.enabled) {
             statusBarHook?.setLyricVisible(false)
             stopTicker()
+            stopSessionWatchdog()
         } else {
-            if (onlineChanged) {
-                mediaTracker?.getCurrentTrack()?.let { meta ->
-                    activeTrackKey = meta.stableKey
-                    requestBilingualLyricAsync(meta)
-                }
+            if (!wasEnabled) {
+                currentTimedLineIndex = -1
+                if (isTestMode || isExternalActive()) statusBarHook?.setLyricVisible(true)
             }
+            if (recheckTrackMetadata) startSessionWatchdog()
+            if (onlineChanged) ensurePlayingLookup()
             refreshTickerState()
         }
         reportStatusAsync()
     }
 
     private fun startTestDemo(track: TimedLyricTrack) {
+        if (track.lines.isEmpty()) return
         isTestMode = true
+        stopSessionWatchdog()
         testTrack = track
         testStartElapsedMs = SystemClock.elapsedRealtime()
         testLineIndex = -1
@@ -521,7 +579,6 @@ object SystemUiLyricCoordinator {
         statusBarHook?.setLyricVisible(true)
         activeSourceLabel = "实时测试演示"
         refreshTickerState()
-        onTick()
         reportStatusAsync()
     }
 
@@ -530,15 +587,29 @@ object SystemUiLyricCoordinator {
         isTestMode = false
         testTrack = null
         testLineIndex = -1
-        if (mediaTracker?.isCurrentlyPlaying() == true && activeTimedTrack != null) {
-            statusBarHook?.setPlaybackActive(true)
-            statusBarHook?.updateTrackLines(activeTimedTrack!!.lines, currentTimedLineIndex.coerceAtLeast(0))
+        val tracker = mediaTracker
+        val playing = tracker?.isCurrentlyPlaying() == true
+        val track = activeTimedTrack
+        currentTimedLineIndex = -1
+        statusBarHook?.setPlaybackActive(playing)
+        statusBarHook?.updateMediaVisuals(tracker?.getCurrentArtwork(), tracker?.getCurrentAccentColor() ?: 0xFFFFB240.toInt())
+        if (isExternalActive()) {
+            activeSourceLabel = "外部协议 (SuperLyric/广播)"
+            showLine(externalMain, externalSub, 4000L, animate = false, lineIndex = 0, isTimed = false)
+            stopTicker()
+        } else if (playing && track != null) {
+            statusBarHook?.updateTrackLines(track.lines, 0)
             refreshTickerState()
         } else {
-            statusBarHook?.setPlaybackActive(false)
+            displayedMain = ""
+            displayedSub = ""
             statusBarHook?.clearLyric()
             activeSourceLabel = "待机"
             stopTicker()
+        }
+        if (sessionActive) {
+            ensurePlayingLookup()
+            startSessionWatchdog()
         }
         reportStatusAsync()
     }
@@ -546,13 +617,16 @@ object SystemUiLyricCoordinator {
     private fun isExternalActive(): Boolean =
         config.enableExternalProtocol &&
             externalMain.isNotBlank() &&
-            (SystemClock.elapsedRealtime() - externalLastTimeMs) < 15_000L
+            (SystemClock.elapsedRealtime() - externalLastTimeMs) < EXTERNAL_TIMEOUT_MS
 
     private fun applyExternalLyric(main: String, sub: String, durationMs: Long) {
         if (isTestMode) return
         externalMain = main.trim()
         externalSub = sub.trim()
         externalLastTimeMs = SystemClock.elapsedRealtime()
+        stopTicker()
+        mainHandler?.removeCallbacks(expireExternal)
+        mainHandler?.postDelayed(expireExternal, EXTERNAL_TIMEOUT_MS)
         mainHandler?.removeCallbacks(pauseHideRunnable)
         activeSourceLabel = "外部协议 (SuperLyric/广播)"
         showLine(externalMain, externalSub, durationMs, animate = true, lineIndex = 0, isTimed = false)
@@ -562,32 +636,47 @@ object SystemUiLyricCoordinator {
     }
 
     private fun clearExternalLyric() {
+        if (externalMain.isEmpty()) return
+        mainHandler?.removeCallbacks(expireExternal)
         externalMain = ""
         externalSub = ""
         externalLastTimeMs = 0L
-        if (!isTestMode && mediaTracker?.isCurrentlyPlaying() != true) {
-            statusBarHook?.setLyricVisible(false)
+        if (!isTestMode) {
+            if (mediaTracker?.isCurrentlyPlaying() == true && activeTimedTrack != null) {
+                currentTimedLineIndex = -1
+                refreshTickerState()
+            } else {
+                displayedMain = ""
+                displayedSub = ""
+                activeSourceLabel = if (sessionActive) "暂无歌词" else "待机"
+                statusBarHook?.setLyricVisible(false)
+            }
+            reportStatusAsync()
         }
     }
 
     private fun handleSessionSwitched(newPackageName: String) {
-        if (isTestMode) return
+        sessionActive = true
+        playbackActive = false
+        startSessionWatchdog()
         cancelPendingRetry()
-        lyricRequestEpoch.invalidate()
+        invalidateLookup()
         mainHandler?.removeCallbacks(pauseHideRunnable)
         activeTimedTrack = null
+        activeMetadata = null
         activeTrackKey = ""
-        inFlightTrackKey = ""
         exhaustedTrackKey = ""
         currentTimedLineIndex = -1
         liveFallbackMain = ""
         liveFallbackSub = ""
         liveFallbackSource = ""
         liveFallbackPackage = ""
-        displayedMain = ""
-        displayedSub = ""
+        if (isTestMode) return
+        statusBarHook?.setPlaybackActive(false)
         stopTicker()
         if (!isExternalActive()) {
+            displayedMain = ""
+            displayedSub = ""
             statusBarHook?.clearLyric()
             activeSourceLabel = "切换播放器"
         }
@@ -595,18 +684,18 @@ object SystemUiLyricCoordinator {
     }
 
     private fun handleTrackChanged(metadata: TrackMetadata) {
-        if (isTestMode) return
         val prevKey = activeTrackKey
         val sameSongDurationResolved = prevKey.isNotEmpty() &&
             metadata.durationMs > 0L &&
             prevKey == metadata.copy(durationMs = 0L).stableKey
 
         cancelPendingRetry()
-        lyricRequestEpoch.invalidate()
-        inFlightTrackKey = ""
-        mainHandler?.removeCallbacks(pauseHideRunnable)
+        invalidateLookup()
+        if (!sameSongDurationResolved) mainHandler?.removeCallbacks(pauseHideRunnable)
+        activeMetadata = metadata
         activeTrackKey = metadata.stableKey
         recheckTrackMetadata = true
+        startSessionWatchdog()
         exhaustedTrackKey = ""
         if (!sameSongDurationResolved) {
             activeTimedTrack = null
@@ -614,18 +703,25 @@ object SystemUiLyricCoordinator {
             liveFallbackMain = ""
             liveFallbackSub = ""
             liveFallbackPackage = ""
-            displayedMain = ""
-            displayedSub = ""
-            statusBarHook?.updateTrackLines(emptyList(), 0)
-            if (!isExternalActive()) {
+            if (!isTestMode && !isExternalActive()) {
+                stopTicker()
+                displayedMain = ""
+                displayedSub = ""
+                activeSourceLabel = "暂无歌词"
                 statusBarHook?.clearLyric()
             }
         }
 
-        if (config.enableOnlineLookup && metadata.title.isNotBlank()) {
-            requestBilingualLyricAsync(metadata)
-        }
+        // A restored PAUSED session must not wake the companion just to prefetch lyrics.
+        // A real play transition (or a manual rematch) can start the lookup later.
+        ensurePlayingLookup()
         reportStatusAsync()
+    }
+
+    private fun invalidateLookup() {
+        lyricRequestEpoch.invalidate()
+        if (inFlightTrackKey.isNotEmpty()) lyricClient.cancel()
+        inFlightTrackKey = ""
     }
 
     private fun cancelPendingRetry() {
@@ -634,10 +730,10 @@ object SystemUiLyricCoordinator {
     }
 
     private fun startSessionWatchdog() {
-        if (!watchdogRunning && screenInteractive) {
-            watchdogRunning = true
-            mainHandler?.postDelayed(sessionWatchdogRunnable, 2200L)
-        }
+        val handler = mainHandler ?: return
+        if (checkingSessions || !screenInteractive || !config.enabled || isTestMode) return
+        if (watchdogRunning) handler.removeCallbacks(sessionWatchdogRunnable)
+        watchdogRunning = handler.postDelayed(sessionWatchdogRunnable, 1800L)
     }
 
     private fun stopSessionWatchdog() {
@@ -645,58 +741,44 @@ object SystemUiLyricCoordinator {
         mainHandler?.removeCallbacks(sessionWatchdogRunnable)
     }
 
+    private fun ensurePlayingLookup() {
+        if (!config.enabled || !config.enableOnlineLookup || isTestMode || !playbackActive ||
+            pendingRetryRunnable != null || inFlightTrackKey.isNotEmpty()
+        ) return
+        val metadata = activeMetadata ?: return
+        val key = activeTrackKey
+        val loaded = activeTimedTrack
+        if (metadata.title.isBlank() || key == exhaustedTrackKey ||
+            (loaded?.trackKey == key && loaded.source != EMBEDDED_LYRIC_SOURCE)
+        ) return
+        requestAutomaticLookup(metadata)
+    }
+
     private fun requestBilingualLyricAsync(
         metadata: TrackMetadata,
         explicitRematch: Boolean = false,
         retryAttempt: Int = 0
     ) {
+        if (!config.enabled || !config.enableOnlineLookup) return
         val ctx = appContext ?: return
         val requestedKey = metadata.stableKey
         val requestEpoch = lyricRequestEpoch.begin()
         inFlightTrackKey = requestedKey
-        lyricExecutor.execute {
-            if (!lyricRequestEpoch.isCurrent(requestEpoch)) return@execute
-            var delivered = false
-            try {
-                val extras = Bundle().apply {
-                    putString(IpcContract.KEY_TITLE, metadata.title)
-                    putString(IpcContract.KEY_ARTIST, metadata.artist)
-                    putString(IpcContract.KEY_ALBUM, metadata.album)
-                    putLong(IpcContract.KEY_DURATION_MS, metadata.durationMs)
-                    putString(IpcContract.KEY_PACKAGE_NAME, metadata.packageName)
-                }
-                val res = ctx.contentResolver.call(
-                    IpcContract.PROVIDER_URI,
-                    IpcContract.METHOD_FETCH_LYRIC,
-                    null,
-                    extras
-                )
-                val lyricJson = res?.getString(IpcContract.KEY_LYRIC_JSON)
-                val track = TimedLyricTrack.fromJson(lyricJson)
-                if (track != null && track.trackKey == requestedKey && track.lines.isNotEmpty()) {
-                    delivered = true
-                    mainHandler?.post {
-                        handleLyricLookupSuccess(
-                            requestEpoch = requestEpoch,
-                            requestedKey = requestedKey,
-                            explicitRematch = explicitRematch,
-                            track = track
-                        )
+        lyricClient.start(
+            ctx.contentResolver, metadata,
+            isCurrent = { lyricRequestEpoch.isCurrent(requestEpoch) },
+            explicitRematch = explicitRematch
+        ) { track, complete ->
+            mainHandler?.post {
+                if (!lyricRequestEpoch.isCurrent(requestEpoch)) return@post
+                if (!complete) {
+                    if (track != null && activeTrackKey == requestedKey && track.trackKey == requestedKey) {
+                        applyTimedTrack(track)
                     }
-                }
-            } catch (t: Throwable) {
-                HookBridge.log("Bilingual lyric fetch skipped/failed (attempt=$retryAttempt): ${t.message}")
-            }
-
-            if (!delivered) {
-                mainHandler?.post {
-                    handleLyricLookupFailure(
-                        metadata = metadata,
-                        requestEpoch = requestEpoch,
-                        requestedKey = requestedKey,
-                        explicitRematch = explicitRematch,
-                        retryAttempt = retryAttempt
-                    )
+                } else if (track != null) {
+                    handleLyricLookupSuccess(requestEpoch, requestedKey, explicitRematch, track)
+                } else {
+                    handleLyricLookupFailure(metadata, requestEpoch, requestedKey, explicitRematch, retryAttempt)
                 }
             }
         }
@@ -712,10 +794,18 @@ object SystemUiLyricCoordinator {
         if (inFlightTrackKey == requestedKey) inFlightTrackKey = ""
         lyricRequestEpoch.finish(requestEpoch)
         if (activeTrackKey != requestedKey || track.trackKey != requestedKey) return
-        // The trigger affects diagnostics only. Both paths use the same online timeline.
+        // A manual lookup bypasses the provider cache; keep the diagnostic flag out of the cache.
         cancelPendingRetry()
         exhaustedTrackKey = ""
-        applyTimedTrack(if (explicitRematch) track.copy(userRematched = true) else track)
+        val selected = if (explicitRematch) track.copy(userRematched = true) else track
+        if (activeTimedTrack !== track) {
+            applyTimedTrack(selected)
+        } else {
+            // The IPC client reuses the preview object when no word upgrade was found.
+            // Mark completion without restarting the line animation.
+            activeTimedTrack = selected
+            reportStatusAsync()
+        }
     }
 
     private fun handleLyricLookupFailure(
@@ -733,12 +823,16 @@ object SystemUiLyricCoordinator {
             val retryTask = Runnable {
                 if (!lyricRequestEpoch.isCurrent(requestEpoch)) return@Runnable
                 pendingRetryRunnable = null
-                if (activeTrackKey == requestedKey && config.enableOnlineLookup) {
+                if (activeTrackKey == requestedKey && config.enableOnlineLookup &&
+                    (explicitRematch || (playbackActive && !isTestMode))
+                ) {
                     requestBilingualLyricAsync(
                         metadata = metadata,
                         explicitRematch = explicitRematch,
                         retryAttempt = retryAttempt + 1
                     )
+                } else {
+                    lyricRequestEpoch.finish(requestEpoch)
                 }
             }
             pendingRetryRunnable = retryTask
@@ -760,36 +854,41 @@ object SystemUiLyricCoordinator {
 
     private fun applyTimedTrack(track: TimedLyricTrack) {
         activeTimedTrack = track
-        activeSourceLabel = track.source
         currentTimedLineIndex = -1
+        if (isTestMode || isExternalActive()) return
+        activeSourceLabel = track.source
         statusBarHook?.updateTrackLines(track.lines, 0)
-        val playingNow = mediaTracker?.refreshPlaybackStateNow() == true || mediaTracker?.isCurrentlyPlaying() == true
-        if (!isTestMode && playingNow) {
+        // The first tick checks the active-read deadline. Preview and final delivery must not
+        // each force a Binder read, especially when the status bar is hidden or the song paused.
+        if (mediaTracker?.isCurrentlyPlaying() == true) {
             mainHandler?.removeCallbacks(pauseHideRunnable)
             refreshTickerState()
-            onTick()
         }
         reportStatusAsync()
     }
 
     private fun handlePlaybackStateChanged(isPlaying: Boolean) {
+        val transition = playbackActive != isPlaying
+        playbackActive = isPlaying
         if (isTestMode) return
+        if (!transition) {
+            if (isPlaying) refreshTickerState() // seek, speed or fresh progress anchor
+            return
+        }
         statusBarHook?.setPlaybackActive(isPlaying)
+        startSessionWatchdog()
         if (isPlaying) {
             mainHandler?.removeCallbacks(pauseHideRunnable)
-            if (activeTimedTrack != null || liveFallbackMain.isNotBlank() || isExternalActive()) {
+            // The first tick will reveal a new timeline once its first line actually starts.
+            if (isExternalActive() || (activeTimedTrack != null && currentTimedLineIndex >= 0) ||
+                (activeTimedTrack == null && liveFallbackMain.isNotBlank())
+            ) {
+                if (!isExternalActive()) activeSourceLabel = activeTimedTrack?.source ?: liveFallbackSource
                 statusBarHook?.setLyricVisible(true)
-            } else if (config.enableOnlineLookup) {
-                val meta = mediaTracker?.getCurrentTrack()
-                if (meta != null && pendingRetryRunnable == null &&
-                    inFlightTrackKey != meta.stableKey && exhaustedTrackKey != meta.stableKey
-                ) {
-                    activeTrackKey = meta.stableKey
-                    requestBilingualLyricAsync(meta)
-                }
+                reportStatusAsync()
             }
+            ensurePlayingLookup()
             refreshTickerState()
-            if (activeTimedTrack != null) onTick()
         } else {
             stopTicker()
             mainHandler?.removeCallbacks(pauseHideRunnable)
@@ -798,21 +897,32 @@ object SystemUiLyricCoordinator {
     }
 
     private fun handleSessionStopped() {
-        if (isTestMode) return
+        if (!sessionActive && !playbackActive && activeTimedTrack == null && activeTrackKey.isEmpty() &&
+            inFlightTrackKey.isEmpty() && pendingRetryRunnable == null && liveFallbackMain.isEmpty()
+        ) return
+        sessionActive = false
+        playbackActive = false
+        recheckTrackMetadata = false
+        stopSessionWatchdog()
+        mainHandler?.removeCallbacks(pauseHideRunnable)
         cancelPendingRetry()
         activeTimedTrack = null
+        activeMetadata = null
         activeTrackKey = ""
-        lyricRequestEpoch.invalidate()
-        inFlightTrackKey = ""
+        invalidateLookup()
         exhaustedTrackKey = ""
         currentTimedLineIndex = -1
         liveFallbackMain = ""
         liveFallbackSub = ""
         liveFallbackPackage = ""
+        liveFallbackSource = ""
+        if (isTestMode) return
         stopTicker()
         statusBarHook?.setPlaybackActive(false)
         statusBarHook?.updateMediaVisuals(null, 0xFFFFB240.toInt())
         if (!isExternalActive()) {
+            displayedMain = ""
+            displayedSub = ""
             statusBarHook?.clearLyric()
             activeSourceLabel = "待机"
         }
@@ -863,70 +973,114 @@ object SystemUiLyricCoordinator {
         }
     }
 
+    /** State changes (including seek, re-layout and becoming visible) preempt a long static wait. */
     private fun refreshTickerState() {
         val shouldTick = config.enabled && screenInteractive && (
             isTestMode || (mediaTracker?.isCurrentlyPlaying() == true && activeTimedTrack != null && !isExternalActive())
             )
-        if (shouldTick && !tickerRunning) {
-            tickerRunning = true
-            mainHandler?.post(tickRunnable)
-        } else if (!shouldTick && tickerRunning) {
+        if (!shouldTick) {
             stopTicker()
+            return
         }
+        tickerRunning = true
+        if (tickQueued) mainHandler?.removeCallbacks(tickRunnable)
+        scheduleTick(0L)
+    }
+
+    private fun scheduleTick(delayMs: Long) {
+        waitingStaticTick = delayMs > PROGRESS_TICK_MS
+        tickQueued = mainHandler?.postDelayed(tickRunnable, delayMs) == true
     }
 
     private fun stopTicker() {
         tickerRunning = false
-        mainHandler?.removeCallbacks(tickRunnable)
+        if (tickQueued) mainHandler?.removeCallbacks(tickRunnable)
+        tickQueued = false
     }
 
-    private fun onTick() {
+    private fun onTick(): Long {
+        val track: TimedLyricTrack
+        val position: Long
+        val speed: Float
+        val timelineMs: Long
+        val index: Int
+        val bar = statusBarHook
+        val shown = bar?.isLyricActuallyShown() == true
+        var loopEnd = 0L
+        var sleepCapMs = STATIC_TICK_MS
         if (isTestMode) {
-            val track = testTrack ?: return
-            val totalDur = track.lines.lastOrNull()?.endTimeMs?.coerceAtLeast(1000L) ?: 10_000L
-            val pos = (SystemClock.elapsedRealtime() - testStartElapsedMs) % totalDur
-            val idx = track.findLineIndexAt(pos).coerceAtLeast(0)
-            val line = track.lines[idx]
-            if (idx != testLineIndex) {
-                val animate = testLineIndex >= 0
-                testLineIndex = idx
-                showLine(line.main, line.sub, line.durationMs, animate = animate, lineIndex = idx, isTimed = true)
-            }
-            val sample = track.computeLineProgress(idx, pos)
-            statusBarHook?.updateLineProgress(sample.ratio, isTimed = true, charProgress = sample.charProgress)
-            return
+            track = testTrack ?: return STATIC_TICK_MS
+            loopEnd = track.lines.lastOrNull()?.endTimeMs?.coerceAtLeast(1000L) ?: return STATIC_TICK_MS
+            position = (SystemClock.elapsedRealtime() - testStartElapsedMs) % loopEnd
+            speed = 1f
+            timelineMs = position
+            index = track.findLineIndexAt(position).coerceAtLeast(0)
+        } else {
+            if (isExternalActive()) return STATIC_TICK_MS
+            track = activeTimedTrack ?: return STATIC_TICK_MS
+            val tracker = mediaTracker ?: return STATIC_TICK_MS
+            if (!tracker.isCurrentlyPlaying()) return STATIC_TICK_MS
+            val allowLivePoll = shown || (currentTimedLineIndex < 0 && bar?.canShowFirstLine() == true)
+            val raw = tracker.computeCurrentPositionMs(allowLivePoll)
+            if (!tracker.isCurrentlyPlaying()) return STATIC_TICK_MS
+            // Wake for the actual deadline, not another full interval after an intervening tick.
+            if (allowLivePoll) sleepCapMs = minOf(sleepCapMs, tracker.untilLivePollMs(true).coerceAtLeast(1L))
+            timelineMs = raw + config.lyricOffsetMs
+            position = timelineMs.coerceAtLeast(0L)
+            speed = tracker.positionSpeed(raw)
+            index = track.findLineIndexAt(timelineMs)
         }
 
-        if (isExternalActive()) return
-        val track = activeTimedTrack ?: return
-        val tracker = mediaTracker ?: return
-        if (!tracker.isCurrentlyPlaying()) return
-
-        val rawPos = tracker.computeCurrentPositionMs(allowLivePoll = true)
-        val effectivePos = (rawPos + config.lyricOffsetMs).coerceAtLeast(0L)
-        val idx = track.findLineIndexAt(effectivePos)
-        if (idx < 0) {
-            // A replacement timeline may still be in its intro after an early fallback line.
+        // Even with no visible view the intro must reach line zero, and the current line must
+        // follow playback so that a newly visible bar never displays a previous verse.
+        // Use the unclamped timeline for negative offsets. Recheck a static deadline one
+        // frame early, then sleep exactly the remainder, without forcing another Binder read.
+        val next = track.lines.getOrNull(index + 1)?.timeMs ?: loopEnd
+        val untilNext = nextTickDelayMs(next - timelineMs, speed, sleepCapMs)
+        if (index < 0) {
             if (currentTimedLineIndex != -1 || displayedMain.isNotEmpty() || displayedSub.isNotEmpty()) {
                 currentTimedLineIndex = -1
                 displayedMain = ""
                 displayedSub = ""
                 statusBarHook?.clearLyric()
             }
-            return
+            return untilNext
         }
 
-        val line = track.lines[idx]
-        if (idx != currentTimedLineIndex) {
-            val animate = currentTimedLineIndex >= 0
-            currentTimedLineIndex = idx
-            activeSourceLabel = track.source
-            showLine(line.main, line.sub, line.durationMs, animate = animate, lineIndex = idx, isTimed = true)
-            statusBarHook?.setLyricVisible(true)
-            reportStatusAsync()
+        val line = track.lines[index]
+        val previous = if (isTestMode) testLineIndex else currentTimedLineIndex
+        if (index != previous) {
+            if (isTestMode) testLineIndex = index else {
+                currentTimedLineIndex = index
+                activeSourceLabel = track.source
+            }
+            if (previous < 0) statusBarHook?.updateTrackLines(track.lines, index)
+            showLine(line.main, line.sub, line.durationMs, animate = previous >= 0, lineIndex = index, isTimed = true)
+            if (!isTestMode) {
+                statusBarHook?.setLyricVisible(true)
+                reportStatusAsync()
+            }
         }
-        val sample = track.computeLineProgress(idx, effectivePos)
-        statusBarHook?.updateLineProgress(sample.ratio, isTimed = true, charProgress = sample.charProgress)
+        if (bar == null) return untilNext
+        if (!shown && index == previous) return untilNext
+        return track.withLineProgress(index, position) { ratio, chars ->
+            // Seed a new line before layout, even if a seek lands halfway into it. On visibility
+            // restoration or a same-line seek also send the sample before testing for overflow.
+            bar.updateLineProgress(ratio, isTimed = true, charProgress = chars)
+            if (speed > 0f && ratio < 1f && (shown || bar.isLyricActuallyShown()) && bar.needsContinuousProgress()) {
+                minOf(PROGRESS_TICK_MS, untilNext)
+            } else untilNext
+        }
+    }
+
+    internal fun nextTickDelayMs(remainingMs: Long, speed: Float, sleepCapMs: Long): Long {
+        if (remainingMs <= 0L || speed <= 0f || !speed.isFinite()) return sleepCapMs
+        val wallMs = kotlin.math.ceil(remainingMs / speed.toDouble()).toLong().coerceAtLeast(1L)
+        return when {
+            wallMs > sleepCapMs + PROGRESS_TICK_MS -> sleepCapMs
+            wallMs > 2 * PROGRESS_TICK_MS -> wallMs - PROGRESS_TICK_MS
+            else -> minOf(sleepCapMs, wallMs)
+        }
     }
 
     private fun showLine(
@@ -966,27 +1120,40 @@ object SystemUiLyricCoordinator {
             pkg.contains("kugou") -> "酷狗"
             pkg.contains("apple") -> "AppleMusic"
             pkg.contains("luna") -> "汽水音乐"
+            pkg == "com.miui.player" -> "小米音乐"
             pkg.isNotBlank() -> pkg.substringAfterLast('.')
             else -> "无播放器"
         }
-        val posMs = mediaTracker?.computeCurrentPositionMs(allowLivePoll = false) ?: 0L
-        val track = activeTimedTrack
-        val curLine = track?.lines?.getOrNull(currentTimedLineIndex)
+        val external = !isTestMode && isExternalActive()
+        val track = when {
+            isTestMode -> testTrack
+            external -> null
+            else -> activeTimedTrack
+        }
+        val curLine = track?.lines?.getOrNull(if (isTestMode) testLineIndex else currentTimedLineIndex)
         val mode = when {
             track == null -> "无时间轴"
-            track.lines.any { it.hasWordTimings } -> "逐字(${track.lines.size}行)"
-            else -> "逐行(${track.lines.size}行)"
+            curLine?.hasWordTimings ?: track.lines.any { it.hasWordTimings } -> "逐字"
+            else -> "逐行"
         }
+        val source = track?.source ?: activeSourceLabel
+        val status = when {
+            isTestMode || external -> ""
+            activeTrackKey.isNotEmpty() && inFlightTrackKey == activeTrackKey -> "（匹配中）"
+            pendingRetryRunnable != null -> "（等待重试）"
+            activeTrackKey.isNotEmpty() && exhaustedTrackKey == activeTrackKey -> "（匹配失败）"
+            track?.userRematched == true -> "（手动重匹）"
+            else -> ""
+        }
+        val posMs = if (isTestMode) {
+            (SystemClock.elapsedRealtime() - testStartElapsedMs) % (track?.lines?.lastOrNull()?.endTimeMs ?: 0L).coerceAtLeast(1000L)
+        } else mediaTracker?.computeCurrentPositionMs(allowLivePoll = false) ?: 0L
         val lineTs = if (curLine != null) formatMs(curLine.timeMs) else "--:--"
-        val selection = when {
-            activeTrackKey.isNotEmpty() && inFlightTrackKey == activeTrackKey -> "在线匹配中"
-            pendingRetryRunnable != null -> "等待重试"
-            activeTrackKey.isNotEmpty() && exhaustedTrackKey == activeTrackKey -> "在线匹配失败"
-            track?.userRematched == true -> "手动重匹"
-            track?.source == EMBEDDED_LYRIC_SOURCE -> "播放器内嵌"
-            else -> "自动"
-        }
-        return "$playerLabel · $selection · $mode · 播放 ${formatMs(posMs)} / 词行 $lineTs · 手动${config.lyricOffsetMs}ms"
+        val offset = config.lyricOffsetMs
+        val manual = if (offset > 0) "+$offset" else offset.toString()
+        val player = if (isTestMode) "演示" else playerLabel
+        // source includes both catalogues and 同轴校验 / 对齐±Nms when a word track was verified.
+        return "$player · $source$status · $mode · 播放 ${formatMs(posMs)} / 词行 $lineTs · 手动${manual}ms"
     }
 
     private fun formatMs(ms: Long): String {
@@ -994,17 +1161,38 @@ object SystemUiLyricCoordinator {
         val sec = clamped / 1000L
         val m = sec / 60L
         val s = sec % 60L
-        val tenth = (clamped % 1000L) / 100L
-        return "%02d:%02d.%d".format(m, s, tenth)
+        return "%02d:%02d.%03d".format(m, s, clamped % 1000L)
     }
 
-    private fun reportStatusAsync(restartRequest: String? = null) {
+    private fun openCompanionWindow() {
+        companionWatchUntilMs = SystemClock.elapsedRealtime() + COMPANION_WATCH_MS
+    }
+
+    private fun reportStatusAsync(restartRequest: String? = null, immediate: Boolean = false) {
+        val handler = mainHandler ?: return
+        if (restartRequest != null) openCompanionWindow()
+        if (SystemClock.elapsedRealtime() >= companionWatchUntilMs) return
+        if (Looper.myLooper() !== handler.looper) {
+            handler.post { reportStatusAsync(restartRequest, immediate) }
+            return
+        }
+        if (immediate || restartRequest != null) {
+            if (statusPending) handler.removeCallbacks(statusRunnable)
+            statusPending = false
+            sendStatus(restartRequest, immediate = true)
+        } else if (!statusPending) {
+            // Sample the latest UI state, not the first event in a burst.
+            statusPending = handler.postDelayed(statusRunnable, STATUS_INTERVAL_MS)
+        }
+    }
+
+    private fun sendStatus(restartRequest: String?, immediate: Boolean) {
+        if (restartRequest == null && SystemClock.elapsedRealtime() >= companionWatchUntilMs) return
         val ctx = appContext ?: return
         val sb = statusBarHook
         val status = SystemUiStatus(
             connected = true,
             systemUiPid = Process.myPid(),
-            timestampMs = System.currentTimeMillis(),
             statusBarBound = sb?.statusBarBound == true,
             clockHooked = sb?.clockHooked == true,
             darkHooked = sb?.darkHooked == true,
@@ -1013,7 +1201,7 @@ object SystemUiLyricCoordinator {
             notifGridHooked = notifGridHook?.hooked == true && notifGridHook?.attached == true,
             mediaHooked = mediaTracker?.attached == true,
             activeSource = activeSourceLabel,
-            currentTrackTitle = if (isTestMode) (testTrack?.title ?: "") else (mediaTracker?.getCurrentTrack()?.title ?: ""),
+            currentTrackTitle = if (isTestMode) (testTrack?.title ?: "") else activeMetadata?.title.orEmpty(),
             currentMainLine = displayedMain,
             currentSubLine = displayedSub,
             calibrationOffsetMs = 0L,
@@ -1027,16 +1215,20 @@ object SystemUiLyricCoordinator {
         )
         statusExecutor.execute {
             try {
+                if (!immediate && status == lastReportedStatus) return@execute
                 val bundle = Bundle().apply {
-                    putString(IpcContract.KEY_STATUS_JSON, status.toJson())
+                    putString(IpcContract.KEY_STATUS_JSON, status.copy(timestampMs = System.currentTimeMillis()).toJson())
                     if (restartRequest != null) putString(IpcContract.KEY_RESTART_REQUEST, restartRequest)
                 }
+                // A busy executor or a sleep/wake cycle can outlive the observation window.
+                if (restartRequest == null && SystemClock.elapsedRealtime() >= companionWatchUntilMs) return@execute
                 val result = ctx.contentResolver.call(
                     IpcContract.PROVIDER_URI,
                     IpcContract.METHOD_REPORT_STATUS,
                     null,
                     bundle
                 )
+                if (result != null) lastReportedStatus = status
                 // A broadcast alone must never restart SystemUI. Require a one-use app approval.
                 if (restartRequest != null && result?.getBoolean(IpcContract.KEY_RESTART_APPROVED) == true &&
                     Application.getProcessName() == IpcContract.SYSTEMUI_PACKAGE

@@ -20,6 +20,8 @@ data class LyricConfig(
     val showTranslation: Boolean = true,
     val mainTextSizeSp: Float = 11.5f,
     val subTextSizeSp: Float = 9.0f,
+    val mainFontWeight: Int = 700,
+    val subFontWeight: Int = 400,
     val lineGapDp: Float = 1.5f,
     val maxWidthDp: Int = 152,
     val subOpacity: Float = 0.78f,
@@ -50,6 +52,8 @@ data class LyricConfig(
         obj.put("showTranslation", showTranslation)
         obj.put("mainTextSizeSp", mainTextSizeSp.toDouble())
         obj.put("subTextSizeSp", subTextSizeSp.toDouble())
+        obj.put("mainFontWeight", mainFontWeight)
+        obj.put("subFontWeight", subFontWeight)
         obj.put("lineGapDp", lineGapDp.toDouble())
         obj.put("maxWidthDp", maxWidthDp)
         obj.put("subOpacity", subOpacity.toDouble())
@@ -66,6 +70,11 @@ data class LyricConfig(
     }
 
     companion object {
+        const val MIN_FONT_WEIGHT = 300
+        const val MAX_FONT_WEIGHT = 900
+
+        fun normalizeFontWeight(weight: Int): Int = weight.coerceIn(MIN_FONT_WEIGHT, MAX_FONT_WEIGHT)
+
         fun fromJsonObject(obj: JSONObject): LyricConfig = LyricConfig(
             enabled = obj.optBoolean("enabled", true),
             hideClock = obj.optBoolean("hideClock", true),
@@ -82,6 +91,8 @@ data class LyricConfig(
             showTranslation = obj.optBoolean("showTranslation", true),
             mainTextSizeSp = obj.optDouble("mainTextSizeSp", 11.5).toFloat().coerceIn(9.5f, 14.0f),
             subTextSizeSp = obj.optDouble("subTextSizeSp", 9.0).toFloat().coerceIn(7.5f, 12.0f),
+            mainFontWeight = normalizeFontWeight(obj.optInt("mainFontWeight", 700)),
+            subFontWeight = normalizeFontWeight(obj.optInt("subFontWeight", 400)),
             lineGapDp = obj.optDouble("lineGapDp", 1.5).toFloat().coerceIn(0f, 4.0f),
             maxWidthDp = obj.optInt("maxWidthDp", 152).coerceIn(88, 220),
             subOpacity = obj.optDouble("subOpacity", 0.78).toFloat().coerceIn(0.45f, 1.0f),

@@ -10,10 +10,32 @@ import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.Shader
 import android.os.SystemClock
+import android.view.Choreographer
 import android.view.View
 import kotlin.math.PI
 import kotlin.math.roundToInt
 import kotlin.math.sin
+
+/** Both wings share one delayed VSync callback on the UI thread, including after toggling one wing. */
+private object IslandFrameClock : Choreographer.FrameCallback {
+    private val clients = ArrayList<Runnable>(2)
+    private const val INTERVAL_MS = 42L
+
+    fun start(client: Runnable) {
+        if (client in clients) return
+        clients.add(client)
+        if (clients.size == 1) Choreographer.getInstance().postFrameCallbackDelayed(this, INTERVAL_MS)
+    }
+
+    fun stop(client: Runnable) {
+        if (clients.remove(client) && clients.isEmpty()) Choreographer.getInstance().removeFrameCallback(this)
+    }
+
+    override fun doFrame(frameTimeNanos: Long) {
+        for (i in clients.lastIndex downTo 0) clients[i].run()
+        if (clients.isNotEmpty()) Choreographer.getInstance().postFrameCallbackDelayed(this, INTERVAL_MS)
+    }
+}
 
 /**
  * Lightweight zero-XML album cover thumbnail for the Left Super Island lyric capsule.
@@ -51,13 +73,15 @@ class AlbumCoverThumbView(context: Context) : View(context) {
 
     private val frameRunnable = object : Runnable {
         override fun run() {
-            if (!running) return
+            if (!running || !isShown || windowVisibility != VISIBLE || !isAttachedToWindow || !screenInteractive) {
+                updateSpinLoop()
+                return
+            }
             val now = SystemClock.uptimeMillis()
             val dtSec = if (lastFrameMs > 0L) ((now - lastFrameMs).coerceIn(0L, 100L) / 1000f) else 0f
             lastFrameMs = now
             rotationDeg = (rotationDeg + dtSec * 32f) % 360f
             invalidate()
-            postDelayed(this, 33L)
         }
     }
 
@@ -93,19 +117,24 @@ class AlbumCoverThumbView(context: Context) : View(context) {
     }
 
     private fun updateSpinLoop() {
-        val shouldSpin = !squareStyle && playing && screenInteractive && visibility == VISIBLE && isAttachedToWindow
+        val shouldSpin = !squareStyle && playing && screenInteractive && isAttachedToWindow && isShown && windowVisibility == VISIBLE
         if (shouldSpin && !running) {
             running = true
             lastFrameMs = SystemClock.uptimeMillis()
-            postDelayed(frameRunnable, 33L)
+            IslandFrameClock.start(frameRunnable)
         } else if (!shouldSpin && running) {
             running = false
-            removeCallbacks(frameRunnable)
+            IslandFrameClock.stop(frameRunnable)
         }
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
+        updateSpinLoop()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
         updateSpinLoop()
     }
 
@@ -116,7 +145,7 @@ class AlbumCoverThumbView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         running = false
-        removeCallbacks(frameRunnable)
+        IslandFrameClock.stop(frameRunnable)
         super.onDetachedFromWindow()
     }
 
@@ -203,9 +232,11 @@ class AudioWaveView(context: Context) : View(context) {
 
     private val tickRunnable = object : Runnable {
         override fun run() {
-            if (!running) return
+            if (!running || !isShown || windowVisibility != VISIBLE || !isAttachedToWindow || !screenInteractive) {
+                updateAnimLoop()
+                return
+            }
             invalidate()
-            postDelayed(this, 33L)
         }
     }
 
@@ -230,19 +261,24 @@ class AudioWaveView(context: Context) : View(context) {
     }
 
     private fun updateAnimLoop() {
-        val shouldRun = playing && screenInteractive && visibility == VISIBLE && isAttachedToWindow
+        val shouldRun = playing && screenInteractive && isAttachedToWindow && isShown && windowVisibility == VISIBLE
         if (shouldRun && !running) {
             running = true
             startMs = SystemClock.uptimeMillis()
-            postDelayed(tickRunnable, 33L)
+            IslandFrameClock.start(tickRunnable)
         } else if (!shouldRun && running) {
             running = false
-            removeCallbacks(tickRunnable)
+            IslandFrameClock.stop(tickRunnable)
         }
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
+        updateAnimLoop()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
         updateAnimLoop()
     }
 
@@ -253,7 +289,7 @@ class AudioWaveView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         running = false
-        removeCallbacks(tickRunnable)
+        IslandFrameClock.stop(tickRunnable)
         super.onDetachedFromWindow()
     }
 

@@ -51,7 +51,7 @@ class LyricLayerView(context: Context) : LinearLayout(context) {
         subLine.setMotionMode(if (config.animationMode == AnimationMode.WAVE_3D) AnimationMode.WAVE_3D else AnimationMode.NONE)
         mainLine.setStyle(
             textSizeSp = config.mainTextSizeSp,
-            bold = true,
+            fontWeight = config.mainFontWeight,
             opacity = 1f,
             typeface = baseTypeface
         )
@@ -65,7 +65,7 @@ class LyricLayerView(context: Context) : LinearLayout(context) {
 
         subLine.setStyle(
             textSizeSp = config.subTextSizeSp,
-            bold = false,
+            fontWeight = config.subFontWeight,
             opacity = config.subOpacity,
             typeface = baseTypeface
         )

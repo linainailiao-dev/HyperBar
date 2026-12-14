@@ -29,6 +29,8 @@ class ConfigRepository private constructor(private val appContext: Context) {
 
     private val _statusFlow = MutableStateFlow(SystemUiStatus())
     val statusFlow: StateFlow<SystemUiStatus> = _statusFlow.asStateFlow()
+    // MainScreen collects this flow only while its lifecycle is at least STARTED.
+    internal val hasStatusObservers: Boolean get() = _statusFlow.subscriptionCount.value > 0
 
     private val _themeFlow = MutableStateFlow(readThemeFromDisk())
     val themeFlow: StateFlow<AppThemeConfig> = _themeFlow.asStateFlow()

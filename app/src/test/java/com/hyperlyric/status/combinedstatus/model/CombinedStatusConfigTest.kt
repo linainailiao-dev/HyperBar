@@ -38,4 +38,31 @@ class CombinedStatusConfigTest {
         assertEquals(StyleSettings(), reset.active)
         assertEquals(config.active, reset.copy(style = capsule).active)
     }
+
+    @Test fun ios26StyleUsesDedicatedDefaultsAspectAndIndependentReset() {
+        val ios = CombinedStyle.IOS26
+        val config = CombinedStatusConfig(enabled = true, style = ios)
+        assertFalse(config.showTime)
+        assertFalse(config.showSeconds)
+        assertFalse(config.batteryInside)
+        assertEquals(13, config.active.heightDp)
+        assertEquals(20, config.active.lowThreshold)
+        assertEquals(0xFF34C759.toInt(), config.active.chargingColor)
+        assertEquals(0xFFFF3B30.toInt(), config.active.lowColor)
+        assertEquals(0xFFFFCC00.toInt(), config.active.saverColor)
+        assertEquals(100, config.active.iconGap)
+        assertEquals(5.829f, config.aspect, 0.01f)
+
+        val noSim = config.edit(ios) { it.copy(sim = SimMode.NONE, heightDp = 11) }
+        assertEquals(4.062f, noSim.aspect, 0.01f)
+        assertEquals(11, noSim.active.heightDp)
+        assertEquals(19, noSim.copy(style = CombinedStyle.CAPSULE).active.heightDp)
+
+        val tighter = config.edit(ios) { it.copy(iconGap = 75) }
+        assertTrue(tighter.aspect < config.aspect)
+
+        val reset = noSim.reset(ios)
+        assertEquals(StyleSettings.defaultsFor(ios), reset.active)
+        assertEquals(5.829f, reset.aspect, 0.01f)
+    }
 }

@@ -10,6 +10,7 @@ import android.media.session.MediaController
 import android.media.session.MediaSession
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -38,6 +39,8 @@ class SystemMediaTracker(
         fun onSessionSwitched(newPackageName: String)
         fun onTrackChanged(metadata: TrackMetadata)
         fun onPlaybackStateChanged(isPlaying: Boolean, positionMs: Long, speed: Float)
+        fun onPlaybackAnchorAdjusted() {}
+        fun canReadTrackAnchor(): Boolean
         fun onEmbeddedLrcReceived(metadata: TrackMetadata, rawLrc: String)
         fun onCarLyricLineReceived(packageName: String, lyricLine: String)
         fun onArtworkChanged(artwork: Bitmap?, accentColor: Int)
@@ -51,6 +54,12 @@ class SystemMediaTracker(
         val activity: MediaSessionActivity
     )
 
+    // Only lives for the duration of one selection. Don't keep full-size artwork in watchedSessions.
+    private class SessionRead(controller: MediaController) {
+        val state = controller.playbackState
+        val metadata = controller.metadata
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var sessionManager: MediaSessionManager? = null
     private val watchedSessions = LinkedHashMap<MediaSession.Token, WatchedSession>()
@@ -60,14 +69,29 @@ class SystemMediaTracker(
     @Volatile var attached: Boolean = false; private set
     @Volatile var activePackageName: String? = null; private set
 
+    private val carTitles = CarTitleTracker()
+    private var xiaomiLocal: XiaomiMusic.Local? = null
+    private var pendingXiaomiLine = ""
     private var canonicalTitle: String = ""
     private var canonicalArtist: String = ""
     private var canonicalAlbum: String = ""
     private var canonicalDurationMs: Long = 0L
     private var lastRawTitle: String = ""
     private var lastEmbeddedLrc: String = ""
+    // Binder may return different MediaMetadata objects for an identical song. Keep the fields
+    // consumed by our parsers, not a reference to a player's full-size artwork.
+    private data class MetadataSnapshot(
+        val raw: TrackMetadata,
+        val mediaId: String,
+        val lyric: String,
+        val songTitle: String,
+        val displayArtist: String,
+        val description: String,
+        val local: XiaomiMusic.Local?
+    )
+    private var lastMetadata: MetadataSnapshot? = null
     private var lastPlaybackState: PlaybackState? = null
-    private var lastLivePollElapsedMs: Long = 0L
+    private val clock = PlaybackClock()
     private var isPlaying: Boolean = false
     private var lastArtworkSignature: Long = 0L
     private var currentArtwork: Bitmap? = null
@@ -100,73 +124,46 @@ class SystemMediaTracker(
         }
     }
 
-    /**
-     * Refreshes the active controller's latest PlaybackState synchronously (called when an async
-     * lyric fetch returns so we never miss a STATE_PLAYING transition that arrived out of order).
-     */
-    fun refreshPlaybackStateNow(): Boolean {
-        val ctrl = activeController ?: return false
-        try {
-            val fresh = ctrl.playbackState
-            if (fresh != null) {
-                lastPlaybackState = fresh
-                lastLivePollElapsedMs = SystemClock.elapsedRealtime()
-                isPlaying = (fresh.state == PlaybackState.STATE_PLAYING)
-            }
+    /** Only an actual read consumes the poll budget. Callback traffic never postpones it. */
+    private fun readPlaybackAnchor() {
+        val ctrl = activeController ?: return
+        val fresh = try {
+            ctrl.playbackState
         } catch (_: Throwable) {
+            null
+        } finally {
+            // Throttle failing Binder reads as well. A dead controller must not be queried at 30fps.
+            clock.pollFinished(SystemClock.elapsedRealtime())
         }
-        return isPlaying
+        if (fresh != null) dispatchPlaybackIfChanged(fresh)
     }
 
-    /**
-     * Computes live playback position in milliseconds.
-     * Periodically polls activeController.playbackState (every 600ms) so seeks, buffering stalls,
-     * and lazy player updates stay locked to the audio clock.
-     */
-    fun computeCurrentPositionMs(allowLivePoll: Boolean = true): Long {
-        val now = SystemClock.elapsedRealtime()
-        if (allowLivePoll && activeController != null && (now - lastLivePollElapsedMs) >= 600L) {
-            lastLivePollElapsedMs = now
-            try {
-                val fresh = activeController?.playbackState
-                if (fresh != null) {
-                    val old = lastPlaybackState
-                    if (old == null ||
-                        fresh.lastPositionUpdateTime != old.lastPositionUpdateTime ||
-                        fresh.position != old.position ||
-                        fresh.state != old.state ||
-                        fresh.playbackSpeed != old.playbackSpeed
-                    ) {
-                        lastPlaybackState = fresh
-                        isPlaying = (fresh.state == PlaybackState.STATE_PLAYING)
-                    }
-                }
-            } catch (_: Throwable) {
-            }
-        }
+    fun untilLivePollMs(allowLivePoll: Boolean): Long = clock.untilPollMs(
+        SystemClock.elapsedRealtime(), allowLivePoll && isPlaying && activeController != null
+    )
 
+    fun computeCurrentPositionMs(allowLivePoll: Boolean = false): Long {
+        if (allowLivePoll && untilLivePollMs(true) == 0L) readPlaybackAnchor()
+        // The service may stamp its reply during IPC, after the time we checked the deadline.
+        val evalNow = SystemClock.elapsedRealtime()
         val state = lastPlaybackState ?: return 0L
-        val base = state.position
-        if (base == PlaybackState.PLAYBACK_POSITION_UNKNOWN || base < 0L) return 0L
-
-        // Crucial: ONLY extrapolate when STATE_PLAYING AND playbackSpeed > 0f!
-        // During buffering/seeking, many players emit STATE_PLAYING with playbackSpeed == 0f.
-        if (state.state == PlaybackState.STATE_PLAYING &&
-            state.playbackSpeed > 0f &&
-            state.lastPositionUpdateTime > 0L
-        ) {
-            val elapsed = (now - state.lastPositionUpdateTime).coerceAtLeast(0L)
-            val computed = base + (elapsed * state.playbackSpeed).toLong()
-            return if (canonicalDurationMs > 0L) {
-                computed.coerceIn(0L, canonicalDurationMs)
-            } else {
-                computed.coerceAtLeast(0L)
-            }
-        }
-        return base
+        return clock.positionMs(
+            state.position, state.lastPositionUpdateTime, if (isPlaying) state.playbackSpeed else 0f,
+            evalNow, canonicalDurationMs
+        )
     }
 
     fun isCurrentlyPlaying(): Boolean = isPlaying
+
+    /** Zero also covers buffering and unknown position; neither should drive a sweep. */
+    fun positionSpeed(positionMs: Long): Float {
+        val state = lastPlaybackState ?: return 0f
+        if (positionMs == 0L && state.position > 0L) return 0f // quarantined previous anchor
+        if (canonicalDurationMs > 0L && positionMs >= canonicalDurationMs) return 0f
+        return if (isPlaying && state.position >= 0L && state.lastPositionUpdateTime > 0L &&
+            state.playbackSpeed > 0f && state.playbackSpeed.isFinite()
+        ) state.playbackSpeed else 0f
+    }
 
     fun getCurrentArtwork(): Bitmap? = currentArtwork
 
@@ -210,6 +207,8 @@ class SystemMediaTracker(
         val ctrl = activeController ?: return false
         return try {
             ctrl.transportControls.seekTo(positionMs.coerceAtLeast(0L))
+            clock.beginConvergence(SystemClock.elapsedRealtime())
+            if (isPlaying) listener.onPlaybackAnchorAdjusted()
             true
         } catch (_: Throwable) {
             false
@@ -259,23 +258,18 @@ class SystemMediaTracker(
         for (ctrl in list) {
             val token = ctrl.sessionToken
             liveTokens.add(token)
-            val existing = watchedSessions[token]
-            if (existing == null) {
+            if (token !in watchedSessions) {
                 val cb = createPerSessionCallback(token, ctrl)
                 try {
                     ctrl.registerCallback(cb, mainHandler)
                 } catch (_: Throwable) {
                 }
-                val initialPlaying = ctrl.playbackState?.state == PlaybackState.STATE_PLAYING
                 watchedSessions[token] = WatchedSession(
                     token = token,
                     controller = ctrl,
                     callback = cb,
-                    activity = MediaSessionActivity(initialPlaying, signalOrder)
+                    activity = MediaSessionActivity(initiallyPlaying = false)
                 )
-            } else {
-                val playing = ctrl.playbackState?.state == PlaybackState.STATE_PLAYING
-                existing.activity.observe(playing, signalOrder)
             }
         }
 
@@ -292,7 +286,7 @@ class SystemMediaTracker(
             }
         }
 
-        reselectActiveController(preferToken = null)
+        reselectActiveController(preferToken = null, snapshotOrder = signalOrder)
     }
 
     private fun createPerSessionCallback(
@@ -309,16 +303,12 @@ class SystemMediaTracker(
             )
 
             if (activeController?.sessionToken == token) {
-                handlePlaybackState(state)
-                // If current active player just paused/stopped, immediately check if another app is already playing!
-                if (st != PlaybackState.STATE_PLAYING && st != PlaybackState.STATE_BUFFERING) {
+                val previous = lastPlaybackState?.state
+                dispatchPlaybackIfChanged(state, fromCallback = true)
+                // Only an actual transition can change focus. The coordinator owns the bounded
+                // delayed session recheck; repeated PAUSED callbacks must not re-arm it.
+                if (previous != st && st != PlaybackState.STATE_PLAYING && st != PlaybackState.STATE_BUFFERING) {
                     reselectActiveController(preferToken = null)
-                    // Also re-query MediaSessionManager in case a brand-new player took focus without callback
-                    if (!isPlaying) {
-                        mainHandler.postDelayed({
-                            if (!isPlaying) refreshSessions()
-                        }, 350L)
-                    }
                 }
             } else if (enteredPlaying) {
                 reselectActiveController(preferToken = token)
@@ -329,15 +319,25 @@ class SystemMediaTracker(
 
         override fun onMetadataChanged(metadata: MediaMetadata?) {
             if (activeController?.sessionToken == token) {
-                handleMetadata(metadata)
+                dispatchMetadataIfChanged(metadata)
             } else {
                 val st = controller.playbackState?.state
-                val hasTitle = !metadata?.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank()
+                val hasTitle = hasSongTitle(controller, metadata)
                 if (hasTitle && (st == PlaybackState.STATE_PLAYING || st == PlaybackState.STATE_BUFFERING)) {
                     // A late title can make an earlier playback edge eligible without creating a new edge.
                     reselectActiveController(preferToken = null)
                 }
             }
+        }
+
+        override fun onExtrasChanged(extras: Bundle?) {
+            if (activePackageName != XiaomiMusic.PACKAGE || activeController?.sessionToken != token) return
+            val local = XiaomiMusic.readLocal(extras) ?: return
+            val previous = xiaomiLocal
+            if (local.song == previous?.song && (local.lrc.isEmpty() || local.lrc == previous.lrc)) return
+            xiaomiLocal = local
+            // Extras can lead or follow metadata. resolve() verifies the pair in both orders.
+            dispatchMetadataIfChanged(runCatching { controller.metadata }.getOrNull())
         }
 
         override fun onSessionDestroyed() {
@@ -351,10 +351,19 @@ class SystemMediaTracker(
         }
     }
 
-    private fun reselectActiveController(preferToken: MediaSession.Token?) {
+    private fun hasSongTitle(controller: MediaController, metadata: MediaMetadata?): Boolean {
+        if (metadata == null) return false
+        return !metadata.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank() ||
+            (controller.packageName == XiaomiMusic.PACKAGE && !metadata.getString(XiaomiMusic.SONG_TITLE).isNullOrBlank())
+    }
+
+    private fun reselectActiveController(preferToken: MediaSession.Token?, snapshotOrder: Long? = null) {
         if (watchedSessions.isEmpty()) {
+            if (activeController == null && activePackageName == null && !isPlaying && canonicalTitle.isEmpty()) return
             activeController = null
             activePackageName = null
+            xiaomiLocal = null
+            pendingXiaomiLine = ""
             canonicalTitle = ""
             canonicalArtist = ""
             canonicalAlbum = ""
@@ -363,18 +372,27 @@ class SystemMediaTracker(
             lastEmbeddedLrc = ""
             isPlaying = false
             lastPlaybackState = null
+            clock.reset()
+            lastMetadata = null
+            lastArtworkSignature = 0L
+            currentArtwork = null
+            currentAccentColor = DEFAULT_ACCENT_COLOR
             listener.onSessionStopped()
             return
         }
 
+        // One pair of Binder reads per controller. Rank and dispatch the very same snapshot.
+        val reads = HashMap<MediaSession.Token, SessionRead>(watchedSessions.size)
         val candidates = watchedSessions.values.map { session ->
-            val state = session.controller.playbackState?.state
+            val read = SessionRead(session.controller)
+            reads[session.token] = read
+            val state = read.state?.state
+            if (snapshotOrder != null) session.activity.observe(state == PlaybackState.STATE_PLAYING, snapshotOrder)
             MediaSessionCandidate(
                 token = session.token,
                 isPlaying = state == PlaybackState.STATE_PLAYING,
                 isBuffering = state == PlaybackState.STATE_BUFFERING,
-                hasTitle = !session.controller.metadata
-                    ?.getString(MediaMetadata.METADATA_KEY_TITLE).isNullOrBlank(),
+                hasTitle = hasSongTitle(session.controller, read.metadata),
                 lastPlayingOrder = session.activity.lastPlayingOrder
             )
         }
@@ -388,6 +406,10 @@ class SystemMediaTracker(
             val prevPkg = activePackageName
             activeController = chosen
             activePackageName = chosen.packageName
+            xiaomiLocal = if (chosen.packageName == XiaomiMusic.PACKAGE) {
+                runCatching { XiaomiMusic.readLocal(chosen.extras) }.getOrNull()
+            } else null
+            pendingXiaomiLine = ""
             canonicalTitle = ""
             canonicalArtist = ""
             canonicalAlbum = ""
@@ -395,6 +417,8 @@ class SystemMediaTracker(
             lastRawTitle = ""
             lastEmbeddedLrc = ""
             lastPlaybackState = null
+            clock.reset()
+            lastMetadata = null
             isPlaying = false
             lastArtworkSignature = 0L
             currentArtwork = null
@@ -402,51 +426,133 @@ class SystemMediaTracker(
             HookBridge.log("Active MediaSession switched: ${prevPkg ?: "none"} -> ${chosen.packageName}")
             listener.onSessionSwitched(chosen.packageName)
             listener.onArtworkChanged(null, DEFAULT_ACCENT_COLOR)
-            handlePlaybackState(chosen.playbackState)
-            handleMetadata(chosen.metadata)
-        } else {
-            handlePlaybackState(chosen.playbackState)
-            handleMetadata(chosen.metadata)
         }
+        val read = reads[chosenToken] ?: return
+        dispatchPlaybackIfChanged(read.state)
+        dispatchMetadataIfChanged(read.metadata)
     }
 
-    private fun handlePlaybackState(state: PlaybackState?) {
+    private fun dispatchPlaybackIfChanged(state: PlaybackState?, fromCallback: Boolean = false) {
+        val old = lastPlaybackState
+        if (old?.state == state?.state && old?.playbackSpeed == state?.playbackSpeed &&
+            old?.lastPositionUpdateTime == state?.lastPositionUpdateTime && old?.position == state?.position
+        ) {
+            // Queue id can change independently of progress (car lyric disambiguation).
+            lastPlaybackState = state
+            return
+        }
+        handlePlaybackState(state, fromCallback)
+    }
+
+    private fun handlePlaybackState(state: PlaybackState?, fromCallback: Boolean) {
+        val old = lastPlaybackState
+        val wasPlaying = isPlaying
         lastPlaybackState = state
-        lastLivePollElapsedMs = SystemClock.elapsedRealtime()
-        val playing = state?.state == PlaybackState.STATE_PLAYING
-        isPlaying = playing
-        val pos = computeCurrentPositionMs(allowLivePoll = false)
-        val speed = state?.playbackSpeed ?: 0f
-        listener.onPlaybackStateChanged(playing, pos, speed)
+        isPlaying = state?.state == PlaybackState.STATE_PLAYING
+        // MediaSessionService often returns a projected position and a new timestamp at every
+        // read. Keep that anchor without rescheduling the UI if the timeline didn't actually jump.
+        val speedChanged = isPlaying && state?.playbackSpeed != old?.playbackSpeed
+        val driftMs = when {
+            !isPlaying || state == null -> 0L
+            old == null || !wasPlaying || speedChanged -> {
+                clock.beginConvergence(SystemClock.elapsedRealtime())
+                0L
+            }
+            else -> clock.observeProgress(
+                old.position, old.lastPositionUpdateTime, old.playbackSpeed,
+                state.position, state.lastPositionUpdateTime, SystemClock.elapsedRealtime(), fromCallback
+            )
+        }
+        if (isPlaying != wasPlaying || speedChanged || driftMs == null || driftMs >= 33L) {
+            listener.onPlaybackStateChanged(isPlaying, computeCurrentPositionMs(false), state?.playbackSpeed ?: 0f)
+        } else if (fromCallback && driftMs > 1L) {
+            // Sub-frame corrections still matter to an 800ms static wait. Ignore rounding noise.
+            listener.onPlaybackAnchorAdjusted()
+        }
+        dispatchPendingXiaomiLine()
     }
 
-    private fun handleMetadata(metadata: MediaMetadata?) {
+    private fun dispatchPendingXiaomiLine() {
+        if (!isPlaying || pendingXiaomiLine.isEmpty()) return
+        lastRawTitle = pendingXiaomiLine
+        pendingXiaomiLine = ""
+        listener.onCarLyricLineReceived(XiaomiMusic.PACKAGE, lastRawTitle)
+    }
+
+    private fun adoptTrack(song: TrackMetadata) {
+        val trackAdoptedElapsedMs = SystemClock.elapsedRealtime()
+        // Filling in artist/album/duration later on the same song is not a handover.
+        val changedSong = canonicalTitle.isNotEmpty() && (canonicalTitle != song.title ||
+            (canonicalArtist.isNotEmpty() && song.artist.isNotEmpty() && canonicalArtist != song.artist))
+        if (changedSong || canonicalTitle.isEmpty()) {
+            val previousPositionMs = if (changedSong) computeCurrentPositionMs(allowLivePoll = false) else 0L
+            clock.adoptTrack(trackAdoptedElapsedMs, previousPositionMs)
+        }
+        canonicalTitle = song.title
+        canonicalArtist = song.artist
+        canonicalAlbum = song.album
+        canonicalDurationMs = song.durationMs
+        lastRawTitle = song.title
+        lastEmbeddedLrc = ""
+        pendingXiaomiLine = ""
+        // Reconcile before an embedded lyric or LRU hit can render. A paused or hidden bar
+        // defers this read until its first eligible tick. Initial attachment has the session snapshot.
+        if (changedSong && isPlaying && listener.canReadTrackAnchor()) readPlaybackAnchor()
+        listener.onTrackChanged(song)
+    }
+
+    private fun dispatchMetadataIfChanged(metadata: MediaMetadata?) {
         if (metadata == null) return
-        val pkg = activeController?.packageName ?: return
+        val pkg = activePackageName ?: return
+        val miui = pkg == XiaomiMusic.PACKAGE
+        val raw = TrackMetadata(
+            pkg,
+            metadata.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim().orEmpty(),
+            (metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)
+                ?: metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST))?.trim().orEmpty(),
+            metadata.getString(MediaMetadata.METADATA_KEY_ALBUM)?.trim().orEmpty(),
+            metadata.getLong(MediaMetadata.METADATA_KEY_DURATION).coerceAtLeast(0L)
+        )
+        val next = MetadataSnapshot(
+            raw, metadata.getString(MediaMetadata.METADATA_KEY_MEDIA_ID).orEmpty(),
+            metadata.getString(KEY_METADATA_LYRIC)?.trim().orEmpty(),
+            if (miui) metadata.getString(XiaomiMusic.SONG_TITLE).orEmpty().trim() else "",
+            if (miui) metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE).orEmpty().trim() else "",
+            if (miui) metadata.getString(MediaMetadata.METADATA_KEY_DISPLAY_DESCRIPTION)
+                ?.takeIf { it.length <= 120_000 }.orEmpty() else "",
+            xiaomiLocal
+        )
+        if (next != lastMetadata) {
+            lastMetadata = next
+            handleMetadata(next)
+        }
+        // Covers often arrive later than the title; independently gated by artwork signature.
+        extractAndNotifyArtwork(pkg, metadata)
+    }
 
-        val rawTitle = metadata.getString(MediaMetadata.METADATA_KEY_TITLE)?.trim().orEmpty()
-        val rawArtist = (metadata.getString(MediaMetadata.METADATA_KEY_ARTIST)
-            ?: metadata.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
-            ?: "").trim()
-        val rawAlbum = metadata.getString(MediaMetadata.METADATA_KEY_ALBUM)?.trim().orEmpty()
-        val durationMs = metadata.getLong(MediaMetadata.METADATA_KEY_DURATION).coerceAtLeast(0L)
-        val embeddedLrc = metadata.getString(KEY_METADATA_LYRIC)?.trim().orEmpty()
+    private fun handleMetadata(metadata: MetadataSnapshot) {
+        val (pkg, rawTitle, rawArtist, rawAlbum, durationMs) = metadata.raw
+        val xiaomi = if (pkg == XiaomiMusic.PACKAGE) {
+            XiaomiMusic.resolve(metadata.raw, metadata.songTitle, metadata.displayArtist, getCurrentTrack(), metadata.local)
+        } else null
 
-        if (rawTitle.isNotEmpty()) {
+        if (xiaomi != null) {
+            // Stable title wins even when paused or skipping to another track of equal length.
+            if (xiaomi.song != getCurrentTrack()) adoptTrack(xiaomi.song)
+            pendingXiaomiLine = xiaomi.line.takeUnless { it == lastRawTitle }.orEmpty()
+            dispatchPendingXiaomiLine()
+        } else if (rawTitle.isNotEmpty()) {
             val sameArtist = canonicalArtist.isNotEmpty() && rawArtist == canonicalArtist
             val sameAlbum = canonicalAlbum.isEmpty() || rawAlbum.isEmpty() || rawAlbum == canonicalAlbum
             val sameDuration = canonicalDurationMs > 0L && durationMs == canonicalDurationMs
-            val curPosMs = computeCurrentPositionMs(allowLivePoll = false)
-
-            // Only treat a title change as Car Bluetooth Lyrics if ALL strict signals match:
-            // same playing track (identical non-zero duration, same artist, same album) AND past track start (>3.5s)
-            val looksLikeCarLyricUpdate = canonicalTitle.isNotEmpty() &&
-                rawTitle != canonicalTitle &&
-                isPlaying &&
-                sameDuration &&
-                sameArtist &&
-                sameAlbum &&
-                curPosMs > 3500L
+            val looksLikeCarLyricUpdate = carTitles.observe(
+                titleChanged = rawTitle != canonicalTitle,
+                sameSongFields = canonicalTitle.isNotEmpty() && sameDuration && sameArtist && sameAlbum,
+                playing = isPlaying,
+                newMediaId = metadata.mediaId,
+                newQueueId = lastPlaybackState?.activeQueueItemId?.takeIf { it >= 0L },
+                positionMs = computeCurrentPositionMs(allowLivePoll = false)
+            )
 
             val metadataDurationUpdated = canonicalTitle == rawTitle &&
                 canonicalDurationMs == 0L &&
@@ -479,31 +585,21 @@ class SystemMediaTracker(
                 lastEmbeddedLrc = ""
                 getCurrentTrack()?.let { listener.onTrackChanged(it) }
             } else if (rawTitle != canonicalTitle || (!sameDuration && durationMs > 0L) || (!sameArtist && rawArtist.isNotEmpty())) {
-                canonicalTitle = rawTitle
-                canonicalArtist = rawArtist
-                canonicalAlbum = rawAlbum
-                canonicalDurationMs = durationMs
-                lastRawTitle = rawTitle
-                lastEmbeddedLrc = ""
-                listener.onTrackChanged(
-                    TrackMetadata(
-                        packageName = pkg,
-                        title = canonicalTitle,
-                        artist = canonicalArtist,
-                        album = canonicalAlbum,
-                        durationMs = canonicalDurationMs
-                    )
-                )
+                adoptTrack(TrackMetadata(pkg, rawTitle, rawArtist, rawAlbum, durationMs))
             }
         }
 
+        val embeddedLrc = metadata.lyric
+            .ifEmpty { xiaomi?.lrc.orEmpty() }
+            .ifEmpty {
+                // The remote engine may provide a full LRC in DISPLAY_DESCRIPTION while casting.
+                if (xiaomi == null) "" else metadata.description.takeIf { XiaomiMusic.hasTimeTags(it) }.orEmpty()
+            }
         if (embeddedLrc.isNotEmpty() && embeddedLrc != lastEmbeddedLrc) {
+            val track = getCurrentTrack() ?: return // don't consume early LRC before the title arrives
             lastEmbeddedLrc = embeddedLrc
-            val track = getCurrentTrack() ?: TrackMetadata(pkg, rawTitle, rawArtist, rawAlbum, durationMs)
             listener.onEmbeddedLrcReceived(track, embeddedLrc)
         }
-
-        extractAndNotifyArtwork(pkg, metadata)
     }
 
     private fun extractAndNotifyArtwork(pkg: String, metadata: MediaMetadata) {

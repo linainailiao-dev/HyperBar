@@ -73,13 +73,21 @@ data class TimedLyricTrack(
      * Computes exact singing progress at [positionMs] using real word-by-word timings (KRC/YRC)
      * when available, or estimated vocal singing duration (excluding trailing interludes) for plain LRC.
      */
-    fun computeLineProgress(lineIndex: Int, positionMs: Long): LineProgressSample {
-        val line = lines.getOrNull(lineIndex) ?: return LineProgressSample(0f, -1f)
+    fun computeLineProgress(lineIndex: Int, positionMs: Long): LineProgressSample =
+        withLineProgress(lineIndex, positionMs) { ratio, chars -> LineProgressSample(ratio, chars) }
+
+    /** The SystemUI frame path consumes both primitives directly; previews and tests keep the snapshot API. */
+    internal inline fun <T> withLineProgress(
+        lineIndex: Int, positionMs: Long, consume: (ratio: Float, charProgress: Float) -> T
+    ): T {
+        val line = lines.getOrNull(lineIndex) ?: return consume(0f, -1f)
         if (line.words.isNotEmpty() && line.main.isNotEmpty()) {
             val mainLen = line.main.length
             var charCursor = 0f
-            val totalWordChars = line.words.sumOf { it.text.length }.coerceAtLeast(1)
-            for (word in line.words) {
+            var totalWordChars = 0
+            for (i in line.words.indices) totalWordChars += line.words[i].text.length
+            for (i in line.words.indices) {
+                val word = line.words[i]
                 val wDur = word.durationMs.coerceAtLeast(1L)
                 val wEnd = word.startMs + wDur
                 when {
@@ -92,19 +100,19 @@ data class TimedLyricTrack(
                     else -> break
                 }
             }
-            val ratio = (charCursor / totalWordChars.toFloat()).coerceIn(0f, 1f)
+            val ratio = (charCursor / totalWordChars.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
             val mappedCharPos = (ratio * mainLen.toFloat()).coerceIn(0f, mainLen.toFloat())
-            return LineProgressSample(ratio = ratio, charProgress = mappedCharPos)
+            return consume(ratio, mappedCharPos)
         }
 
         // Plain line-level LRC: use singDurationMs (which excludes post-line silence/interludes)
         val elapsed = (positionMs - line.timeMs).coerceAtLeast(0L)
         val ratio = (elapsed.toFloat() / line.singDurationMs.toFloat()).coerceIn(0f, 1f)
-        return LineProgressSample(ratio = ratio, charProgress = -1f)
+        return consume(ratio, -1f)
     }
 
     fun computeKaraokeProgress(lineIndex: Int, positionMs: Long): Float =
-        computeLineProgress(lineIndex, positionMs).ratio
+        withLineProgress(lineIndex, positionMs) { ratio, _ -> ratio }
 
     fun toJson(): String {
         val root = JSONObject()

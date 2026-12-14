@@ -12,7 +12,13 @@ object IpcContract {
 
     // ContentProvider.call methods
     const val METHOD_GET_CONFIG = "get_config"
-    const val METHOD_FETCH_LYRIC = "fetch_lyric"
+    const val METHOD_MATCH_LYRIC = "match_lyric_async"
+    const val METHOD_CANCEL_MATCH = "cancel_lyric_match"
+    const val KEY_RECEIVER = "lyric_receiver"
+    const val KEY_ACCEPTED = "accepted"
+    const val KEY_EXPLICIT_REMATCH = "explicit_rematch"
+    const val MATCH_PREVIEW = 1
+    const val MATCH_COMPLETE = 2
     const val METHOD_REPORT_STATUS = "report_status"
     const val METHOD_GET_STATUS = "get_status"
 

@@ -304,6 +304,26 @@ internal fun LyricSettingsScreen(
                         }
                     )
                     ConfigSliderRow(
+                        label = "主歌词粗细",
+                        valueText = formatFontWeight(config.mainFontWeight),
+                        value = config.mainFontWeight.toFloat(),
+                        valueRange = 300f..900f,
+                        onValueChange = { v ->
+                            val snapped = ((v / 50f).roundToInt() * 50).coerceIn(300, 900)
+                            onUpdate { it.copy(mainFontWeight = snapped) }
+                        }
+                    )
+                    ConfigSliderRow(
+                        label = "翻译粗细",
+                        valueText = formatFontWeight(config.subFontWeight),
+                        value = config.subFontWeight.toFloat(),
+                        valueRange = 300f..900f,
+                        onValueChange = { v ->
+                            val snapped = ((v / 50f).roundToInt() * 50).coerceIn(300, 900)
+                            onUpdate { it.copy(subFontWeight = snapped) }
+                        }
+                    )
+                    ConfigSliderRow(
                         label = "双行间距",
                         valueText = "${"%.1f".format(config.lineGapDp)} dp",
                         value = config.lineGapDp,
@@ -467,4 +487,17 @@ internal fun LyricSettingsScreen(
             item { Spacer(Modifier.height(24.dp)) }
         }
     }
+}
+
+private fun formatFontWeight(weight: Int): String {
+    val label = when {
+        weight <= 350 -> "细体"
+        weight <= 450 -> "常规"
+        weight <= 550 -> "中等"
+        weight <= 650 -> "半粗"
+        weight <= 750 -> "粗体"
+        weight <= 850 -> "特粗"
+        else -> "极粗"
+    }
+    return "$weight · $label"
 }

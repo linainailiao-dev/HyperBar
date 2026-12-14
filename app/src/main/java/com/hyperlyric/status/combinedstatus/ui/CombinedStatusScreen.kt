@@ -67,7 +67,7 @@ internal fun CombinedStatusScreen(config: CombinedStatusConfig, summary: String,
                     }
                 }
                 item(key = "appearance-" + style.id) { Appearance(style, settings, edit) }
-                item(key = "color-" + style.id) { StatusColors(settings, edit) }
+                item(key = "color-" + style.id) { StatusColors(style, settings, edit) }
                 item {
                     SectionCard("显示位置", "关闭后保留原图标") {
                         ConfigSwitchRow("下拉时保持三合一", "通知栏与控制中心", settings.inShade) { value -> edit { it.copy(inShade = value) } }
@@ -103,10 +103,17 @@ private fun Appearance(style: CombinedStyle, c: StyleSettings, update: EditStyle
             if (c.clock) ConfigSwitchRow("显示秒数", "跟随系统 12 / 24 小时制", c.seconds) { v -> update { it.copy(seconds = v) } }
             if (c.clock || c.numbers) ConfigSwitchRow("交换左右位置", if (c.clock) "时间与网络互换" else "电量与网络互换", c.swap) { v -> update { it.copy(swap = v) } }
         }
-        IntSlider("图标高度", c.heightDp, 14..26, " dp") { v -> update { it.copy(heightDp = v) } }
+        IntSlider("图标高度", c.heightDp, if (style == CombinedStyle.IOS26) 10..20 else 14..26, " dp") { v -> update { it.copy(heightDp = v) } }
+        if (style == CombinedStyle.IOS26) {
+            IntSlider("图标间距", c.iconGap, 50..150) { v -> update { it.copy(iconGap = v) } }
+        }
         IntSlider("线条粗细", c.stroke, 70..125) { v -> update { it.copy(stroke = v) } }
         IntSlider("Wi-Fi 大小", c.wifiScale, 80..115) { v -> update { it.copy(wifiScale = v) } }
-        ConfigSwitchRow("电量数字", "关闭后仍以外圈显示剩余电量", c.numbers) { v -> update { it.copy(numbers = v) } }
+        ConfigSwitchRow(
+            "电量数字",
+            if (style == CombinedStyle.IOS26) "关闭后以实心胶囊显示剩余电量" else "关闭后仍以外圈显示剩余电量",
+            c.numbers
+        ) { v -> update { it.copy(numbers = v) } }
         if (c.numbers) {
             IntSlider("数字大小", c.textScale, 80..110) { v -> update { it.copy(textScale = v) } }
         }
@@ -115,10 +122,14 @@ private fun Appearance(style: CombinedStyle, c: StyleSettings, update: EditStyle
 }
 
 @Composable
-private fun StatusColors(c: StyleSettings, update: EditStyle) {
-    val defaults = remember { StyleSettings() }
+private fun StatusColors(style: CombinedStyle, c: StyleSettings, update: EditStyle) {
+    val defaults = remember(style) { StyleSettings.defaultsFor(style) }
     SectionCard("状态颜色", "平时跟随系统") {
-        ConfigSwitchRow("按电池状态变色", "只改变电量外圈、数字和闪电", c.statusColors) { v -> update { it.copy(statusColors = v) } }
+        ConfigSwitchRow(
+            "按电池状态变色",
+            if (style == CombinedStyle.IOS26) "只改变电池胶囊和电极颜色" else "只改变电量外圈、数字和闪电",
+            c.statusColors
+        ) { v -> update { it.copy(statusColors = v) } }
         if (c.statusColors) {
             ColorRow("充电", c.chargingColor, defaults.chargingColor) { v -> update { it.copy(chargingColor = v) } }
             ColorRow("低电量", c.lowColor, defaults.lowColor) { v -> update { it.copy(lowColor = v) } }
@@ -150,8 +161,8 @@ private fun QuickEdit(config: CombinedStatusConfig, sample: StatusSnapshot, cloc
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text("快捷编辑", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
-        TextButton(onClick = { scope.launch { list.animateScrollToItem(if (atStart) styles.lastIndex - 1 else 0) } }) {
-            Text(if (atStart) "月弧  ›" else "‹  圆环")
+        TextButton(onClick = { scope.launch { list.animateScrollToItem(if (atStart) (styles.lastIndex - 1).coerceAtLeast(0) else 0) } }) {
+            Text(if (atStart) styles.last().label + "  ›" else "‹  " + styles.first().label)
         }
     }
     BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -160,15 +171,17 @@ private fun QuickEdit(config: CombinedStatusConfig, sample: StatusSnapshot, cloc
             items(styles.size, key = { styles[it].id }) { index ->
                 val style = styles[index]
                 val selected = style == config.style
+                val cardConfig = config.copy(style = style)
                 Surface(onClick = { select(style) }, modifier = Modifier.width(width),
                     shape = RoundedCornerShape(14.dp),
                     border = if (selected) BorderStroke(2.dp, Color(0xFF3681EC)) else null,
                     color = if (selected) Color(0xFF609CF7) else MaterialTheme.colorScheme.surfaceContainerHighest) {
                     Column(Modifier.padding(start = 6.dp, end = 6.dp, top = 6.dp, bottom = 5.dp),
                         horizontalAlignment = Alignment.CenterHorizontally) {
-                        Box(Modifier.fillMaxWidth().height(64.dp).background(Color(0xFFF2F2F8), RoundedCornerShape(11.dp)),
+                        BoxWithConstraints(Modifier.fillMaxWidth().height(64.dp).background(Color(0xFFF2F2F8), RoundedCornerShape(11.dp)),
                             contentAlignment = Alignment.Center) {
-                            StatusIcon(config.copy(style = style), sample, Color.Black, 52.dp, clock)
+                            val iconHeight = minOf(52.dp, (maxWidth - 16.dp) / cardConfig.aspect)
+                            StatusIcon(cardConfig, sample, Color.Black, iconHeight, clock)
                         }
                         Text(style.label, Modifier.padding(top = 2.dp), style = MaterialTheme.typography.labelLarge,
                             color = if (selected) Color.White else MaterialTheme.colorScheme.onSurface)

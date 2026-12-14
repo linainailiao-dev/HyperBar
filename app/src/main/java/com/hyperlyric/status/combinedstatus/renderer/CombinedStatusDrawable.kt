@@ -4,26 +4,82 @@ import android.graphics.*
 import android.graphics.drawable.Drawable
 import com.hyperlyric.status.combinedstatus.model.CombinedStatusConfig
 import com.hyperlyric.status.combinedstatus.model.CombinedStyle
+import com.hyperlyric.status.combinedstatus.model.Ios26Metrics
+import com.hyperlyric.status.combinedstatus.model.SimMode
 import com.hyperlyric.status.combinedstatus.model.StatusSnapshot
 import kotlin.math.acos
+import kotlin.math.asin
+import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tan
 
 /** Shared by the SystemUI overlay and Compose preview. Coordinates are in a 100-unit design grid. */
 internal class CombinedStatusDrawable : Drawable() {
+    private val defaultTypeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
+    private val iosTypeface = Typeface.create(Typeface.DEFAULT, 800, false)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
-        typeface = Typeface.create("sans-serif-black", Typeface.NORMAL)
+        typeface = defaultTypeface
         textAlign = Paint.Align.CENTER
     }
     private val outline = Path()
     private val level = Path()
     private val measure = PathMeasure()
+    // Plan A (iOS soft-rounded fan): a plump rounded drop tip plus three G1-continuous
+    // rounded annular bands rebuilt only when stroke weight changes.
+    private val wifiBands = Array(4) { Path() }
+    private var wifiWeight = -1f
     private val bolt = Path().apply {
         moveTo(6f, -27f); lineTo(-17f, 7f); lineTo(-3f, 7f)
         lineTo(-7f, 26f); lineTo(17f, -7f); lineTo(3f, -7f); close()
     }
+
+    // iOS 26 prebuilt geometry in 100-unit vertical space (scaled from 96u reference grid).
+    private val iosScale = 100f / 96f
+    private val iosWifiOuterArc = RectF(
+        (64f - 79.2f) * iosScale, (91.5f - 79.2f) * iosScale,
+        (64f + 79.2f) * iosScale, (91.5f + 79.2f) * iosScale
+    )
+    private val iosWifiMidArc = RectF(
+        (64f - 47.6f) * iosScale, (91.5f - 47.6f) * iosScale,
+        (64f + 47.6f) * iosScale, (91.5f + 47.6f) * iosScale
+    )
+    private val iosWifiWedge = Path().apply {
+        val s = iosScale
+        val r = 25.8f * s
+        val cx = 64f * s
+        val cy = 92.17f * s
+        arcTo(cx - r, cy - r, cx + r, cy + r, 229.67f, 80.66f, true)
+        cubicTo(84.3f * s, 75.5f * s, 84.1f * s, 78.6f * s, 80.7f * s, 81.9f * s)
+        lineTo(68.3f * s, 92.8f * s)
+        cubicTo(65.8f * s, 95.0f * s, 62.2f * s, 95.0f * s, 59.7f * s, 92.8f * s)
+        lineTo(47.3f * s, 81.9f * s)
+        cubicTo(43.9f * s, 78.6f * s, 43.7f * s, 75.5f * s, 47.3f * s, 72.5f * s)
+        close()
+    }
+    private val iosBatteryBody = Path().apply {
+        val s = iosScale
+        addRoundRect(0f, 0f, 180f * s, 96f * s, 31f * s, 31f * s, Path.Direction.CW)
+    }
+    private val iosBatteryCap = Path().apply {
+        val s = iosScale
+        val x0 = 186f * s
+        val w = 14f * s
+        val top = 32.5f * s
+        val h = 31f * s
+        moveTo(x0, top)
+        cubicTo(x0 + w * 0.92f, top + 1.4f * s, x0 + w, top + h * 0.25f, x0 + w, 50f)
+        cubicTo(x0 + w, top + h * 0.75f, x0 + w * 0.92f, top + h - 1.4f * s, x0, top + h)
+        close()
+    }
+    private val iosBolt = Path().apply {
+        moveTo(5.4f, -26f); lineTo(-14.2f, 3.5f); lineTo(-1.2f, 3.5f)
+        lineTo(-5.8f, 26f); lineTo(14.2f, -3.5f); lineTo(1.2f, -3.5f); close()
+    }
+    private val iosBarRect = RectF()
     private var options = CombinedStatusConfig()
     private val config get() = options.active
     private var time = ""
@@ -62,7 +118,88 @@ internal class CombinedStatusDrawable : Drawable() {
     private val capsule get() = options.style == CombinedStyle.CAPSULE
     private val rim get() = if (options.style == CombinedStyle.CRESCENT) 8.3f else 11f
 
+    private fun rebuildWifiBands() {
+        val w = weight
+        if (wifiWeight == w) return
+        wifiWeight = w
+        val cy = 25.5f
+        val gap = 13.0f
+        val thick = 8.2f * (0.75f + 0.25f * w)
+        val roundRatio = 0.68f
+        val halfAngleBase = 43f
+
+        // Bar 0: plump rounded teardrop tip (no sharp vertex at the bottom).
+        wifiBands[0].apply {
+            rewind()
+            val halfAngle = 45f
+            val theta = Math.toRadians(halfAngle.toDouble())
+            val rOuter = 12.6f * sqrt(w)
+            val rhoTop = rOuter * 0.34f
+            val rhoBot = rOuter * 0.34f
+            val rO = rOuter - rhoTop
+            val dO = asin((rhoTop / rO).coerceIn(-0.98f, 0.98f).toDouble())
+            val dODeg = Math.toDegrees(dO).toFloat()
+            val aOuterDeg = (halfAngle - dODeg).coerceAtLeast(2f)
+            val aOuterRad = Math.toRadians(aOuterDeg.toDouble())
+            val distO = sqrt((rO * rO - rhoTop * rhoTop).coerceAtLeast(0f))
+            val distB = min(distO * 0.95f, (rhoBot / tan(theta)).toFloat())
+            val actualRhoBot = (distB * tan(theta)).toFloat()
+
+            val cxR = (rO * sin(aOuterRad)).toFloat()
+            val cyR = cy - (rO * cos(aOuterRad)).toFloat()
+            val cyBot = cy - (actualRhoBot / sin(theta)).toFloat()
+
+            arcTo(-rOuter, cy - rOuter, rOuter, cy + rOuter, 270f - aOuterDeg, 2f * aOuterDeg, true)
+            arcTo(cxR - rhoTop, cyR - rhoTop, cxR + rhoTop, cyR + rhoTop, 270f + aOuterDeg, 90f + dODeg, false)
+            arcTo(-actualRhoBot, cyBot - actualRhoBot, actualRhoBot, cyBot + actualRhoBot, halfAngle, 180f - 2f * halfAngle, false)
+            arcTo(-cxR - rhoTop, cyR - rhoTop, -cxR + rhoTop, cyR + rhoTop, 180f - halfAngle, 90f + dODeg, false)
+            close()
+        }
+
+        // Bars 1..3: concentric annular bands with exact circular corner fillets.
+        for (i in 1..3) {
+            val halfAngle = halfAngleBase + (i - 2) * 0.8f
+            val theta = Math.toRadians(halfAngle.toDouble())
+            val rMid = 7.4f + gap * i
+            val rInner = (rMid - thick / 2f).coerceAtLeast(2f)
+            val rOuter = rMid + thick / 2f
+            val halfThick = (rOuter - rInner) / 2f
+            val rho = min(halfThick * 0.999f, (rOuter * sin(theta)).toFloat() * 0.92f) * roundRatio
+
+            val rO = rOuter - rho
+            val rI = rInner + rho
+            val dODeg = Math.toDegrees(asin((rho / rO).coerceIn(-0.999f, 0.999f).toDouble())).toFloat()
+            val dIDeg = Math.toDegrees(asin((rho / rI).coerceIn(-0.999f, 0.999f).toDouble())).toFloat()
+            val aOuterDeg = (halfAngle - dODeg).coerceAtLeast(0.5f)
+            val aInnerDeg = (halfAngle - dIDeg).coerceAtLeast(0.5f)
+            val aOuterRad = Math.toRadians(aOuterDeg.toDouble())
+            val aInnerRad = Math.toRadians(aInnerDeg.toDouble())
+
+            val cxRO = (rO * sin(aOuterRad)).toFloat()
+            val cyRO = cy - (rO * cos(aOuterRad)).toFloat()
+            val cxRI = (rI * sin(aInnerRad)).toFloat()
+            val cyRI = cy - (rI * cos(aInnerRad)).toFloat()
+
+            wifiBands[i].apply {
+                rewind()
+                arcTo(-rOuter, cy - rOuter, rOuter, cy + rOuter, 270f - aOuterDeg, 2f * aOuterDeg, true)
+                arcTo(cxRO - rho, cyRO - rho, cxRO + rho, cyRO + rho, 270f + aOuterDeg, 90f + dODeg, false)
+                arcTo(cxRI - rho, cyRI - rho, cxRI + rho, cyRI + rho, halfAngle, 90f - dIDeg, false)
+                arcTo(-rInner, cy - rInner, rInner, cy + rInner, 270f + aInnerDeg, -2f * aInnerDeg, false)
+                arcTo(-cxRI - rho, cyRI - rho, -cxRI + rho, cyRI + rho, 90f - aInnerDeg, 90f - dIDeg, false)
+                arcTo(-cxRO - rho, cyRO - rho, -cxRO + rho, cyRO + rho, 180f - halfAngle, 90f + dODeg, false)
+                close()
+            }
+        }
+    }
+
     private fun rebuildPath() {
+        if (options.style == CombinedStyle.IOS26) {
+            outline.rewind()
+            level.rewind()
+            return
+        }
+        rebuildWifiBands()
         outline.rewind()
         level.rewind()
         if (options.style == CombinedStyle.CRESCENT) {
@@ -120,6 +257,13 @@ internal class CombinedStatusDrawable : Drawable() {
         try {
             canvas.translate(b.exactCenterX() - designWidth * scale * .5f, b.exactCenterY() - 50f * scale)
             canvas.scale(scale, scale)
+            if (options.style == CombinedStyle.IOS26) {
+                paint.typeface = iosTypeface
+                ios26(canvas)
+                paint.typeface = defaultTypeface
+                return
+            }
+            paint.typeface = defaultTypeface
             pen(batteryColor, rim * weight, .22f)
             canvas.drawPath(outline, paint)
             pen(batteryColor, rim * weight)
@@ -150,10 +294,40 @@ internal class CombinedStatusDrawable : Drawable() {
 
     private fun Canvas.label(value: String, x: Float, y: Float, size: Float, color: Int, limit: Float) {
         pen(color)
+        paint.textAlign = Paint.Align.CENTER
         paint.textSize = size
         val measured = paint.measureText(value)
         if (measured > limit) paint.textSize *= limit / measured
         drawText(value, x, y - (paint.ascent() + paint.descent()) / 2f, paint)
+    }
+
+    private fun Canvas.networkLabel(value: String, x: Float, y: Float, size: Float, color: Int, limit: Float) {
+        if (!value.equals("5GA", ignoreCase = true)) {
+            label(value, x, y, size, color, limit)
+            return
+        }
+        // Render 5GA as full-size "5G" + baseline-aligned small-cap "A" (72% height, tight spacing).
+        pen(color)
+        paint.textAlign = Paint.Align.LEFT
+        paint.textSize = size
+        val wMain = paint.measureText("5G")
+        val gap = size * 0.03f
+        paint.textSize = size * 0.72f
+        val wSub = paint.measureText("A")
+        val total = wMain + gap + wSub
+        val fit = if (total > limit && total > 0f) limit / total else 1f
+        val mainSize = size * fit
+        val subSize = mainSize * 0.72f
+        paint.textSize = mainSize
+        val effMain = paint.measureText("5G")
+        val effGap = mainSize * 0.03f
+        val effTotal = effMain + effGap + wSub * fit
+        val startX = x - effTotal / 2f
+        val baselineY = y - (paint.ascent() + paint.descent()) / 2f
+        drawText("5G", startX, baselineY, paint)
+        paint.textSize = subSize
+        drawText("A", startX + effMain + effGap, baselineY, paint)
+        paint.textAlign = Paint.Align.CENTER
     }
 
     private fun Canvas.percent(x: Float, y: Float, k: Float) {
@@ -167,17 +341,14 @@ internal class CombinedStatusDrawable : Drawable() {
     private fun Canvas.network(x: Float, y: Float, k: Float, angle: Float = 0f) {
         val strength = state.radio.wifi
         if (strength == null) {
-            label(state.radio.network, x, y, 50f * k, tint, 68f * k)
+            networkLabel(state.radio.network, x, y, 50f * k, tint, 68f * k)
             return
         }
         at(x, y, k * config.wifiScale / 100f, angle) {
-            for (i in 0..2) {
-                val r = 43f - i * 13f
-                pen(tint, 8.6f * weight, if (strength >= 4 - i) 1f else .2f)
-                drawArc(-r, 21f - r, r, 21f + r, 218f, 104f, false, paint)
+            for (i in wifiBands.indices) {
+                pen(tint, alpha = if (i < strength) 1f else .2f)
+                drawPath(wifiBands[i], paint)
             }
-            pen(tint, alpha = if (strength > 0) 1f else .2f)
-            drawCircle(0f, 18f, 6.4f, paint)
         }
     }
 
@@ -240,12 +411,153 @@ internal class CombinedStatusDrawable : Drawable() {
     private fun ring(canvas: Canvas) = with(canvas) {
         signal(50f, if (dual) 86f else 91f, if (dual) .92f else 1f, curved = true)
         val y = if (dual) 48f else 51f
-        // Keep the outer Wi-Fi arc inside the ring, even at maximum stroke width.
-        val k = if (state.radio.wifi == null) .82f else min(.94f, 98f / config.wifiScale)
+        // Allow for the fan's outer corners and the ring's inner edge at heavier weights.
+        val k = if (state.radio.wifi == null) .82f else min(.94f, (110f - 16f * weight) / config.wifiScale)
         network(50f, y, k)
     }
 
-    companion object { const val DROP_MS = 300 }
+    private fun isBrightColor(color: Int): Boolean {
+        val luma = 0.299f * Color.red(color) + 0.587f * Color.green(color) + 0.114f * Color.blue(color)
+        return luma > 145f
+    }
+
+    private fun ios26(canvas: Canvas) = with(canvas) {
+        val s = iosScale
+        val darkBg = isBrightColor(tint)
+        val inactiveAlpha = if (darkBg) 0.33f else 0.27f
+        val trackAlpha = if (darkBg) 0.36f else 0.30f
+        val gapScale = config.iconGap / 100f
+        val gap = Ios26Metrics.GAP * gapScale
+        var cursorX = Ios26Metrics.PAD_LEFT * gapScale
+
+        // 1. Signal cluster (143.75u wide when enabled: dual-SIM stacked bars+dots or single-SIM 4 bars).
+        if (config.sim != SimMode.NONE) {
+            val strokeScale = 0.82f + 0.18f * weight
+            val barW = 24f * s * strokeScale
+            val halfBar = barW * 0.5f
+            val primary = rows.first ?: 0
+            val secondary = rows.second
+            if (secondary != null) {
+                val upperBottom = 59f * s
+                val lowerTop = 69f * s
+                val lowerBottom = 94f * s
+                for (i in 0..3) {
+                    val cx = cursorX + (12f + i * 38f) * s
+                    val uh = IOS_DUAL_UPPER_H[i] * s
+                    pen(tint, alpha = if (i < primary) 1f else inactiveAlpha)
+                    iosBarRect.set(cx - halfBar, upperBottom - uh, cx + halfBar, upperBottom)
+                    drawRoundRect(iosBarRect, halfBar, halfBar, paint)
+
+                    pen(tint, alpha = if (i < secondary) 1f else inactiveAlpha)
+                    iosBarRect.set(cx - halfBar, lowerTop, cx + halfBar, lowerBottom)
+                    drawRoundRect(iosBarRect, halfBar, halfBar, paint)
+                }
+            } else {
+                val bottom = 94f * s
+                for (i in 0..3) {
+                    val cx = cursorX + (12f + i * 38f) * s
+                    val h = IOS_SINGLE_H[i] * s
+                    pen(tint, alpha = if (i < primary) 1f else inactiveAlpha)
+                    iosBarRect.set(cx - halfBar, bottom - h, cx + halfBar, bottom)
+                    drawRoundRect(iosBarRect, halfBar, halfBar, paint)
+                }
+            }
+            cursorX += Ios26Metrics.SIGNAL_W + gap
+        }
+
+        // 2. iOS 26 3-tier Wi-Fi (133.33u) or cellular network text (with small-cap A for 5GA).
+        val netW = Ios26Metrics.NET_W
+        val netCx = cursorX + netW * 0.5f
+        val wifiStrength = state.radio.wifi
+        if (wifiStrength != null) {
+            val tier = ((wifiStrength.coerceIn(0, 4) * 3 + 2) / 4).coerceIn(0, 3)
+            val wifiK = config.wifiScale / 100f
+            val strokeScale = 0.78f + 0.22f * weight
+            val saved = save()
+            translate(netCx, 50f)
+            scale(wifiK, wifiK)
+            translate(-netW * 0.5f, -50f)
+            pen(tint, 20.0f * s * strokeScale, if (tier >= 3) 1f else inactiveAlpha)
+            drawArc(iosWifiOuterArc, 227.7f, 84.6f, false, paint)
+            pen(tint, 19.4f * s * strokeScale, if (tier >= 2) 1f else inactiveAlpha)
+            drawArc(iosWifiMidArc, 228.5f, 83.0f, false, paint)
+            pen(tint, alpha = if (tier >= 1) 1f else inactiveAlpha)
+            drawPath(iosWifiWedge, paint)
+            restoreToCount(saved)
+        } else {
+            networkLabel(
+                state.radio.network,
+                netCx,
+                50f,
+                90f * config.textScale / 100f,
+                tint,
+                netW
+            )
+        }
+        cursorX += netW + gap
+
+        // 3. iOS 26 borderless solid-fill continuous-corner battery (187.5u body + 6.25u gap + 14.58u cap).
+        val bodyW = 180f * s
+        val pct = state.battery.coerceIn(0, 100)
+        val fillColor = batteryColor
+        val coloredStatus = config.statusColors && fillColor != tint
+        val trackColor = if (coloredStatus && darkBg) fillColor else tint
+        val effectiveTrackAlpha = if (coloredStatus) (if (darkBg) 0.34f else 0.28f) else trackAlpha
+        val digitColor = if (isBrightColor(fillColor)) 0xFF0B0D14.toInt() else Color.WHITE
+
+        val batSave = save()
+        translate(cursorX, 0f)
+
+        val clipSave = save()
+        clipPath(iosBatteryBody)
+        pen(trackColor, alpha = effectiveTrackAlpha)
+        drawRect(0f, 0f, bodyW, 100f, paint)
+        if (pct > 0) {
+            pen(fillColor)
+            drawRect(0f, 0f, bodyW * pct / 100f, 100f, paint)
+        }
+        restoreToCount(clipSave)
+
+        val showDigits = config.numbers
+        if (showDigits) {
+            val threeDigits = digits.length >= 3
+            val baseSize = 86f * config.textScale / 100f
+            val digitSize = when {
+                threeDigits && charging -> baseSize * 0.72f
+                threeDigits -> baseSize * 0.80f
+                charging -> baseSize * 0.88f
+                else -> baseSize
+            }
+            val textX = if (charging) bodyW * 0.435f else bodyW * 0.5f
+            val textLimit = if (charging) bodyW * 0.58f else bodyW * 0.78f
+            label(digits, textX, 51f, digitSize, digitColor, textLimit)
+            if (charging) {
+                at(bodyW * (if (threeDigits) 0.84f else 0.815f), 50f, if (threeDigits) 0.82f else 0.96f) {
+                    pen(digitColor)
+                    drawPath(iosBolt, paint)
+                }
+            }
+        } else if (charging) {
+            at(bodyW * 0.5f, 50f, 1.18f) {
+                pen(digitColor)
+                drawPath(iosBolt, paint)
+            }
+        }
+
+        if (pct >= 100) {
+            pen(fillColor)
+        } else {
+            pen(tint, alpha = trackAlpha)
+        }
+        drawPath(iosBatteryCap, paint)
+        restoreToCount(batSave)
+    }
+
+    companion object {
+        const val DROP_MS = 300
+        private val IOS_DUAL_UPPER_H = floatArrayOf(30f, 39f, 49f, 59f)
+        private val IOS_SINGLE_H = floatArrayOf(34f, 52f, 72f, 92f)
+    }
 
     override fun setAlpha(alpha: Int) { opacity = alpha; invalidateSelf() }
     override fun setColorFilter(filter: ColorFilter?) { paint.colorFilter = filter; invalidateSelf() }

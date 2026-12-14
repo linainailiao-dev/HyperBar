@@ -24,11 +24,11 @@ import com.hyperlyric.status.common.ui.Md3Switch
 import kotlin.math.roundToInt
 
 internal enum class PreviewScene(val title: String, val sample: StatusSnapshot) {
-    NORMAL("日常", StatusSnapshot(64, radio = RadioState(4, 4))),
-    CHARGING("充电", StatusSnapshot(63, charging = true, radio = RadioState(3, 4, 3))),
-    LOW("低电量", StatusSnapshot(9, radio = RadioState(2, 1, 3))),
-    SAVER("省电", StatusSnapshot(37, saver = true, radio = RadioState(3, 4, 2))),
-    CELL("5G", StatusSnapshot(76, radio = RadioState(null, 3, 2, network = "5G")))
+    NORMAL("日常", StatusSnapshot(62, radio = RadioState(4, 3, 2))),
+    CHARGING("充电", StatusSnapshot(85, charging = true, radio = RadioState(3, 4, 3))),
+    LOW("低电量", StatusSnapshot(14, radio = RadioState(2, 2, 1))),
+    SAVER("省电", StatusSnapshot(38, saver = true, radio = RadioState(3, 4, 2))),
+    CELL("5GA", StatusSnapshot(76, radio = RadioState(null, 3, 2, network = "5GA")))
 }
 
 /** The real-size, large and quick-edit previews share one clock, not three timers. */
@@ -69,7 +69,8 @@ internal fun CombinedStatusTile(config: CombinedStatusConfig, onToggle: (Boolean
         Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Box(Modifier.width(64.dp), contentAlignment = Alignment.Center) {
-                StatusIcon(config, PreviewScene.NORMAL.sample, MaterialTheme.colorScheme.onSecondaryContainer, 28.dp, previewClock(config.showSeconds))
+                val iconHeight = minOf(28.dp, 64.dp / config.aspect)
+                StatusIcon(config, PreviewScene.NORMAL.sample, MaterialTheme.colorScheme.onSecondaryContainer, iconHeight, previewClock(config.showSeconds))
             }
             Column(Modifier.weight(1f)) {
                 Text("状态栏三合一", style = MaterialTheme.typography.titleSmall)
@@ -93,8 +94,9 @@ internal fun StatusPreview(config: CombinedStatusConfig, sample: StatusSnapshot,
             if (config.showTime) Spacer(Modifier.width(1.dp)) else Text("19:41", color = ink, fontSize = 15.sp)
             StatusIcon(config, sample, ink, config.active.heightDp.dp, clock)
         }
-        Box(Modifier.height(94.dp), contentAlignment = Alignment.Center) {
-            StatusIcon(config, sample, ink, (config.active.heightDp * 3.5f).dp, clock)
+        BoxWithConstraints(Modifier.fillMaxWidth().height(94.dp), contentAlignment = Alignment.Center) {
+            val zoomedHeight = minOf((config.active.heightDp * 3.5f).dp, (maxWidth - 8.dp) / config.aspect)
+            StatusIcon(config, sample, ink, zoomedHeight, clock)
         }
         Text("上方为实际大小 · 点击切换深浅背景", color = ink.copy(alpha = .7f), style = MaterialTheme.typography.labelMedium)
     }

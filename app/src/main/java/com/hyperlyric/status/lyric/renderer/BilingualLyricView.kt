@@ -51,6 +51,10 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     private var islandActive: Boolean = false
     private var islandMaxWidthPx: Int = Int.MAX_VALUE
     private var screenInteractive: Boolean = true
+    // The child views initially accept animation frames. Propagate the first hidden state too.
+    private var displayActive = true
+    private var continuousProgress = false
+    var onDisplayChanged: (() -> Unit)? = null
     private var lastGlowShaderW: Int = 0
     private var lastGlowShaderColor: Int = 0
     private var lastGlowShaderStyle: LeftIslandStyle? = null
@@ -60,6 +64,10 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     private var currentLineDurationMs: Long = 4000L
     private var currentTrackLines: List<LyricLine> = emptyList()
     private var currentLineIndex: Int = 0
+    // Preserve a mid-line seed through pre-layout width changes, font updates and mode changes.
+    private var lineProgress = 0f
+    private var lineCharProgress = -1f
+    private var lineIsTimed = false
 
     // Horizontal content row: [AlbumCoverThumbView] | [lyricSlot] | [AudioWaveView]
     private val contentRow = LinearLayout(context).apply {
@@ -156,6 +164,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
 
         updatePillPaints()
         applyConfig(config)
+        syncDisplayState()
     }
 
     fun setBaseTypeface(typeface: Typeface?) {
@@ -163,6 +172,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         this.baseTypeface = typeface
         currentLayer.applyConfig(config, typeface)
         verticalTicker.applyConfig(config, typeface)
+        applyLineProgress()
         requestLayout()
     }
 
@@ -222,10 +232,49 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
 
     fun setScreenInteractive(interactive: Boolean) {
         screenInteractive = interactive
-        currentLayer.setScreenInteractive(interactive)
-        verticalTicker.setScreenInteractive(interactive)
-        coverThumbView.setScreenInteractive(interactive)
-        audioWaveView.setScreenInteractive(interactive)
+        syncDisplayState()
+    }
+
+    fun isDisplaying(): Boolean = screenInteractive && isAttachedToWindow && isShown && windowVisibility == VISIBLE
+
+    fun needsContinuousProgress(): Boolean = config.animationMode != AnimationMode.VERTICAL_INFINITE &&
+        (currentLayer.mainLine.needsContinuousProgress() || currentLayer.subLine.needsContinuousProgress())
+
+    private fun syncDisplayState(attached: Boolean = isAttachedToWindow) {
+        val active = attached && isDisplaying()
+        if (displayActive == active) return
+        displayActive = active
+        currentLayer.setScreenInteractive(active)
+        verticalTicker.setScreenInteractive(active)
+        coverThumbView.setScreenInteractive(active)
+        audioWaveView.setScreenInteractive(active)
+        if (!active && (outgoingLayer != null || activeAnimators.isNotEmpty())) clearOutgoingAndAnimations()
+        onDisplayChanged?.invoke()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        syncDisplayState()
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        syncDisplayState()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        syncDisplayState()
+    }
+
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        super.onLayout(changed, left, top, right, bottom)
+        // Actual text overflow can change after a line swap, translation toggle or island resize.
+        val continuous = needsContinuousProgress()
+        if (continuous != continuousProgress) {
+            continuousProgress = continuous
+            if (displayActive) onDisplayChanged?.invoke()
+        }
     }
 
     private fun effectiveTextTintColor(): Int =
@@ -287,6 +336,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
                     durationMs = currentLineDurationMs,
                     resetScroll = (prevMode != config.animationMode)
                 )
+                applyLineProgress()
             }
         }
 
@@ -316,7 +366,13 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     ) {
         val cleanMain = main.trim()
         val cleanSub = sub.trim()
-        val sameLine = (cleanMain == currentMain && cleanSub == currentSub)
+        val sameLine = cleanMain == currentMain && cleanSub == currentSub &&
+            lineIndex == currentLineIndex && lineIsTimed == isTimed
+        if (!sameLine) {
+            lineIsTimed = isTimed
+            lineProgress = if (isTimed) 0f else 1f
+            lineCharProgress = -1f
+        }
 
         if (config.animationMode == AnimationMode.DRUM_3D) stageContainer.invalidate()
         currentLineIndex = lineIndex
@@ -341,7 +397,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         if (sameLine) return
 
         val hadPrev = currentMain.isNotEmpty() || currentSub.isNotEmpty()
-        val shouldAnimate = animate && hadPrev && config.animationMode != AnimationMode.NONE && visibility == VISIBLE
+        val shouldAnimate = animate && hadPrev && config.animationMode != AnimationMode.NONE && isDisplaying()
 
         clearOutgoingAndAnimations()
 
@@ -359,7 +415,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
             durationMs = currentLineDurationMs,
             resetScroll = true
         )
-        currentLayer.setLineProgress(if (isTimed) 0f else 1f, isTimed = isTimed)
+        applyLineProgress()
 
         if (shouldAnimate) {
             runEnterAndExitAnimations()
@@ -370,17 +426,29 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     }
 
     fun updateLineProgress(progress: Float, isTimed: Boolean, charProgress: Float = -1f) {
-        if (config.animationMode != AnimationMode.VERTICAL_INFINITE) {
-            val effectiveProgress = if (config.karaokeEnabled || isTimed) progress else 1f
-            currentLayer.setLineProgress(effectiveProgress, isTimed, if (isTimed) charProgress else -1f)
-        }
+        lineProgress = progress
+        lineIsTimed = isTimed
+        lineCharProgress = if (isTimed) charProgress else -1f
+        applyLineProgress()
+    }
+
+    private fun applyLineProgress() {
+        if (config.animationMode == AnimationMode.VERTICAL_INFINITE) return
+        val effective = if (config.karaokeEnabled || lineIsTimed) lineProgress else 1f
+        currentLayer.setLineProgress(effective, lineIsTimed, lineCharProgress)
     }
 
     fun clearContent() {
+        if (currentMain.isEmpty() && currentSub.isEmpty() && currentTrackLines.isEmpty() &&
+            outgoingLayer == null && activeAnimators.isEmpty()
+        ) return
         clearOutgoingAndAnimations()
         currentMain = ""
         currentSub = ""
         currentTrackLines = emptyList()
+        lineProgress = 0f
+        lineCharProgress = -1f
+        lineIsTimed = false
         currentLayer.setContent("", "", showTranslation = false, durationMs = 4000L, resetScroll = true)
         verticalTicker.setLines(emptyList(), 0, resetScroll = true)
         requestLayout()
@@ -835,6 +903,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     }
 
     override fun onDetachedFromWindow() {
+        syncDisplayState(attached = false)
         clearOutgoingAndAnimations()
         super.onDetachedFromWindow()
     }

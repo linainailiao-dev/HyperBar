@@ -13,6 +13,66 @@ import org.junit.Test
 class LyricEngineUnitTest {
 
     @Test
+    fun ordinaryParenthesesArePartOfTheYrcWordAndCharClock() {
+        val yrc = "[1000,3000](1000,1000,0)(合)你(2000,1000,0)好(oh)(3000,1000,0)呀"
+        val track = requireNotNull(LrcParser.parseCombined("k", "Title", "Artist", "YRC", null, yrcLrc = yrc))
+        val line = track.lines.single()
+        assertEquals("(合)你好(oh)呀", line.main)
+        assertEquals(listOf("(合)你", "好(oh)", "呀"), line.words.map { it.text })
+        assertEquals(line.main, line.words.joinToString("") { it.text })
+        val middle = track.computeLineProgress(0, 2500L)
+        assertEquals(6.5f, middle.charProgress, 0.001f)
+        assertEquals(0.65f, middle.ratio, 0.001f)
+    }
+
+    @Test
+    fun slowLrcPhraseUsesMostOfTheGapRatherThanTheFastSpeechEstimate() {
+        val text = "请你再多陪我一会"
+        val lrc = "[00:10.00]$text\n[00:15.00]下一句"
+        val track = requireNotNull(LrcParser.parseCombined("k", "Title", "Artist", "LRC", lrc))
+        assertTrue(LrcParser.estimateVocalDurationMs(text) + 1200L < 5000L)
+        assertEquals(14_500L, track.lines.first().singEndTimeMs)
+        assertEquals(2f / 3f, track.computeKaraokeProgress(0, 13_000L), 0.001f)
+    }
+
+    @Test
+    fun wordAlignmentUsesAsymmetricThresholdsForTheSameRecording() {
+        val krc = """
+            [10000,2000]<0,2000,0>清晨的海风
+            [15000,2000]<0,2000,0>温柔的月光
+            [20000,2000]<0,2000,0>远方的灯塔
+        """.trimIndent()
+        val words = requireNotNull(LrcParser.parseKrc("k", "Title", "Artist", krc))
+        for ((delta, shift) in listOf(-180L to 0L, -220L to 0L, 120L to 0L, 121L to 121L,
+            200L to 200L, -221L to -221L, -300L to -300L)) {
+            val official = words.copy(source = "官方 LRC", lines = words.lines.map {
+                it.copy(timeMs = it.timeMs + delta, endTimeMs = it.endTimeMs + delta, words = emptyList())
+            })
+            val aligned = requireNotNull(LyricMatcher.alignWordTrackToReference(words, official))
+            words.lines.zip(aligned.lines).forEach { (old, new) ->
+                assertEquals(old.timeMs + shift, new.timeMs)
+                assertEquals(old.endTimeMs + shift, new.endTimeMs)
+                assertEquals(old.singEndTimeMs + shift, new.singEndTimeMs)
+                assertEquals(old.words.first().startMs + shift, new.words.first().startMs)
+            }
+            assertEquals(shift == 0L, aligned.source.contains("同轴校验"))
+        }
+    }
+
+    @Test
+    fun durationScoreSeparatesSameMasterFromNearlyOneSecondOfExtraIntro() {
+        val fetcher = OnlineLyricFetcher()
+        fun score(diff: Long, bonus: Int = 0) = fetcher.scoreCandidate(
+            "听海", "张惠妹", 240_000L, "听海", "张惠妹", 240_000L + diff, bonus
+        )
+        assertEquals(55, score(100L) - score(950L))
+        assertTrue(score(100L) > score(950L, 25))
+        assertTrue(score(300L) > score(301L))
+        assertTrue(score(800L) > score(801L))
+        assertTrue(score(1500L) > score(1501L))
+    }
+
+    @Test
     fun parseCombined_mergesSeparateLrcAndTlyricWithTolerance() {
         val mainLrc = """
             [00:10.00]夢ならばどれほどよかったでしょう
@@ -348,7 +408,7 @@ class LyricEngineUnitTest {
 
         val aligned = LyricMatcher.alignWordTrackToReference(wordTrack, refTrack)
         assertNotNull(aligned)
-        // Small <=350ms LRC pre-roll must NOT distort KRC's exact vocal start time!
+        // The approximately 180ms pre-roll is inside the negative 220ms tolerance.
         assertEquals(28_900L, aligned!!.lines[0].timeMs)
         assertEquals(28_900L, aligned.lines[0].words[0].startMs)
     }
@@ -456,7 +516,12 @@ class LyricEngineUnitTest {
             candDurMs = 266_000L,
             rankBonus = 16
         )
-        assertTrue("Expected original Jay Chou ($originalScore) >> cover 郑冰冰 ($coverScore)", originalScore >= 180 && coverScore < 35)
+        // The original is 1,000ms away (now +30, not +65), the cover 1,586ms away (+5).
+        // Check the exact scores and identity gap rather than relaxing the cover rejection.
+        assertEquals(176, originalScore)
+        assertEquals(-3, coverScore)
+        assertTrue("Expected original Jay Chou ($originalScore) >> cover 郑冰冰 ($coverScore)",
+            originalScore - coverScore >= 170 && coverScore < 35)
     }
 
 }

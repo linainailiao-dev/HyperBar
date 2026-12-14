@@ -33,6 +33,7 @@ internal class CombinedStatusHook(
     val time: String get() = clock?.text.orEmpty()
     private var monitor: RadioMonitor? = null
     private var installed = false
+    private var screenInteractive = true
     var config = CombinedStatusConfig(); private set
     var radio = RadioState(); private set
     var tint = 0; private set
@@ -64,12 +65,10 @@ internal class CombinedStatusHook(
                 binding.afterMeasure(args[0] as Int, args[1] as Int)
             } catch (error: Throwable) { fail(view, error) }
         }
-        if (installed) clock = CapsuleClock(context) { bindings.keys.forEach { it.invalidate() } }
+        if (installed) clock = CapsuleClock(context) { invalidateVisible() }
         if (installed) monitor = RadioMonitor(context) { next ->
-            if (radio != next) {
-                radio = next
-                bindings.keys.forEach { it.invalidate() }
-            }
+            radio = next
+            invalidateVisible()
         }
     }
 
@@ -90,12 +89,38 @@ internal class CombinedStatusHook(
         return BatteryHost(battery, scene, slots, this).also { bindings[battery] = it }
     }
 
+    fun setScreenInteractive(interactive: Boolean) {
+        if (screenInteractive == interactive) return
+        screenInteractive = interactive
+        syncMonitor()
+        invalidateVisible()
+    }
+
+    private fun syncMonitor() {
+        if (installed && config.enabled && (screenInteractive || config.active.onAod)) {
+            monitor?.start(radio)
+        } else {
+            monitor?.stop()
+        }
+    }
+
+    private fun invalidateVisible() {
+        if (!config.enabled || (!screenInteractive && !config.active.onAod)) return
+        for ((view, host) in bindings) {
+            if ((screenInteractive && view.isShown && view.windowVisibility == View.VISIBLE) ||
+                (config.active.onAod && host.isToAod())
+            ) {
+                view.invalidate()
+            }
+        }
+    }
+
     fun update(next: CombinedStatusConfig) {
         if (next == config) return
         config = next
+        syncMonitor()
         clock?.setActive(next.enabled && next.showTime, next.enabled && next.showSeconds)
         if (!next.enabled || !installed) {
-            monitor?.stop()
             radio = RadioState()
             bindings.keys.toList().forEach { detach(it) }
             rejected.clear()
@@ -103,14 +128,15 @@ internal class CombinedStatusHook(
             return
         }
         if (bindings.isEmpty()) report("等待系统电池视图")
-        monitor?.start()
+        bindings.values.toList().forEach { it.syncPhoneClock() }
+        invalidateVisible()
         seen.keys.toList().forEach { if (it.isAttachedToWindow) it.requestLayout() }
     }
 
     fun onTint(color: Int) {
         if (tint == color) return
         tint = color
-        bindings.keys.forEach { it.invalidate() }
+        invalidateVisible()
     }
 
     fun setSize(view: View, width: Int, height: Int) {

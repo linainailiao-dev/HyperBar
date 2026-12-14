@@ -1,17 +1,13 @@
 package com.hyperlyric.status.combinedstatus.data
 
 import android.annotation.SuppressLint
-import android.content.BroadcastReceiver
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
 import android.net.wifi.WifiManager
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.telephony.*
@@ -25,31 +21,41 @@ internal class RadioMonitor(private val context: Context, private val publish: (
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val subscriptions = context.getSystemService(SubscriptionManager::class.java)
     private val telephony = context.getSystemService(TelephonyManager::class.java)
+    // HyperOS uses this vendor API instead of the standard Android level, especially on 5G.
+    private val miuiLevelMethod = HookBridge.findMethodOrNull(SignalStrength::class.java, "getMiuiLevel")
     private val radios = mutableListOf<Cell>()
     private var running = false
     private var dataId = SubscriptionManager.INVALID_SUBSCRIPTION_ID
     private var wifi: Network? = null
     private var level: Int? = null
 
-    private val networkListener = object : ConnectivityManager.NetworkCallback() {
+    private var lastPublished: RadioState? = null
+    // Registration delivers Wi-Fi, each SIM and the network label independently. Keep the
+    // displayed snapshot until its previously populated channels have reported, not just the
+    // first callback. A disconnected Wi-Fi network may never call back after a new registration.
+    private var restoring = false
+    private val finishRestore = Runnable {
+        restoring = false
+        emit()
+    }
+    private var networkListener: ConnectivityManager.NetworkCallback? = null
+
+    // Use only the Wi-Fi transport callback. A fresh instance fences callbacks queued before stop().
+    private fun wifiCallback() = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, info: NetworkCapabilities) {
-            if (!running) return
+            if (!running || networkListener !== this) return
             wifi = network
             val rssi = (info.transportInfo as? WifiInfo)?.rssi ?: info.signalStrength
-            level = wifiLevel(rssi)
+            val next = wifiLevel(rssi)
+            if (next == level) return
+            level = next
             emit()
         }
+
         override fun onLost(network: Network) {
-            if (network != wifi) return
+            if (!running || networkListener !== this || network != wifi) return
             wifi = null
             level = null
-            emit()
-        }
-    }
-    private val rssiListener = object : BroadcastReceiver() {
-        override fun onReceive(c: Context?, intent: Intent?) {
-            if (wifi == null || intent?.action != WifiManager.RSSI_CHANGED_ACTION) return
-            level = wifiLevel(intent.getIntExtra(WifiManager.EXTRA_NEW_RSSI, Int.MIN_VALUE))
             emit()
         }
     }
@@ -63,7 +69,7 @@ internal class RadioMonitor(private val context: Context, private val publish: (
     }
     private val activeListener = object : TelephonyCallback(), TelephonyCallback.ActiveDataSubscriptionIdListener {
         override fun onActiveDataSubscriptionIdChanged(subId: Int) {
-            if (!running) return
+            if (!running || dataId == subId) return
             dataId = subId
             emit()
         }
@@ -73,22 +79,31 @@ internal class RadioMonitor(private val context: Context, private val publish: (
         TelephonyCallback.SignalStrengthsListener, TelephonyCallback.DisplayInfoListener,
         TelephonyCallback.ServiceStateListener {
         var strength: Int? = null
-        var label = "–"
+        var label: String? = null // null = not reported yet; "–" is an actual result
         var service = true
         val dots get() = if (service) strength else 0
 
         override fun onSignalStrengthsChanged(signal: SignalStrength) {
-            strength = signal.level.coerceIn(0, 4)
+            if (!running || this !in radios) return
+            val miuiLevel = runCatching { miuiLevelMethod?.invoke(signal) as? Int }.getOrNull()
+            // Zero means no signal. Cap five-bar ROMs at our four dots.
+            val next = (miuiLevel?.takeIf { it in 0..5 } ?: signal.level).coerceIn(0, 4)
+            if (next == strength) return
+            strength = next
             emit()
         }
         override fun onServiceStateChanged(state: ServiceState) {
-            service = state.state == ServiceState.STATE_IN_SERVICE
+            if (!running || this !in radios) return
+            val next = state.state == ServiceState.STATE_IN_SERVICE
+            if (service == next) return
+            service = next
             emit()
         }
         override fun onDisplayInfoChanged(info: TelephonyDisplayInfo) {
-            label = when (info.overrideNetworkType) {
-                TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_NSA,
-                TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_ADVANCED -> "5G"
+            if (!running || this !in radios) return
+            val next = when (info.overrideNetworkType) {
+                TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_ADVANCED -> "5GA"
+                TelephonyDisplayInfo.OVERRIDE_NETWORK_TYPE_NR_NSA -> "5G"
                 else -> when (info.networkType) {
                     TelephonyManager.NETWORK_TYPE_NR -> "5G"
                     TelephonyManager.NETWORK_TYPE_LTE -> "4G"
@@ -99,6 +114,8 @@ internal class RadioMonitor(private val context: Context, private val publish: (
                     else -> "3G"
                 }
             }
+            if (next == label) return
+            label = next
             emit()
         }
     }
@@ -108,8 +125,23 @@ internal class RadioMonitor(private val context: Context, private val publish: (
         val first = radios.getOrNull(0)
         val second = radios.getOrNull(1)
         val data = radios.find { it.id == dataId } ?: first
-        publish(RadioState(level, first?.dots, second?.dots, data != null && data === second,
-            data?.takeIf { it.service }?.label ?: "–"))
+        if (restoring) {
+            val previous = lastPublished
+            // A removed SIM, out-of-service (zero dots) and a reported "–" are not pending.
+            if (previous != null && (
+                    (previous.wifi != null && level == null) ||
+                    (previous.first != null && first != null && first.dots == null) ||
+                    (previous.second != null && second != null && second.dots == null) ||
+                    (previous.network != "–" && data?.service == true && data.label == null)
+                )) return
+            restoring = false
+            handler.removeCallbacks(finishRestore)
+        }
+        val next = RadioState(level, first?.dots, second?.dots, data != null && data === second,
+            data?.takeIf { it.service }?.label ?: "–")
+        if (next == lastPublished) return
+        lastPublished = next
+        publish(next)
     }
 
     private fun refreshSubscriptions() {
@@ -135,16 +167,19 @@ internal class RadioMonitor(private val context: Context, private val publish: (
         radios.clear()
     }
 
-    fun start() {
+    fun start(displayed: RadioState) {
         if (running) return
         running = true
+        lastPublished = displayed
+        restoring = displayed != RadioState()
+        if (restoring) handler.postDelayed(finishRestore, 600L)
         runCatching {
-            val request = NetworkRequest.Builder().addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build()
-            connectivity?.registerNetworkCallback(request, networkListener, handler)
-            val filter = IntentFilter(WifiManager.RSSI_CHANGED_ACTION)
-            if (Build.VERSION.SDK_INT >= 33) context.registerReceiver(rssiListener, filter, Context.RECEIVER_NOT_EXPORTED)
-            else @Suppress("DEPRECATION") context.registerReceiver(rssiListener, filter)
+            // Local-only Wi-Fi (car, provisioning, LAN) still has a signal to display.
+            val request = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI).build()
+            val callback = wifiCallback()
+            networkListener = callback
+            connectivity?.registerNetworkCallback(request, callback, handler)
         }.onFailure { HookBridge.logError("CombinedStatus Wi-Fi", it) }
         runCatching { subscriptions?.addOnSubscriptionsChangedListener(context.mainExecutor, simListener) }
         runCatching { telephony?.registerTelephonyCallback(context.mainExecutor, activeListener) }
@@ -154,8 +189,11 @@ internal class RadioMonitor(private val context: Context, private val publish: (
     fun stop() {
         if (!running) return
         running = false
-        runCatching { connectivity?.unregisterNetworkCallback(networkListener) }
-        runCatching { context.unregisterReceiver(rssiListener) }
+        if (restoring) handler.removeCallbacks(finishRestore)
+        restoring = false
+        networkListener?.let { runCatching { connectivity?.unregisterNetworkCallback(it) } }
+        networkListener = null
+        lastPublished = null
         runCatching { subscriptions?.removeOnSubscriptionsChangedListener(simListener) }
         runCatching { telephony?.unregisterTelephonyCallback(activeListener) }
         clearCells()

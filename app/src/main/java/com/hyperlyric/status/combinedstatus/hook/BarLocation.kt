@@ -8,9 +8,9 @@ import com.hyperlyric.status.common.hook.HookBridge
 internal enum class BarLocation { PHONE, SHADE, LOCK, MIRROR }
 
 internal class BarScene private constructor(val location: BarLocation, val header: View? = null) {
-    fun enabled(battery: View, config: CombinedStatusConfig): Boolean {
+    fun enabled(battery: View, config: CombinedStatusConfig, toAod: Boolean): Boolean {
         if (!config.enabled) return false
-        if (HookBridge.getBooleanField(battery, "mToAod")) return config.active.onAod
+        if (toAod) return config.active.onAod
         return when (location) {
             BarLocation.PHONE -> true
             BarLocation.LOCK -> config.active.onLock
