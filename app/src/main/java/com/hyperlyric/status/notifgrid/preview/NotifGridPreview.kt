@@ -36,6 +36,8 @@ import androidx.compose.ui.unit.sp
 import com.hyperlyric.status.common.ui.SectionCard
 import com.hyperlyric.status.notifgrid.model.NotifGridConfig
 import com.hyperlyric.status.notifgrid.model.NotifGridMode
+import com.hyperlyric.status.statusgrid.model.StatusIconGridConfig
+import com.hyperlyric.status.statusgrid.ui.ComposeStatusIconGridPreviewStrip
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -59,7 +61,10 @@ private val SAMPLE_NOTIF_ICONS = listOf(
 @Composable
 internal fun NotifGridPreviewCard(
     grid: NotifGridConfig,
+    statusGrid: StatusIconGridConfig,
+    focusStatusIcons: Boolean,
     sampleCount: Int,
+    statusSampleCount: Int,
     lightMode: Boolean,
     islandShowing: Boolean,
     lyricCoexist: Boolean,
@@ -80,32 +85,41 @@ internal fun NotifGridPreviewCard(
     val pillBorder = if (lightMode) Color(0x220F172A) else Color(0x30FFFFFF)
     val items = SAMPLE_NOTIF_ICONS.take(sampleCount)
 
-    // Estimate width savings
-    val nativeWidthDp = if (sampleCount == 0) 0 else sampleCount * 15 + (sampleCount - 1) * 5
-    val usePill = grid.mode == NotifGridMode.PILL_2X2 || grid.mode == NotifGridMode.SINGLE_BADGE
-    val singleClusterDp = grid.miniIconSizeDp * 2f + grid.cellGapDp + if (usePill) 4.4f else 0f
+    // Estimate width savings for whichever side is currently focused
+    val activeCount = if (focusStatusIcons) statusSampleCount else sampleCount
+    val activeEnabled = if (focusStatusIcons) statusGrid.enabled else grid.enabled
+    val activeMode = if (focusStatusIcons) statusGrid.mode else grid.mode
+    val activeMini = if (focusStatusIcons) statusGrid.miniIconSizeDp else grid.miniIconSizeDp
+    val activeCellGap = if (focusStatusIcons) statusGrid.cellGapDp else grid.cellGapDp
+    val activeGroupGap = if (focusStatusIcons) statusGrid.groupGapDp else grid.groupGapDp
+    val activeMaxGroups = if (focusStatusIcons) statusGrid.maxGroups else grid.maxGroups
+
+    val nativeWidthDp = if (activeCount == 0) 0 else activeCount * 15 + (activeCount - 1) * 5
+    val usePill = activeMode == NotifGridMode.PILL_2X2 || activeMode == NotifGridMode.SINGLE_BADGE
+    val singleClusterDp = activeMini * 2f + activeCellGap + if (usePill) 4.4f else 0f
     val gridWidthDp = when {
-        sampleCount == 0 -> 0
-        !grid.enabled -> nativeWidthDp
-        grid.mode == NotifGridMode.SMART_HYBRID && sampleCount == 1 -> 15
-        grid.mode == NotifGridMode.SINGLE_BADGE -> singleClusterDp.roundToInt()
+        activeCount == 0 -> 0
+        !activeEnabled -> nativeWidthDp
+        activeMode == NotifGridMode.SMART_HYBRID && activeCount == 1 -> 15
+        activeMode == NotifGridMode.SINGLE_BADGE -> singleClusterDp.roundToInt()
         else -> {
-            val shown = min(sampleCount, grid.maxGroups * 4)
+            val shown = min(activeCount, activeMaxGroups * 4)
             val groups = (shown + 3) / 4
-            var w = groups * singleClusterDp + (groups - 1) * grid.groupGapDp
-            if (sampleCount > shown) w += grid.groupGapDp + 19f
+            var w = groups * singleClusterDp + (groups - 1) * activeGroupGap
+            if (activeCount > shown) w += activeGroupGap + 19f
             w.roundToInt()
         }
     }
-    val savedPct = if (nativeWidthDp > 0 && grid.enabled) {
+    val savedPct = if (nativeWidthDp > 0 && activeEnabled) {
         ((1f - gridWidthDp.toFloat() / nativeWidthDp.toFloat()) * 100f).roundToInt().coerceAtLeast(0)
     } else {
         0
     }
 
+    val unitLabel = if (focusStatusIcons) "个状态图标" else "条通知"
     SectionCard(
-        title = "状态栏 2×2 宫格实时预览",
-        badge = if (sampleCount == 0) "0 条通知" else if (grid.enabled) "省 $savedPct% 空间" else "原生平铺"
+        title = if (focusStatusIcons) "右侧系统状态 2×2 实时预览" else "左侧通知 2×2 实时预览",
+        badge = if (activeCount == 0) "0 $unitLabel" else if (activeEnabled) "省 $savedPct% 空间" else "原生平铺"
     ) {
         // Simulated HyperOS 4 Status Bar
         Box(
@@ -220,12 +234,20 @@ internal fun NotifGridPreviewCard(
                 }
             }
 
-            // Right system icons
+            // Right system icons (System Status 2x2 Grid + 5G + Battery)
             Row(
                 modifier = Modifier.align(Alignment.CenterEnd),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
+                ComposeStatusIconGridPreviewStrip(
+                    count = statusSampleCount,
+                    config = statusGrid,
+                    islandShowing = islandShowing,
+                    fgColor = fgColor,
+                    pillBg = pillBg,
+                    pillBorder = pillBorder
+                )
                 Text("5G", color = fgColor, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                 Box(
                     modifier = Modifier
@@ -252,8 +274,9 @@ internal fun NotifGridPreviewCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val unit = if (focusStatusIcons) "个" else "条"
                 Text(
-                    text = "原生 $sampleCount 条约 ${nativeWidthDp}dp",
+                    text = "原生 $activeCount ${unit}约 ${nativeWidthDp}dp",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -286,11 +309,12 @@ internal fun NotifGridPreviewCard(
                 Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(14.dp))
                 Text("1", fontSize = 12.sp)
             }
+            val unit = if (focusStatusIcons) "个" else "条"
             listOf(4, 8, 12).forEach { n ->
                 FilterChip(
-                    selected = sampleCount == n,
+                    selected = activeCount == n,
                     onClick = { onPresetCount(n) },
-                    label = { Text("${n}条", fontSize = 11.sp) }
+                    label = { Text("${n}$unit", fontSize = 11.sp) }
                 )
             }
         }

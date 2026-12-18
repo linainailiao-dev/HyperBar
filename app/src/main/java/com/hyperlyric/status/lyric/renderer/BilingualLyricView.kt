@@ -23,12 +23,14 @@ import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import com.hyperlyric.status.lyric.animation.Lyric3dMotion
+import com.hyperlyric.status.lyric.hook.IslandTransitionPolicy
 import com.hyperlyric.status.lyric.island.AlbumCoverThumbView
 import com.hyperlyric.status.lyric.island.AudioWaveView
 import com.hyperlyric.status.lyric.island.LeftIslandStyle
 import com.hyperlyric.status.lyric.model.AnimationMode
 import com.hyperlyric.status.lyric.model.LyricConfig
 import com.hyperlyric.status.lyric.model.LyricLine
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -58,6 +60,72 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     private var lastGlowShaderW: Int = 0
     private var lastGlowShaderColor: Int = 0
     private var lastGlowShaderStyle: LeftIslandStyle? = null
+
+    private var widthAnimator: ValueAnimator? = null
+    private var animatedWidthPx: Int = -1
+    private var pendingWidthAnimStart: Int = -1
+    private var pendingWidthAnimTarget: Int = -1
+    private var lastWidthAnimTargetPx: Int = -1
+    private var animateNextWidthChange: Boolean = false
+    private var widthAnimGen: Int = 0
+    private val startWidthAnimRunnable = Runnable {
+        val start = pendingWidthAnimStart
+        val target = pendingWidthAnimTarget
+        pendingWidthAnimStart = -1
+        pendingWidthAnimTarget = -1
+        if (start <= 0 || target <= 0 || start == target || !screenInteractive || !isAttachedToWindow || visibility != VISIBLE) {
+            val wasPinned = animatedWidthPx >= 0
+            cancelWidthAnimation()
+            if (wasPinned) {
+                requestLayout()
+                invalidate()
+            }
+            return@Runnable
+        }
+        val gen = ++widthAnimGen
+        widthAnimator?.let { old ->
+            old.removeAllUpdateListeners()
+            old.removeAllListeners()
+            old.cancel()
+        }
+        animatedWidthPx = start
+        lastWidthAnimTargetPx = target
+        val duration = if (target < start) {
+            IslandTransitionPolicy.WIDTH_SHRINK_DURATION_MS
+        } else {
+            IslandTransitionPolicy.WIDTH_EXPAND_DURATION_MS
+        }
+        val anim = ValueAnimator.ofInt(start, target).apply {
+            this.duration = duration
+            interpolator = easeOutQuint
+            addUpdateListener { va ->
+                if (widthAnimGen != gen) return@addUpdateListener
+                val next = va.animatedValue as Int
+                if (next != animatedWidthPx) {
+                    animatedWidthPx = next
+                    requestLayout()
+                    invalidate()
+                }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                private fun finish() {
+                    removeAllUpdateListeners()
+                    removeAllListeners()
+                    if (widthAnimGen != gen) return
+                    widthAnimator = null
+                    animatedWidthPx = -1
+                    lastWidthAnimTargetPx = -1
+                    requestLayout()
+                    invalidate()
+                }
+
+                override fun onAnimationEnd(animation: Animator) = finish()
+                override fun onAnimationCancel(animation: Animator) = finish()
+            })
+        }
+        widthAnimator = anim
+        anim.start()
+    }
 
     private var currentMain: String = ""
     private var currentSub: String = ""
@@ -100,7 +168,24 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         clipToPadding = false
     }
     private val currentLayer = LyricLayerView(context)
-    private var outgoingLayer: LyricLayerView? = null
+    private val outgoing = OutgoingSlot {
+        LyricLayerView(context).also { layer ->
+            layer.visibility = GONE
+            stageContainer.addView(layer, 0,
+                LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL))
+        }
+    }
+    private val outgoingLayer: LyricLayerView? get() = outgoing.current
+    private val blurSteps = arrayOfNulls<RenderEffect>(13)
+
+    private fun blur(radius: Float): RenderEffect? {
+        val step = (radius * 2f / density).roundToInt().coerceIn(0, blurSteps.lastIndex)
+        if (step == 0) return null
+        val r = step * density * 0.5f
+        return blurSteps[step] ?: RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP)
+            .also { blurSteps[step] = it }
+    }
+
     private val activeAnimators = mutableListOf<Animator>()
 
     // Stage for vertical-infinite continuous ticker
@@ -190,10 +275,38 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         }
     }
 
-    fun setIslandConstraint(active: Boolean, maxWidthPx: Int = Int.MAX_VALUE) {
+    fun isAnimatingWidth(): Boolean =
+        widthAnimator?.isRunning == true || pendingWidthAnimTarget > 0 || animatedWidthPx >= 0
+
+    fun cancelWidthAnimation() {
+        val hadState = widthAnimator != null || animatedWidthPx >= 0 ||
+            pendingWidthAnimStart >= 0 || pendingWidthAnimTarget >= 0 ||
+            lastWidthAnimTargetPx >= 0 || animateNextWidthChange
+        if (!hadState) return
+        widthAnimGen++
+        removeCallbacks(startWidthAnimRunnable)
+        widthAnimator?.let { old ->
+            old.removeAllUpdateListeners()
+            old.removeAllListeners()
+            old.cancel()
+        }
+        widthAnimator = null
+        animatedWidthPx = -1
+        lastWidthAnimTargetPx = -1
+        pendingWidthAnimStart = -1
+        pendingWidthAnimTarget = -1
+        animateNextWidthChange = false
+    }
+
+    fun setIslandConstraint(active: Boolean, maxWidthPx: Int = Int.MAX_VALUE, animate: Boolean = false) {
         if (islandActive != active || islandMaxWidthPx != maxWidthPx) {
             islandActive = active
             islandMaxWidthPx = maxWidthPx
+            if (animate && screenInteractive && isAttachedToWindow && visibility == VISIBLE && (animatedWidthPx > 0 || width > 0)) {
+                animateNextWidthChange = true
+            } else {
+                cancelWidthAnimation()
+            }
             currentLayer.mainLine.requestLayout()
             currentLayer.subLine.requestLayout()
             currentLayer.requestLayout()
@@ -248,7 +361,12 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         verticalTicker.setScreenInteractive(active)
         coverThumbView.setScreenInteractive(active)
         audioWaveView.setScreenInteractive(active)
-        if (!active && (outgoingLayer != null || activeAnimators.isNotEmpty())) clearOutgoingAndAnimations()
+        if (!active) {
+            if (outgoingLayer != null || activeAnimators.isNotEmpty()) clearOutgoingAndAnimations()
+            val wasPinned = animatedWidthPx >= 0
+            cancelWidthAnimation()
+            if (wasPinned) requestLayout()
+        }
         onDisplayChanged?.invoke()
     }
 
@@ -286,7 +404,13 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         if (configAppliedOnce && newConfig == config) return
         configAppliedOnce = true
         val prevMode = config.animationMode
+        val prevConfig = config
         if (prevMode != newConfig.animationMode) clearOutgoingAndAnimations()
+        if (!newConfig.enabled || prevMode != newConfig.animationMode ||
+            prevConfig.maxWidthDp != newConfig.maxWidthDp || prevConfig.leftIsland != newConfig.leftIsland
+        ) {
+            cancelWidthAnimation()
+        }
         config = newConfig
 
         val li = config.leftIsland
@@ -440,9 +564,11 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
 
     fun clearContent() {
         if (currentMain.isEmpty() && currentSub.isEmpty() && currentTrackLines.isEmpty() &&
-            outgoingLayer == null && activeAnimators.isEmpty()
+            outgoingLayer == null && activeAnimators.isEmpty() &&
+            widthAnimator == null && animatedWidthPx < 0 && !animateNextWidthChange
         ) return
         clearOutgoingAndAnimations()
+        cancelWidthAnimation()
         currentMain = ""
         currentSub = ""
         currentTrackLines = emptyList()
@@ -466,28 +592,42 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     }
 
     private fun spawnOutgoingSnapshot() {
-        val out = LyricLayerView(context)
+        val out = outgoing.acquire()
         out.copyFrom(currentLayer)
-        stageContainer.addView(
-            out,
-            0,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL)
-        )
-        outgoingLayer = out
+        out.visibility = VISIBLE
+    }
+
+    private fun retireOutgoing(generation: Long = outgoing.generation) {
+        val out = outgoing.release(generation) ?: return
+        out.resetVisualState()
+        out.visibility = GONE
+    }
+
+    private fun startTracked(animator: ValueAnimator, blurTarget: View? = null) {
+        animator.addListener(object : AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: Animator) {
+                blurTarget?.setRenderEffect(null)
+                activeAnimators.remove(animation)
+                animator.removeAllUpdateListeners()
+                animator.removeAllListeners()
+            }
+
+            override fun onAnimationCancel(animation: Animator) {
+                blurTarget?.setRenderEffect(null)
+            }
+        })
+        activeAnimators.add(animator)
+        animator.start()
     }
 
     private fun clearOutgoingAndAnimations() {
-        for (anim in activeAnimators) {
+        while (activeAnimators.isNotEmpty()) {
+            val anim = activeAnimators.removeAt(activeAnimators.lastIndex)
             anim.cancel()
         }
-        activeAnimators.clear()
         drumProgress = 1f
         currentLayer.resetVisualState()
-        outgoingLayer?.let { out ->
-            out.resetVisualState()
-            stageContainer.removeView(out)
-        }
-        outgoingLayer = null
+        retireOutgoing()
     }
 
     private fun drumUnit(): Float {
@@ -559,13 +699,10 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
                     currentLayer.resetVisualState()
                     cleanup.run()
                     if (mode == AnimationMode.DRUM_3D) stageContainer.invalidate()
-                    animation.removeAllListeners()
-                    (animation as ValueAnimator).removeAllUpdateListeners()
                 }
             })
         }
-        activeAnimators.add(swap)
-        swap.start()
+        startTracked(swap)
     }
 
     private fun runEnterAndExitAnimations() {
@@ -573,13 +710,8 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         val out = outgoingLayer
         val incoming = currentLayer
 
-        val cleanupOutgoing = Runnable {
-            out?.let {
-                it.resetVisualState()
-                stageContainer.removeView(it)
-            }
-            if (outgoingLayer === out) outgoingLayer = null
-        }
+        val generation = outgoing.generation
+        val cleanupOutgoing = Runnable { retireOutgoing(generation) }
 
         when (config.animationMode) {
             AnimationMode.DRUM_3D, AnimationMode.FLOAT_3D, AnimationMode.DEPTH_3D,
@@ -619,18 +751,10 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
                         interpolator = easeOutQuint
                         addUpdateListener { va ->
                             val r = va.animatedValue as Float
-                            incoming.setRenderEffect(
-                                if (r > 0.3f) RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP) else null
-                            )
+                            incoming.setRenderEffect(blur(r))
                         }
-                        addListener(object : AnimatorListenerAdapter() {
-                            override fun onAnimationEnd(animation: Animator) {
-                                incoming.setRenderEffect(null)
-                            }
-                        })
                     }
-                    activeAnimators.add(blurIn)
-                    blurIn.start()
+                    startTracked(blurIn, incoming)
                 }
 
                 out?.let { o ->
@@ -641,13 +765,10 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
                             duration = dur
                             addUpdateListener { va ->
                                 val r = va.animatedValue as Float
-                                if (r > 0.3f) {
-                                    o.setRenderEffect(RenderEffect.createBlurEffect(r, r, Shader.TileMode.CLAMP))
-                                }
+                                o.setRenderEffect(if (outgoingLayer === o) blur(r) else null)
                             }
                         }
-                        activeAnimators.add(blurOut)
-                        blurOut.start()
+                        startTracked(blurOut, o)
                     }
                 }
             }
@@ -731,8 +852,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
                         }
                     })
                 }
-                activeAnimators.add(wipeAnim)
-                wipeAnim.start()
+                startTracked(wipeAnim)
 
                 out?.animate()?.alpha(0f)?.setDuration((dur * 0.75f).toLong())
                     ?.setInterpolator(DecelerateInterpolator())
@@ -843,7 +963,45 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
 
         // When SystemUI has not left a readable gap, do not let the capsule draw over icons.
         val displayWidth = desiredW.takeIf { it >= (28 * density).roundToInt() } ?: 0
-        val finalWidthSpec = MeasureSpec.makeMeasureSpec(displayWidth, MeasureSpec.EXACTLY)
+        val physicalCapW = min(debugParentWidthPx, availableSafeWidthPx).coerceAtLeast(0)
+        val threshold = (IslandTransitionPolicy.WIDTH_ANIM_THRESHOLD_DP * density).roundToInt().coerceAtLeast(1)
+        val canAnimateWidth = screenInteractive && isAttachedToWindow && visibility == VISIBLE
+        if (animateNextWidthChange) {
+            animateNextWidthChange = false
+            val startW = if (animatedWidthPx > 0) animatedWidthPx else width
+            val alreadyHeadingThere = animatedWidthPx >= 0 && lastWidthAnimTargetPx >= 0 &&
+                (widthAnimator?.isRunning == true || pendingWidthAnimTarget == lastWidthAnimTargetPx) &&
+                abs(displayWidth - lastWidthAnimTargetPx) < threshold
+            if (alreadyHeadingThere) {
+                // Keep the in-flight animation running without resetting its velocity on 1px jitter.
+            } else if (canAnimateWidth && startW > 0 && displayWidth > 0 && abs(displayWidth - startW) >= threshold) {
+                pendingWidthAnimStart = startW
+                pendingWidthAnimTarget = displayWidth
+                lastWidthAnimTargetPx = displayWidth
+                animatedWidthPx = startW
+                removeCallbacks(startWidthAnimRunnable)
+                post(startWidthAnimRunnable)
+            } else {
+                cancelWidthAnimation()
+            }
+        } else if (animatedWidthPx >= 0) {
+            if (!canAnimateWidth || displayWidth == 0) {
+                cancelWidthAnimation()
+            } else if (lastWidthAnimTargetPx >= 0 && abs(displayWidth - lastWidthAnimTargetPx) >= threshold) {
+                val startW = animatedWidthPx
+                if (abs(displayWidth - startW) >= threshold) {
+                    pendingWidthAnimStart = startW
+                    pendingWidthAnimTarget = displayWidth
+                    lastWidthAnimTargetPx = displayWidth
+                    removeCallbacks(startWidthAnimRunnable)
+                    post(startWidthAnimRunnable)
+                } else {
+                    cancelWidthAnimation()
+                }
+            }
+        }
+        val measuredW = if (animatedWidthPx >= 0) animatedWidthPx.coerceIn(0, physicalCapW) else displayWidth
+        val finalWidthSpec = MeasureSpec.makeMeasureSpec(measuredW, MeasureSpec.EXACTLY)
         super.onMeasure(finalWidthSpec, heightMeasureSpec)
     }
 
@@ -862,8 +1020,14 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
             val radius = (pillRect.height() * 0.5f).coerceAtLeast(10f * density)
 
             if (li.style == LeftIslandStyle.ALBUM_GLOW) {
-                if (lastGlowShaderW != width || lastGlowShaderColor != albumAccentColor || lastGlowShaderStyle != li.style) {
-                    lastGlowShaderW = width
+                val shaderW = if (widthAnimator?.isRunning == true) {
+                    val step = (IslandTransitionPolicy.GLOW_SHADER_QUANTIZE_DP * density).roundToInt().coerceAtLeast(1)
+                    ((width + step / 2) / step * step).coerceAtLeast(1)
+                } else {
+                    width
+                }
+                if (lastGlowShaderW != shaderW || lastGlowShaderColor != albumAccentColor || lastGlowShaderStyle != li.style) {
+                    lastGlowShaderW = shaderW
                     lastGlowShaderColor = albumAccentColor
                     lastGlowShaderStyle = li.style
                     val glowTint = Color.rgb(
@@ -874,7 +1038,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
                     pillFillPaint.shader = RadialGradient(
                         pillRect.left + desiredPillH * 0.65f,
                         pillRect.centerY(),
-                        (width.toFloat() * 0.72f).coerceAtLeast(desiredPillH),
+                        (shaderW.toFloat() * 0.72f).coerceAtLeast(desiredPillH),
                         glowTint,
                         Color.BLACK,
                         Shader.TileMode.CLAMP
@@ -905,6 +1069,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     override fun onDetachedFromWindow() {
         syncDisplayState(attached = false)
         clearOutgoingAndAnimations()
+        cancelWidthAnimation()
         super.onDetachedFromWindow()
     }
 }

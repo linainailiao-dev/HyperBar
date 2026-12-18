@@ -9,8 +9,10 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.LinearLayout
 import com.hyperlyric.status.common.hook.HookBridge
 import com.hyperlyric.status.common.systemui.NativeNotificationMask
+import com.hyperlyric.status.common.systemui.PhoneNotificationArea
 import com.hyperlyric.status.notifgrid.model.NotifGridConfig
 import com.hyperlyric.status.notifgrid.renderer.NotifGridClusterView
 import java.lang.ref.WeakReference
@@ -23,7 +25,7 @@ import kotlin.math.roundToInt
  * - Stage 2 (post-unlock only): hooks ONE tiny 48-insn method NotificationIconContainer.applyIconStates()
  * - Scoped strictly to MiuiPhoneStatusBarView's home status bar NotificationIconContainer
  *   (never touches Lockscreen, AOD, or Control Center notification icon containers)
- * - Mounts NotifGridClusterView inside @id/notification_icon_area (AlphaOptimizedFrameLayout) so it
+ * - Mounts NotifGridClusterView in the same phone notification frame as the native strip so it
  *   inherits HyperOS shade/fullscreen visibility & IslandStretchAnimation natively without fighting Folme.
  */
 class HyperOsNotifGridHook(
@@ -51,6 +53,13 @@ class HyperOsNotifGridHook(
     private var notifAreaRef: WeakReference<ViewGroup>? = null
     private var notifContainerRef: WeakReference<ViewGroup>? = null
     private var gridViewRef: WeakReference<NotifGridClusterView>? = null
+
+    // Reparenting can keep both the bar and the strip alive and transitionAlpha at zero.
+    // Wait until removeView/addView has completed; requestRefresh coalesces both events.
+    private val stripLifecycle = object : View.OnAttachStateChangeListener {
+        override fun onViewDetachedFromWindow(v: View) = requestRefresh()
+        override fun onViewAttachedToWindow(v: View) = requestRefresh()
+    }
 
     private val areaLayoutListener = View.OnLayoutChangeListener { v, left, _, right, _, oldLeft, _, oldRight, _ ->
         if (v === notifAreaRef?.get() && (left != oldLeft || right != oldRight)) recalculateAvailableWidth()
@@ -83,8 +92,20 @@ class HyperOsNotifGridHook(
     /**
      * Installs ONE minimal 48-insn hook after user unlock.
      */
-    fun activateAfterUnlock() {
-        if (hooked) return
+    private val hooks = HookBridge.Hooks()
+
+    /** A failed ROM lookup may be retried without applying settings or refreshing views again. */
+    internal fun retryInstallation() {
+        runOnMain {
+            if (config.enabled && !hooked) hooks.installChecked {
+                activateAfterUnlock()
+                hooked
+            }
+        }
+    }
+
+    private fun activateAfterUnlock() {
+        if (hooked || !config.enabled) return
         val nicCls = HookBridge.findClassOrNull(
             "com.android.systemui.statusbar.phone.NotificationIconContainer",
             classLoader
@@ -114,27 +135,17 @@ class HyperOsNotifGridHook(
         }
     }
 
-    /**
-     * Attaches NotifGridClusterView into MiuiPhoneStatusBarView's @id/notification_icon_area.
-     */
+    /** Attach to the active phone frame, never to an empty sibling or a keyguard container. */
     fun attachToStatusBar(statusBar: ViewGroup) {
         runOnMain {
             try {
+                if (!config.enabled || !statusBar.isAttachedToWindow) return@runOnMain
                 if (statusBarRef?.get() !== statusBar) statusBarRef = WeakReference(statusBar)
-                val notifArea = findViewByName(statusBar, "notification_icon_area") as? ViewGroup
-                if (notifArea == null) {
+                val binding = PhoneNotificationArea.resolve(statusBar)
+                val notifArea = binding?.area
+                val notifContainer = binding?.icons
+                if (notifArea == null || notifContainer == null) {
                     releaseBinding()
-                    return@runOnMain
-                }
-                // The vendor field can still refer to the previous bar during unlock. Never mask
-                // an unrelated lockscreen/AOD container, or the common parent of both layers.
-                val notifContainer = (getObjectFieldOrNull(statusBar, "mNotificationIconAreaInner") as? ViewGroup)
-                    ?.takeIf { it.isInside(notifArea) }
-                    ?: (findViewByName(notifArea, "notificationIcons") as? ViewGroup)?.takeIf { it !== notifArea }
-                    ?: findFirstChildViewGroup(notifArea)
-                if (notifContainer == null) {
-                    releaseBinding()
-                    notifAreaRef = WeakReference(notifArea)
                     return@runOnMain
                 }
                 if (notifArea === notifAreaRef?.get() && notifContainer === notifContainerRef?.get() &&
@@ -171,6 +182,7 @@ class HyperOsNotifGridHook(
                 notifArea.addView(gridView, lp)
 
                 notifArea.addOnLayoutChangeListener(areaLayoutListener)
+                notifContainer.addOnAttachStateChangeListener(stripLifecycle)
 
                 leftContainerRef = leftContainer?.let { WeakReference(it) }
                 notifAreaRef = WeakReference(notifArea)
@@ -180,19 +192,31 @@ class HyperOsNotifGridHook(
 
                 recalculateAvailableWidth()
                 refreshIconsFromContainer()
-                HookBridge.log("Attached NotifGridClusterView inside @id/notification_icon_area")
+                HookBridge.log("Attached NotifGridClusterView to ${notifArea.resources.getResourceEntryName(notifArea.id)}")
             } catch (t: Throwable) {
                 HookBridge.logError("HyperOsNotifGridHook.attachToStatusBar", t)
             }
         }
     }
 
+    fun onBarDetached() {
+        cancelPendingRefreshes()
+        releaseBinding()
+        statusBarRef = null
+    }
+
     private fun releaseBinding() {
         attached = false
         val area = notifAreaRef?.get()
         area?.removeOnLayoutChangeListener(areaLayoutListener)
-        gridViewRef?.get()?.let { grid -> if (grid.parent === area) area?.removeView(grid) }
-        notifContainerRef?.get()?.let { applyNativeMask(it, showingGrid = false) }
+        gridViewRef?.get()?.let { grid ->
+            grid.setIcons(emptyList())
+            (grid.parent as? ViewGroup)?.removeView(grid)
+        }
+        notifContainerRef?.get()?.let {
+            it.removeOnAttachStateChangeListener(stripLifecycle)
+            applyNativeMask(it, showingGrid = false)
+        }
         nativeMask = NativeNotificationMask()
         gridViewRef = null
         notifContainerRef = null
@@ -233,29 +257,46 @@ class HyperOsNotifGridHook(
         if (!config.enabled || !attached) return
         val grid = gridViewRef?.get()
         val container = notifContainerRef?.get()
-        if (grid?.isAttachedToWindow != true || container?.isAttachedToWindow != true) {
-            // A child can be replaced after USER_PRESENT. Do not draw a stale snapshot over
-            // the new icons while the main loop rebinds to the current phone bar.
+        val area = notifAreaRef?.get()
+        if (area == null || grid?.isAttachedToWindow != true || container?.isAttachedToWindow != true ||
+            grid.parent !== area || !container.isInside(area)
+        ) {
+            // A live strip may already be under the other frame. Release the outgoing mask
+            // before the alpha fast path, even if no further applyIconStates() arrives.
             if (grid?.visibility == View.VISIBLE) grid.visibility = View.GONE
+            if (container != null) applyNativeMask(container, showingGrid = false)
             requestRefresh()
             return
         }
-        if (grid.visibility != View.VISIBLE || container.transitionAlpha == 0f) return
-        val area = notifAreaRef?.get() ?: return
-        if (grid.parent === area && container.isInside(area)) applyNativeMask(container, showingGrid = true)
+        if (grid.visibility == View.VISIBLE && container.transitionAlpha != 0f) {
+            applyNativeMask(container, showingGrid = true)
+        }
     }
 
     private fun applyNativeMask(container: ViewGroup, showingGrid: Boolean) {
         val current = container.transitionAlpha
         val target = nativeMask.resolveTransitionAlpha(current, showingGrid)
-        if (current != target) container.transitionAlpha = target
+        if (current != target) {
+            container.transitionAlpha = target
+            val area = notifAreaRef?.get()
+            if (area?.layoutParams?.width == ViewGroup.LayoutParams.WRAP_CONTENT || externalMaxWidthPx != null) {
+                container.requestLayout()
+            }
+        }
     }
 
     fun updateConfig(newConfig: NotifGridConfig) {
         runOnMain {
             val enabling = !config.enabled && newConfig.enabled
             config = newConfig
-            if (!config.enabled) cancelPendingRefreshes()
+            if (!config.enabled) {
+                hooks.clear()
+                hooked = false
+                onBarDetached()
+                updateDebugSummary("已关闭（系统原生平铺）")
+                return@runOnMain
+            }
+            retryInstallation()
             if (enabling && notifContainerRef?.get()?.isAttachedToWindow != true) requestRefresh()
             val gv = gridViewRef?.get()
             gv?.applyConfig(newConfig)
@@ -322,38 +363,47 @@ class HyperOsNotifGridHook(
         }
 
         val iconStates = getObjectFieldOrNull(container, "mIconStates") as? Map<*, *>
-        val collected = ArrayList<NotifGridClusterView.IconItem>(container.childCount)
+        // Compare against the displayed snapshot, not a newly allocated copy on every animation frame.
+        val previous = gv.iconSnapshot
+        var changed: ArrayList<NotifGridClusterView.IconItem>? = null
+        var count = 0
 
         for (i in 0 until container.childCount) {
             val child = container.getChildAt(i) ?: continue
             if (child.visibility == View.GONE) continue
             if (iconStates != null && !iconStates.containsKey(child)) continue
-            if (isIconBlocked(child)) continue
+            val methods = iconMethods.getOrPut(child.javaClass) { IconMethods(child.javaClass) }
+            if (methods.blocked(child)) continue
 
             val iv = child as? ImageView ?: continue
             val drawable = iv.drawable ?: continue
             val filter = iv.colorFilter ?: drawable.colorFilter
             val tintList = iv.imageTintList
             val isMono = filter != null || tintList != null ||
-                getIntMethodOrDefault(child, "getStaticDrawableColor", 0) != 0
-
-            collected.add(
-                NotifGridClusterView.IconItem(
-                    drawable = drawable,
-                    colorFilter = filter,
-                    tintList = tintList,
-                    isMonochrome = isMono
-                )
-            )
+                methods.hasStaticColor(iv)
+            val old = previous.getOrNull(count)
+            if (old != null && old.drawable === drawable && old.colorFilter == filter &&
+                old.tintList == tintList && old.isMonochrome == isMono
+            ) {
+                changed?.add(old)
+            } else {
+                if (changed == null) {
+                    changed = ArrayList(container.childCount)
+                    for (j in 0 until count) changed.add(previous[j])
+                }
+                changed.add(NotifGridClusterView.IconItem(drawable, filter, tintList, isMono))
+            }
+            count++
         }
 
-        if (collected.isEmpty()) {
+        if (count == 0) {
             if (gv.visibility != View.GONE) gv.visibility = View.GONE
             gv.setIcons(emptyList())
             applyNativeMask(container, showingGrid = false)
             updateDebugSummary("已接管 · 当前无通知")
         } else {
-            gv.setIcons(collected)
+            if (changed != null) gv.setIcons(changed)
+            else if (count != previous.size) gv.setIcons(previous.take(count))
             applyNativeMask(container, showingGrid = true)
             if (gv.visibility != View.VISIBLE) gv.visibility = View.VISIBLE
             recalculateAvailableWidth()
@@ -362,15 +412,56 @@ class HyperOsNotifGridHook(
         }
     }
 
+    private var externalMaxWidthPx: Int? = null
+
+    internal fun setExternalMaxWidth(px: Int?) {
+        val normalized = px?.coerceAtLeast(0)
+        if (externalMaxWidthPx == normalized) return
+        externalMaxWidthPx = normalized
+        recalculateAvailableWidth()
+    }
+
     private val areaLoc = IntArray(2)
 
     private fun recalculateAvailableWidth() {
         val notifArea = notifAreaRef?.get() ?: return
         val gv = gridViewRef?.get() ?: return
+        val ext = externalMaxWidthPx
+        if (ext != null) {
+            gv.setMaxAvailableWidthPx(ext)
+            return
+        }
+        // The fullscreen frame is measured beside status icons, not by the left LinearLayout.
+        // Its previous width may be just one cluster. Let the next parent MeasureSpec bound it.
+        if (notifArea.parent !== leftContainerRef?.get()) {
+            gv.setMaxAvailableWidthPx(Int.MAX_VALUE)
+            return
+        }
         val density = notifArea.resources.displayMetrics.density
         val leftTransX = leftContainerRef?.get()?.translationX ?: 0f
 
-        var budgetPx = notifArea.width.takeIf { it > 0 } ?: Int.MAX_VALUE
+        val leftContainer = leftContainerRef?.get() as? ViewGroup
+        var trailingSiblingPx = 0
+        var budgetPx = if (notifArea.layoutParams?.width == ViewGroup.LayoutParams.WRAP_CONTENT &&
+            leftContainer != null && notifArea.parent === leftContainer
+        ) {
+            val notifIndex = leftContainer.indexOfChild(notifArea)
+            var used = leftContainer.paddingLeft + leftContainer.paddingRight
+            for (i in 0 until leftContainer.childCount) {
+                val child = leftContainer.getChildAt(i)
+                if (child === notifArea || child.visibility == View.GONE) continue
+                val clp = child.layoutParams as? ViewGroup.MarginLayoutParams
+                val childSpan = child.measuredWidth.coerceAtLeast(child.width) +
+                    (clp?.marginStart ?: 0) + (clp?.marginEnd ?: 0)
+                used += childSpan
+                if (notifIndex >= 0 && i > notifIndex) trailingSiblingPx += childSpan
+            }
+            val llp = leftContainer.layoutParams as? LinearLayout.LayoutParams
+            val bounded = llp != null && (llp.width > 0 || (llp.width == 0 && llp.weight > 0f)) && leftContainer.width > 0
+            if (bounded) (leftContainer.width - used).coerceAtLeast(0) else Int.MAX_VALUE
+        } else {
+            notifArea.width.takeIf { it > 0 } ?: Int.MAX_VALUE
+        }
 
         if (islandShowing && !islandRect.isEmpty && islandRect.width() > 0) {
             notifArea.getLocationOnScreen(areaLoc)
@@ -378,10 +469,10 @@ class HyperOsNotifGridHook(
             val isRtl = notifArea.layoutDirection == View.LAYOUT_DIRECTION_RTL
             val safetyMarginPx = (4f * density).roundToInt()
             val islandGapPx = if (!isRtl) {
-                islandRect.left - areaStartX - safetyMarginPx
+                islandRect.left - areaStartX - safetyMarginPx - trailingSiblingPx
             } else {
                 val areaEndX = areaStartX + notifArea.width
-                areaEndX - islandRect.right - safetyMarginPx
+                areaEndX - islandRect.right - safetyMarginPx - trailingSiblingPx
             }
             budgetPx = minOf(budgetPx, islandGapPx.coerceAtLeast(0))
         }
@@ -397,24 +488,19 @@ class HyperOsNotifGridHook(
         }
     }
 
-    private fun isIconBlocked(view: View): Boolean = try {
-        (HookBridge.callMethod(view, "isIconBlocked") as? Boolean) ?: false
-    } catch (_: Throwable) {
-        false
-    }
+    private val iconMethods = HashMap<Class<*>, IconMethods>()
 
-    private fun getIntMethodOrDefault(obj: Any, methodName: String, default: Int): Int = try {
-        (HookBridge.callMethod(obj, methodName) as? Int) ?: default
-    } catch (_: Throwable) {
-        default
-    }
+    private class IconMethods(type: Class<*>) {
+        private val blocked = HookBridge.findMethodOrNull(type, "isIconBlocked")
+        private val staticColor = HookBridge.findMethodOrNull(type, "getStaticDrawableColor")
 
-    private fun findFirstChildViewGroup(parent: ViewGroup): ViewGroup? {
-        for (i in 0 until parent.childCount) {
-            val c = parent.getChildAt(i)
-            if (c is ViewGroup && c.tag != NOTIF_GRID_VIEW_TAG) return c
-        }
-        return null
+        fun blocked(view: View): Boolean = try {
+            blocked?.invoke(view) == true
+        } catch (_: Throwable) { false }
+
+        fun hasStaticColor(view: View): Boolean = try {
+            (staticColor?.invoke(view) as? Int ?: 0) != 0
+        } catch (_: Throwable) { false }
     }
 
     private fun findViewByName(root: View, idName: String): View? {
@@ -426,6 +512,6 @@ class HyperOsNotifGridHook(
         HookBridge.getObjectFieldOrNull(obj, fieldName)
 
     companion object {
-        private const val NOTIF_GRID_VIEW_TAG = "hyper_status_notif_2x2_grid_view"
+        internal const val NOTIF_GRID_VIEW_TAG = "hyper_status_notif_2x2_grid_view"
     }
 }

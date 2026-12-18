@@ -19,30 +19,50 @@ class NotificationLyricHook(
     @Volatile var hooked: Boolean = false; private set
     @Volatile private var lastLyricSenderPkg: String? = null
 
+    private val hooks = HookBridge.Hooks()
+    @Volatile private var active = false
+
+    fun stop() {
+        active = false
+        hooks.clear()
+        hooked = false
+        lastLyricSenderPkg = null
+    }
+
     fun install() {
+        if (active) return
+        hooked = hooks.installChecked(::installCallbacks)
+        active = hooked
+    }
+
+    private fun installCallbacks(): Boolean {
         val cls = HookBridge.findClassOrNull(
             "com.android.systemui.statusbar.notification.MiuiNotificationListener",
             classLoader
-        ) ?: return
+        ) ?: return false
 
-        try {
+        return try {
             val ok1 = HookBridge.hookAfter(
                 cls,
                 "onNotificationPosted",
                 StatusBarNotification::class.java,
                 NotificationListenerService.RankingMap::class.java
             ) { _, args ->
+                if (!active) return@hookAfter
                 val sbn = args.getOrNull(0) as? StatusBarNotification ?: return@hookAfter
                 handleNotificationPosted(sbn)
             }
 
-            val ok2 = HookBridge.hookAfter(
+            // Removal alone cannot provide lyrics. Do not retain an orphan listener on failure.
+            if (!ok1) return false
+            HookBridge.hookAfter(
                 cls,
                 "onNotificationRemoved",
                 StatusBarNotification::class.java,
                 NotificationListenerService.RankingMap::class.java,
                 Int::class.javaPrimitiveType!!
             ) { _, args ->
+                if (!active) return@hookAfter
                 val sbn = args.getOrNull(0) as? StatusBarNotification ?: return@hookAfter
                 if (sbn.packageName == lastLyricSenderPkg) {
                     val notif = sbn.notification
@@ -53,12 +73,11 @@ class NotificationLyricHook(
                 }
             }
 
-            if (ok1 || ok2) {
-                hooked = true
-                HookBridge.log("Stage 2 hooked MiuiNotificationListener for notification lyrics")
-            }
+            HookBridge.log("Stage 2 hooked MiuiNotificationListener for notification lyrics")
+            true
         } catch (t: Throwable) {
             HookBridge.logError("NotificationLyricHook.install", t)
+            false
         }
     }
 

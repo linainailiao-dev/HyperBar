@@ -16,30 +16,16 @@ import org.junit.Test
 
 class SystemUiLyricCoordinatorTest {
     private val coordinator = SystemUiLyricCoordinator
-    private val savedFields = linkedMapOf<String, Any?>()
 
     @Before
     fun prepareCoordinator() {
-        listOf(
-            "activeTimedTrack", "activeTrackKey", "currentTimedLineIndex", "activeMetadata",
-            "playbackActive", "sessionActive", "tickerRunning", "tickQueued", "requestAutomaticLookup",
-            "inFlightTrackKey", "exhaustedTrackKey", "pendingRetryRunnable", "recheckTrackMetadata",
-            "liveFallbackMain", "liveFallbackSub", "liveFallbackSource",
-            "liveFallbackPackage", "liveFallbackTimeMs", "config",
-            "isTestMode", "externalMain", "activeSourceLabel", "displayedMain", "displayedSub"
-        ).forEach { name -> savedFields[name] = field(name).get(coordinator) }
-        set("isTestMode", false)
-        set("playbackActive", false)
-        set("activeMetadata", null)
-        set("externalMain", "")
-        set("config", LyricConfig(lyricOffsetMs = 1000))
-        epochs().invalidate()
+        coordinator.resetForTest()
+        coordinator.config = LyricConfig(lyricOffsetMs = 1000)
     }
 
     @After
     fun restoreCoordinator() {
-        savedFields.forEach { (name, value) -> set(name, value) }
-        epochs().invalidate()
+        coordinator.resetForTest()
     }
 
     // Intercept the automatic request *before* the Android Context / IPC boundary. A missing
@@ -129,7 +115,7 @@ class SystemUiLyricCoordinatorTest {
         invoke("applyEmbeddedTimedTrack", embedded.trackKey, embedded)
 
         assertTrue(epochs().isCurrent(request))
-        assertEquals(embedded.trackKey, field("inFlightTrackKey").get(coordinator))
+        assertEquals(embedded.trackKey, read("inFlightTrackKey"))
         assertSame(embedded, field("activeTimedTrack").get(coordinator))
     }
 
@@ -145,13 +131,13 @@ class SystemUiLyricCoordinatorTest {
         invoke("applyEmbeddedTimedTrack", trackKey, embedded)
 
         assertTrue(epochs().isCurrent(rematchEpoch))
-        assertEquals(trackKey, field("inFlightTrackKey").get(coordinator))
+        assertEquals(trackKey, read("inFlightTrackKey"))
         assertSame(embedded, field("activeTimedTrack").get(coordinator))
 
         invoke("handleLyricLookupSuccess", rematchEpoch, trackKey, true, rematched)
 
         assertEquals(rematched.copy(userRematched = true), field("activeTimedTrack").get(coordinator))
-        assertEquals("", field("inFlightTrackKey").get(coordinator))
+        assertEquals("", read("inFlightTrackKey"))
     }
 
     @Test
@@ -193,7 +179,7 @@ class SystemUiLyricCoordinatorTest {
     fun trackDurationResolutionPreservesTrackUntilExactDurationMatchesAndHandlesZeroDuration() {
         val initial = TrackMetadata("PKG.Music", "Song", "Artist", durationMs = 0L)
         val loaded = timedTrack("online", initial.stableKey)
-        set("activeTrackKey", initial.stableKey)
+        invoke("handleTrackChanged", initial)
         set("activeTimedTrack", loaded)
         set("activeSourceLabel", loaded.source)
 
@@ -204,10 +190,12 @@ class SystemUiLyricCoordinatorTest {
         assertSame(loaded, field("activeTimedTrack").get(coordinator))
         assertEquals(loaded.source, field("activeSourceLabel").get(coordinator))
 
-        val anotherZeroDur = TrackMetadata("PKG.Music", "Song", "Artist", durationMs = 0L)
-        set("activeTrackKey", anotherZeroDur.stableKey)
-        set("activeTimedTrack", loaded)
-        invoke("handleTrackChanged", anotherZeroDur)
+        // The same player can momentarily omit a known duration on an artwork update.
+        invoke("handleTrackChanged", initial)
+        assertSame(loaded, field("activeTimedTrack").get(coordinator))
+        assertEquals(resolved.stableKey, field("activeTrackKey").get(coordinator))
+
+        invoke("handleTrackChanged", initial.copy(title = "another song"))
         assertNull(field("activeTimedTrack").get(coordinator))
         assertEquals("暂无歌词", field("activeSourceLabel").get(coordinator))
     }
@@ -300,12 +288,12 @@ class SystemUiLyricCoordinatorTest {
         set("activeTimedTrack", embedded)
         val epoch = epochs().begin()
         invoke("handleLyricLookupFailure", meta, epoch, meta.stableKey, false, 0)
-        val retry = field("pendingRetryRunnable").get(coordinator)
+        val retry = read("pendingRetryRunnable")
         assertTrue(retry is Runnable)
         invoke("applyEmbeddedTimedTrack", meta.stableKey, embedded)
-        assertSame(retry, field("pendingRetryRunnable").get(coordinator))
+        assertSame(retry, read("pendingRetryRunnable"))
         invoke("handleTrackChanged", meta.copy(title = "Next"))
-        assertNull(field("pendingRetryRunnable").get(coordinator))
+        assertNull(read("pendingRetryRunnable"))
     }
 
     @Test
@@ -324,18 +312,47 @@ class SystemUiLyricCoordinatorTest {
         assertNull(field("activeTimedTrack").get(coordinator))
     }
 
-    private fun epochs(): LyricRequestEpoch = field("lyricRequestEpoch").get(coordinator) as LyricRequestEpoch
+    private fun epochs(): LyricRequestEpoch = coordinator.lookup.epoch
 
-    private fun field(name: String) = coordinator.javaClass.getDeclaredField(name).apply { isAccessible = true }
+    private fun field(name: String): java.lang.reflect.Field = when (name) {
+        "inFlightTrackKey", "exhaustedTrackKey", "pendingRetryRunnable", "requestAutomaticLookup" ->
+            coordinator.lookup.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        else -> coordinator.javaClass.getDeclaredField(name).apply { isAccessible = true }
+    }
 
+    private fun read(name: String): Any? = when (name) {
+        "inFlightTrackKey", "exhaustedTrackKey", "pendingRetryRunnable", "requestAutomaticLookup" ->
+            field(name).get(coordinator.lookup)
+        else -> field(name).get(coordinator)
+    }
+
+    @Suppress("UNCHECKED_CAST")
     private fun set(name: String, value: Any?) {
-        field(name).set(coordinator, value)
+        when (name) {
+            "inFlightTrackKey" -> coordinator.lookup.inFlightTrackKey = value as String
+            "exhaustedTrackKey" -> coordinator.lookup.exhaustedTrackKey = value as String
+            "pendingRetryRunnable" -> coordinator.lookup.pendingRetryRunnable = value as Runnable?
+            "requestAutomaticLookup" -> coordinator.lookup.requestAutomaticLookup = value as (TrackMetadata) -> Unit
+            else -> field(name).set(coordinator, value)
+        }
     }
 
     private fun invoke(name: String, vararg args: Any) {
-        val method = coordinator.javaClass.declaredMethods.single { it.name == name }
-        method.isAccessible = true
-        method.invoke(coordinator, *args)
+        when (name) {
+            "handleTrackChanged" -> coordinator.handleTrackChanged(args[0] as TrackMetadata)
+            "handlePlaybackStateChanged" -> coordinator.handlePlaybackStateChanged(args[0] as Boolean)
+            "ensurePlayingLookup" -> coordinator.ensurePlayingLookup()
+            "handleSessionSwitched" -> coordinator.handleSessionSwitched(args[0] as String)
+            "onLiveFallbackLyric" -> coordinator.onLiveFallbackLyric(args[0] as String, args[1] as String, args[2] as Boolean)
+            "applyEmbeddedTimedTrack" -> coordinator.applyEmbeddedTimedTrack(args[0] as String, args[1] as TimedLyricTrack)
+            "handleLyricLookupSuccess" -> coordinator.lookup.handleSuccess(
+                args[0] as Long, args[1] as String, args[2] as Boolean, args[3] as TimedLyricTrack
+            )
+            "handleLyricLookupFailure" -> coordinator.lookup.handleFailure(
+                args[0] as TrackMetadata, args[1] as Long, args[2] as String, args[3] as Boolean, args[4] as Int
+            )
+            else -> error("Unexpected coordinator method: $name")
+        }
     }
 
     private fun timedTrack(source: String, trackKey: String = "track") = TimedLyricTrack(

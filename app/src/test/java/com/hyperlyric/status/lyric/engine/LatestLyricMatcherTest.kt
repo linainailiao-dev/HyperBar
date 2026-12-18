@@ -13,7 +13,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LatestLyricMatcherTest {
-    private class CacheFixture {
+    private class Fixture {
         private var requestId = 0
         var lookups = 0
             private set
@@ -29,58 +29,65 @@ class LatestLyricMatcherTest {
             }
         }
 
-        fun match(title: String, explicitRematch: Boolean = false): TimedLyricTrack? {
+        fun match(title: String): TimedLyricTrack? {
             val result = CompletableFuture<TimedLyricTrack?>()
-            matcher.start((++requestId).toString(), TrackMetadata("player", title, "artist"),
-                explicitRematch = explicitRematch) { track, complete ->
+            matcher.start((++requestId).toString(), TrackMetadata("player", title, "artist")) { track, complete ->
                 if (complete) result.complete(track)
             }
             return result.get(2L, TimeUnit.SECONDS)
         }
     }
 
-    @Test fun returningToStableKeySkipsEvenCreatingALookup() {
-        val cache = CacheFixture()
-        assertEquals("lookup-1", cache.match("Song A")?.source)
-        assertEquals("lookup-2", cache.match("Song B")?.source)
-        assertEquals("lookup-1", cache.match("  SONG a ")?.source)
-        assertEquals(2, cache.lookups)
+    @Test fun returningToStableKeyAlwaysStartsAFreshLookup() {
+        val requests = Fixture()
+        for ((i, title) in listOf("Song A", "Song B", "  SONG a ", "Song A", "Song B", "Song A").withIndex()) {
+            assertEquals("lookup-" + (i + 1), requests.match(title)?.source)
+        }
+        assertEquals(6, requests.lookups)
     }
 
-    @Test fun explicitRematchBypassesCacheAndOnlySuccessOverwritesIt() {
-        val cache = CacheFixture()
-        assertEquals("lookup-1", cache.match("song")?.source)
-        assertEquals("lookup-2", cache.match("song", explicitRematch = true)?.source)
-        assertEquals("lookup-2", cache.match("song")?.source)
-        cache.answer = { null }
-        assertNull(cache.match("song", explicitRematch = true))
-        assertEquals("lookup-2", cache.match("song")?.source)
-        assertEquals(3, cache.lookups)
+    @Test fun failedLookupCannotReturnAPreviousHit() {
+        val requests = Fixture()
+        assertEquals("lookup-1", requests.match("song")?.source)
+        requests.answer = { null }
+        assertNull(requests.match("song"))
+        requests.answer = { it }
+        assertEquals("lookup-3", requests.match("song")?.source)
     }
 
     @Test fun failedEmptyAndMismatchedResponsesDoNotPopulateCache() {
-        val cache = CacheFixture()
-        cache.answer = { null }
-        assertNull(cache.match("song"))
-        cache.answer = { it.copy(lines = emptyList()) }
-        cache.match("song")
-        cache.answer = { it.copy(trackKey = "other") }
-        cache.match("song")
-        cache.answer = { it }
-        assertEquals("lookup-4", cache.match("song")?.source)
-        assertEquals("lookup-4", cache.match("song")?.source)
-        assertEquals(4, cache.lookups)
+        val requests = Fixture()
+        requests.answer = { null }
+        assertNull(requests.match("song"))
+        requests.answer = { it.copy(lines = emptyList()) }
+        requests.match("song")
+        requests.answer = { it.copy(trackKey = "other") }
+        requests.match("song")
+        requests.answer = { it }
+        assertEquals("lookup-4", requests.match("song")?.source)
+        assertEquals("lookup-5", requests.match("song")?.source)
+        assertEquals(5, requests.lookups)
     }
 
-    @Test fun sixtyFirstSongEvictsLeastRecentlyUsedRatherThanFirstInserted() {
-        val cache = CacheFixture()
-        for (i in 1..60) assertEquals("lookup-" + i, cache.match("song-" + i)?.source)
-        // Touch the oldest entry at full capacity: song-2 must now be the eviction victim.
-        assertEquals("lookup-1", cache.match("song-1")?.source)
-        assertEquals("lookup-61", cache.match("song-61")?.source)
-        assertEquals("lookup-1", cache.match("song-1")?.source)
-        assertEquals("lookup-62", cache.match("song-2")?.source)
-        assertEquals(62, cache.lookups)
+    @Test fun cancellationOfAnOldRequestDoesNotCancelTheNewerOne() {
+        val started = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val complete = CompletableFuture<String>()
+        val matcher = LatestLyricMatcher {
+            object : LyricLookup {
+                override fun cancel() { complete.complete("cancelled") }
+                override fun fetchBilingualLyric(metadata: TrackMetadata): TimedLyricTrack? {
+                    started.countDown()
+                    finish.await(2, TimeUnit.SECONDS)
+                    return null
+                }
+            }
+        }
+        matcher.start("current", TrackMetadata("p", "song", "a")) { _, _ -> complete.complete("done") }
+        assertTrue(started.await(2, TimeUnit.SECONDS))
+        matcher.cancel("previous")
+        finish.countDown()
+        assertEquals("done", complete.get(2, TimeUnit.SECONDS))
     }
 
     @Test fun newSongDeliversBeforeOldWorkerExitsAndStalePreviewIsIgnored() {

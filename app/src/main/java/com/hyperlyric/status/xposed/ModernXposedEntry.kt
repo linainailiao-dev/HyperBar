@@ -68,23 +68,22 @@ class ModernXposedEntry : XposedModule() {
 
         override fun hookAfter(
             method: Method,
-            callback: (thisObject: Any?, args: Array<Any?>) -> Unit
+            callback: (thisObject: Any?, args: List<Any?>) -> Unit
         ): Boolean {
             return try {
+                val noArgs = method.parameterCount == 0
                 val handle = module.hook(method)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
                         val result = chain.proceed()
                         try {
-                            val argsList = chain.args
-                            val argsArr = if (argsList.isEmpty()) EMPTY_ARGS else argsList.toTypedArray()
-                            callback(chain.thisObject, argsArr)
+                            callback(chain.thisObject, if (noArgs) emptyList() else chain.args)
                         } catch (t: Throwable) {
                             logError("hookAfter(${method.declaringClass.simpleName}.${method.name}) callback failed", t)
                         }
                         result
                     }
-                activeHandles.add(handle)
+                if (!HookBridge.trackUnhook { handle.unhook() }) activeHandles.add(handle)
                 true
             } catch (t: Throwable) {
                 logError("hookAfter(${method.declaringClass.simpleName}.${method.name}) failed", t)
@@ -94,23 +93,22 @@ class ModernXposedEntry : XposedModule() {
 
         override fun hookBeforeSkip(
             method: Method,
-            shouldSkipOriginal: (thisObject: Any?, args: Array<Any?>) -> Boolean
+            shouldSkipOriginal: (thisObject: Any?, args: List<Any?>) -> Boolean
         ): Boolean {
             return try {
+                val noArgs = method.parameterCount == 0
                 val handle = module.hook(method)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
                         val skip = try {
-                            val argsList = chain.args
-                            val argsArr = if (argsList.isEmpty()) EMPTY_ARGS else argsList.toTypedArray()
-                            shouldSkipOriginal(chain.thisObject, argsArr)
+                            shouldSkipOriginal(chain.thisObject, if (noArgs) emptyList() else chain.args)
                         } catch (t: Throwable) {
                             logError("hookBeforeSkip(${method.declaringClass.simpleName}.${method.name}) failed", t)
                             false
                         }
                         if (skip) null else chain.proceed()
                     }
-                activeHandles.add(handle)
+                if (!HookBridge.trackUnhook { handle.unhook() }) activeHandles.add(handle)
                 true
             } catch (t: Throwable) {
                 logError("hookBeforeSkip(${method.declaringClass.simpleName}.${method.name}) install failed", t)
@@ -120,20 +118,56 @@ class ModernXposedEntry : XposedModule() {
 
         override fun hookReplace(
             method: Method,
-            replacement: (thisObject: Any?, args: Array<Any?>) -> Any?
+            replacement: (thisObject: Any?, args: List<Any?>) -> Any?
         ): Boolean {
             return try {
+                val noArgs = method.parameterCount == 0
                 val handle = module.hook(method)
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept { chain ->
-                        val argsList = chain.args
-                        val argsArr = if (argsList.isEmpty()) EMPTY_ARGS else argsList.toTypedArray()
-                        replacement(chain.thisObject, argsArr)
+                        replacement(chain.thisObject, if (noArgs) emptyList() else chain.args)
                     }
-                activeHandles.add(handle)
+                if (!HookBridge.trackUnhook { handle.unhook() }) activeHandles.add(handle)
                 true
             } catch (t: Throwable) {
                 logError("hookReplace(${method.declaringClass.simpleName}.${method.name}) failed", t)
+                false
+            }
+        }
+
+        override fun hookAround(
+            method: Method,
+            before: (thisObject: Any?, args: List<Any?>) -> Any?,
+            after: (thisObject: Any?, args: List<Any?>, token: Any) -> Unit
+        ): Boolean {
+            return try {
+                val noArgs = method.parameterCount == 0
+                val handle = module.hook(method)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val args = if (noArgs) emptyList() else chain.args
+                        val token = try {
+                            before(chain.thisObject, args)
+                        } catch (t: Throwable) {
+                            logError("hookAround.before(${method.declaringClass.simpleName}.${method.name}) failed", t)
+                            null
+                        }
+                        try {
+                            chain.proceed()
+                        } finally {
+                            if (token != null) {
+                                try {
+                                    after(chain.thisObject, args, token)
+                                } catch (t: Throwable) {
+                                    logError("hookAround.after(${method.declaringClass.simpleName}.${method.name}) failed", t)
+                                }
+                            }
+                        }
+                    }
+                if (!HookBridge.trackUnhook { handle.unhook() }) activeHandles.add(handle)
+                true
+            } catch (t: Throwable) {
+                logError("hookAround(${method.declaringClass.simpleName}.${method.name}) install failed", t)
                 false
             }
         }
@@ -155,6 +189,5 @@ class ModernXposedEntry : XposedModule() {
 
     companion object {
         private const val TAG = "HyperBar"
-        private val EMPTY_ARGS = emptyArray<Any?>()
     }
 }

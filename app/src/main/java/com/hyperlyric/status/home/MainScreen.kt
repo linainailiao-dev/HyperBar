@@ -43,6 +43,7 @@ import com.hyperlyric.status.home.update.UpdateChecker
 import com.hyperlyric.status.combinedstatus.ui.CombinedStatusScreen
 import com.hyperlyric.status.lyric.ui.LyricSettingsScreen
 import com.hyperlyric.status.notifgrid.ui.NotifGridSettingsScreen
+import com.hyperlyric.status.statusbarorder.ui.StatusBarOrderScreen
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -55,7 +56,8 @@ private enum class DetailPage {
     NONE,
     LYRICS,
     NOTIF_GRID,
-    COMBINED_STATUS
+    COMBINED_STATUS,
+    STATUS_BAR_ORDER
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -168,9 +170,11 @@ fun MainScreen(configRepository: ConfigRepository) {
 
         DetailPage.NOTIF_GRID -> NotifGridSettingsScreen(
             grid = config.notifGrid,
+            statusGrid = config.statusIconGrid,
             coexistWithLyrics = !config.lyric.hideNotificationIcons,
             status = status,
             onUpdate = configRepository::updateNotifGrid,
+            onUpdateStatusGrid = configRepository::updateStatusIconGrid,
             onRefresh = configRepository::pingSystemUi,
             onCoexistChange = { coexist ->
                 configRepository.updateLyric { it.copy(hideNotificationIcons = !coexist) }
@@ -181,7 +185,20 @@ fun MainScreen(configRepository: ConfigRepository) {
         DetailPage.COMBINED_STATUS -> CombinedStatusScreen(
             config = config.combinedStatus,
             summary = status.combinedStatusInfo.takeIf { status.connected }.orEmpty(),
+            networkLabelMapping = config.statusBarOrder.activeNetworkLabelMapping,
             onUpdate = configRepository::updateCombinedStatus,
+            onBack = { detailPage = DetailPage.NONE }
+        )
+
+        DetailPage.STATUS_BAR_ORDER -> StatusBarOrderScreen(
+            config = config.statusBarOrder,
+            showClockSeconds = config.showClockSeconds,
+            combinedEnabled = config.combinedStatus.enabled,
+            combinedStyle = config.combinedStatus.style,
+            connected = status.connected,
+            onPreview = configRepository::previewStatusBarOrder,
+            onUpdate = configRepository::updateStatusBarOrder,
+            onSaveClockSettings = configRepository::updateStatusBarOrderAndClockSeconds,
             onBack = { detailPage = DetailPage.NONE }
         )
 
@@ -265,7 +282,8 @@ fun MainScreen(configRepository: ConfigRepository) {
                         contentPadding = innerPadding,
                         onOpenLyrics = { detailPage = DetailPage.LYRICS },
                         onOpenNotifGrid = { detailPage = DetailPage.NOTIF_GRID },
-                        onOpenCombinedStatus = { detailPage = DetailPage.COMBINED_STATUS }
+                        onOpenCombinedStatus = { detailPage = DetailPage.COMBINED_STATUS },
+                        onOpenStatusBarOrder = { detailPage = DetailPage.STATUS_BAR_ORDER }
                     )
 
                     RootTab.SETTINGS -> SettingsScreen(

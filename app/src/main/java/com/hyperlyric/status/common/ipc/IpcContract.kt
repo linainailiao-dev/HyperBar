@@ -65,6 +65,7 @@ data class SystemUiStatus(
     val islandHooked: Boolean = false,
     val notifHooked: Boolean = false,
     val notifGridHooked: Boolean = false,
+    val statusGridHooked: Boolean = false,
     val mediaHooked: Boolean = false,
     val activeSource: String = "无",
     val currentTrackTitle: String = "",
@@ -75,10 +76,14 @@ data class SystemUiStatus(
     val widthDebugInfo: String = "",
     val combinedStatusInfo: String = "",
     val notifGridDebugInfo: String = "",
+    val statusGridDebugInfo: String = "",
     val syncDebugInfo: String = "",
     val frameworkInfo: String = "",
     val lastError: String = ""
 ) {
+    // A heartbeat can arrive while all bar features are idle or the host is being replaced.
+    val isSystemUiConnected: Boolean get() = connected && systemUiPid > 0
+
     fun toJson(): String {
         val obj = JSONObject()
         obj.put("connected", connected)
@@ -90,6 +95,7 @@ data class SystemUiStatus(
         obj.put("islandHooked", islandHooked)
         obj.put("notifHooked", notifHooked)
         obj.put("notifGridHooked", notifGridHooked)
+        obj.put("statusGridHooked", statusGridHooked)
         obj.put("mediaHooked", mediaHooked)
         obj.put("activeSource", activeSource)
         obj.put("currentTrackTitle", currentTrackTitle)
@@ -100,6 +106,7 @@ data class SystemUiStatus(
         obj.put("widthDebugInfo", widthDebugInfo)
         obj.put("combinedStatusInfo", combinedStatusInfo)
         obj.put("notifGridDebugInfo", notifGridDebugInfo)
+        obj.put("statusGridDebugInfo", statusGridDebugInfo)
         obj.put("syncDebugInfo", syncDebugInfo)
         obj.put("frameworkInfo", frameworkInfo)
         obj.put("lastError", lastError)
@@ -121,6 +128,7 @@ data class SystemUiStatus(
                     islandHooked = obj.optBoolean("islandHooked", false),
                     notifHooked = obj.optBoolean("notifHooked", false),
                     notifGridHooked = obj.optBoolean("notifGridHooked", false),
+                    statusGridHooked = obj.optBoolean("statusGridHooked", false),
                     mediaHooked = obj.optBoolean("mediaHooked", false),
                     activeSource = obj.optString("activeSource", "无"),
                     currentTrackTitle = obj.optString("currentTrackTitle", ""),
@@ -131,6 +139,7 @@ data class SystemUiStatus(
                     widthDebugInfo = obj.optString("widthDebugInfo", ""),
                     combinedStatusInfo = obj.optString("combinedStatusInfo", ""),
                     notifGridDebugInfo = obj.optString("notifGridDebugInfo", ""),
+                    statusGridDebugInfo = obj.optString("statusGridDebugInfo", ""),
                     syncDebugInfo = obj.optString("syncDebugInfo", ""),
                     frameworkInfo = obj.optString("frameworkInfo", ""),
                     lastError = obj.optString("lastError", "")

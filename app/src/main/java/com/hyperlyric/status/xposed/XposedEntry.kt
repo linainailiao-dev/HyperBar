@@ -52,20 +52,21 @@ class XposedEntry : IXposedHookLoadPackage {
 
         override fun hookAfter(
             method: Method,
-            callback: (thisObject: Any?, args: Array<Any?>) -> Unit
+            callback: (thisObject: Any?, args: List<Any?>) -> Unit
         ): Boolean {
             return try {
-                XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                val handle = XposedBridge.hookMethod(method, object : XC_MethodHook() {
                     override fun afterHookedMethod(param: MethodHookParam) {
                         if (param.hasThrowable()) return
                         try {
-                            val argsArr = param.args ?: EMPTY_ARGS
+                            val argsArr = param.args?.let { if (it.isEmpty()) emptyList() else it.asList() } ?: emptyList()
                             callback(param.thisObject, argsArr)
                         } catch (t: Throwable) {
                             logError("legacy hookAfter(${method.declaringClass.simpleName}.${method.name}) failed", t)
                         }
                     }
                 })
+                HookBridge.trackUnhook { handle.unhook() }
                 true
             } catch (t: Throwable) {
                 logError("legacy hookAfter(${method.declaringClass.simpleName}.${method.name}) install failed", t)
@@ -75,13 +76,13 @@ class XposedEntry : IXposedHookLoadPackage {
 
         override fun hookBeforeSkip(
             method: Method,
-            shouldSkipOriginal: (thisObject: Any?, args: Array<Any?>) -> Boolean
+            shouldSkipOriginal: (thisObject: Any?, args: List<Any?>) -> Boolean
         ): Boolean {
             return try {
-                XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                val handle = XposedBridge.hookMethod(method, object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         try {
-                            val argsArr = param.args ?: EMPTY_ARGS
+                            val argsArr = param.args?.let { if (it.isEmpty()) emptyList() else it.asList() } ?: emptyList()
                             if (shouldSkipOriginal(param.thisObject, argsArr)) {
                                 param.result = null
                             }
@@ -90,6 +91,7 @@ class XposedEntry : IXposedHookLoadPackage {
                         }
                     }
                 })
+                HookBridge.trackUnhook { handle.unhook() }
                 true
             } catch (t: Throwable) {
                 logError("legacy hookBeforeSkip(${method.declaringClass.simpleName}.${method.name}) install failed", t)
@@ -99,17 +101,56 @@ class XposedEntry : IXposedHookLoadPackage {
 
         override fun hookReplace(
             method: Method,
-            replacement: (thisObject: Any?, args: Array<Any?>) -> Any?
+            replacement: (thisObject: Any?, args: List<Any?>) -> Any?
         ): Boolean {
             return try {
-                XposedBridge.hookMethod(method, object : XC_MethodReplacement() {
+                val handle = XposedBridge.hookMethod(method, object : XC_MethodReplacement() {
                     override fun replaceHookedMethod(param: MethodHookParam): Any? {
-                        return replacement(param.thisObject, param.args ?: EMPTY_ARGS)
+                        return replacement(param.thisObject, param.args?.let { if (it.isEmpty()) emptyList() else it.asList() } ?: emptyList())
                     }
                 })
+                HookBridge.trackUnhook { handle.unhook() }
                 true
             } catch (t: Throwable) {
                 logError("legacy hookReplace(${method.declaringClass.simpleName}.${method.name}) install failed", t)
+                false
+            }
+        }
+
+        override fun hookAround(
+            method: Method,
+            before: (thisObject: Any?, args: List<Any?>) -> Any?,
+            after: (thisObject: Any?, args: List<Any?>, token: Any) -> Unit
+        ): Boolean {
+            return try {
+                val extraKey = "hyperbar_around_${System.identityHashCode(before)}_${System.nanoTime()}"
+                val handle = XposedBridge.hookMethod(method, object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val token = try {
+                            val argsArr = param.args?.let { if (it.isEmpty()) emptyList() else it.asList() } ?: emptyList()
+                            before(param.thisObject, argsArr)
+                        } catch (t: Throwable) {
+                            logError("legacy hookAround.before(${method.declaringClass.simpleName}.${method.name}) failed", t)
+                            null
+                        }
+                        if (token != null) param.setObjectExtra(extraKey, token)
+                    }
+
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val token = param.getObjectExtra(extraKey) ?: return
+                        param.setObjectExtra(extraKey, null)
+                        try {
+                            val argsArr = param.args?.let { if (it.isEmpty()) emptyList() else it.asList() } ?: emptyList()
+                            after(param.thisObject, argsArr, token)
+                        } catch (t: Throwable) {
+                            logError("legacy hookAround.after(${method.declaringClass.simpleName}.${method.name}) failed", t)
+                        }
+                    }
+                })
+                HookBridge.trackUnhook { handle.unhook() }
+                true
+            } catch (t: Throwable) {
+                logError("legacy hookAround(${method.declaringClass.simpleName}.${method.name}) install failed", t)
                 false
             }
         }
@@ -132,6 +173,5 @@ class XposedEntry : IXposedHookLoadPackage {
 
     companion object {
         private const val TAG = "HyperBar"
-        private val EMPTY_ARGS = emptyArray<Any?>()
     }
 }

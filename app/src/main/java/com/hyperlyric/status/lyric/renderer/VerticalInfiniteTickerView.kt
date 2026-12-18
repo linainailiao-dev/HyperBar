@@ -44,6 +44,19 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
     private var mainHeight = 0f
     private var subHeight = 0f
     private var cachedMaskHeight = -1
+    private var textWidth = -1f
+    private val mainLabels = android.util.LruCache<String, String>(16)
+    private val subLabels = android.util.LruCache<String, String>(16)
+
+    private fun label(text: String, paint: android.text.TextPaint, cache: android.util.LruCache<String, String>): String {
+        return cache.get(text) ?: TextUtils.ellipsize(text, paint, textWidth, TextUtils.TruncateAt.END)
+            .toString().also { cache.put(text, it) }
+    }
+
+    private fun resetLabels() {
+        mainLabels.evictAll()
+        subLabels.evictAll()
+    }
     private var colors = LyricColors()
     private var tintColor = Color.WHITE
     private var subOpacity = 0.78f
@@ -55,6 +68,7 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
     private var lines: List<LyricLine> = emptyList()
     private var startIndex: Int = 0
     private var scrollYPx: Float = 0f
+    private var contentHeightPx = 0f
     private var cycleHeightPx: Float = 0f
 
     private var isRunning = false
@@ -80,6 +94,7 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
     }
 
     fun applyConfig(config: LyricConfig, baseTypeface: Typeface?) {
+        resetLabels()
         mainPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, config.mainTextSizeSp, resources.displayMetrics)
         subPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, config.subTextSizeSp, resources.displayMetrics)
         mainPaint.typeface = KaraokeMarqueeLineView.resolveWeightedTypeface(baseTypeface, config.mainFontWeight)
@@ -109,6 +124,7 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
     fun setLines(newLines: List<LyricLine>, startIndex: Int, resetScroll: Boolean) {
         val safeLines = newLines.filter { it.main.isNotBlank() }
         val changed = safeLines != this.lines || (resetScroll && startIndex != this.startIndex)
+        if (safeLines.isEmpty()) resetLabels()
         this.lines = safeLines
         this.startIndex = if (safeLines.isEmpty()) 0 else startIndex.coerceIn(0, safeLines.lastIndex)
         if (resetScroll || changed) {
@@ -132,14 +148,12 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
         subPaint.getFontMetrics(subMetrics)
         mainHeight = ceil(mainMetrics.bottom - mainMetrics.top)
         subHeight = ceil(subMetrics.bottom - subMetrics.top)
-        if (lines.isEmpty()) {
-            cycleHeightPx = 0f
-            return
-        }
         var sum = 0f
         for (line in lines) {
             sum += measureItemHeight(line)
         }
+        // Extra space between repeats is not lyric content and must not force a fade layer.
+        contentHeightPx = sum
         // Guarantee seamless visual repetition even if track has only 1 line
         if (lines.size == 1 && sum < 48f * density) {
             sum = max(sum, 40f * density)
@@ -197,7 +211,12 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
         if (lines.isEmpty() || width <= 0 || height <= 0 || cycleHeightPx <= 1f) return
 
         val availW = (width - paddingLeft - paddingRight).toFloat().coerceAtLeast(1f)
-        val saveLayer = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
+        if (textWidth != availW) {
+            textWidth = availW
+            resetLabels()
+        }
+        val overflow = contentHeightPx > height
+        val saveLayer = if (overflow) canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null) else -1
 
         val mFm = mainMetrics
         val mH = mainHeight
@@ -211,12 +230,12 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
                 val line = lines[(startIndex + offset) % count]
                 val itemH = measureItemHeight(line)
                 if (y + itemH >= 0f && y <= height) {
-                    val mainText = TextUtils.ellipsize(line.main, mainPaint, availW, TextUtils.TruncateAt.END).toString()
+                    val mainText = label(line.main, mainPaint, mainLabels)
                     val mainBaseline = y + itemPadVPx - mFm.top
                     canvas.drawText(mainText, paddingLeft.toFloat(), mainBaseline, mainPaint)
 
                     if (showTranslation && line.sub.isNotBlank()) {
-                        val subText = TextUtils.ellipsize(line.sub, subPaint, availW, TextUtils.TruncateAt.END).toString()
+                        val subText = label(line.sub, subPaint, subLabels)
                         val subBaseline = y + itemPadVPx + mH + gapPx - sFm.top
                         canvas.drawText(subText, paddingLeft.toFloat(), subBaseline, subPaint)
                     }
@@ -227,7 +246,9 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
             if (y > height) break
         }
 
-        canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), maskPaint)
-        canvas.restoreToCount(saveLayer)
+        if (saveLayer >= 0) {
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), maskPaint)
+            canvas.restoreToCount(saveLayer)
+        }
     }
 }

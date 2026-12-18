@@ -161,6 +161,7 @@ internal fun LyricSettingsScreen(
             item {
                 ActivationStatusCard(
                     status = status,
+                    lyricEnabled = config.enabled,
                     isTestingRealStatusBar = isTestingRealStatusBar,
                     onRefresh = onRefresh,
                     onRematchLyric = onRematch,
@@ -395,7 +396,7 @@ internal fun LyricSettingsScreen(
                 SectionCard(title = "HyperOS 4 状态栏交互与避让", badge = "SystemUI") {
                     ConfigSwitchRow(
                         title = "显示歌词时隐藏时钟",
-                        subtitle = "强制将 MiuiClock 设为 GONE 释放左侧完整空间",
+                        subtitle = "歌词与时间在同侧时隐藏时钟释放空间；分居两侧时自动保留时间",
                         checked = config.hideClock,
                         onCheckedChange = { c -> onUpdate { it.copy(hideClock = c) } }
                     )

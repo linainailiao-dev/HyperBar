@@ -11,6 +11,8 @@ import com.hyperlyric.status.combinedstatus.model.CombinedStatusConfig
 import com.hyperlyric.status.lyric.model.LyricConfig
 import com.hyperlyric.status.lyric.model.TimedLyricTrack
 import com.hyperlyric.status.notifgrid.model.NotifGridConfig
+import com.hyperlyric.status.statusbarorder.model.StatusBarOrderConfig
+import com.hyperlyric.status.statusgrid.model.StatusIconGridConfig
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -69,9 +71,55 @@ class ConfigRepository private constructor(private val appContext: Context) {
         saveConfig(current.copy(notifGrid = transform(current.notifGrid)))
     }
 
+    fun updateStatusIconGrid(transform: (StatusIconGridConfig) -> StatusIconGridConfig) {
+        val current = getConfig()
+        saveConfig(current.copy(statusIconGrid = transform(current.statusIconGrid)))
+    }
+
     fun updateCombinedStatus(transform: (CombinedStatusConfig) -> CombinedStatusConfig) {
         val current = getConfig()
         saveConfig(current.copy(combinedStatus = transform(current.combinedStatus)))
+    }
+
+    fun updateStatusBarOrder(transform: (StatusBarOrderConfig) -> StatusBarOrderConfig) {
+        val current = getConfig()
+        saveConfig(current.copy(statusBarOrder = transform(current.statusBarOrder).normalized()))
+    }
+
+    fun updateStatusBarOrderAndClockSeconds(
+        orderTransform: (StatusBarOrderConfig) -> StatusBarOrderConfig,
+        showClockSeconds: Boolean
+    ) {
+        val current = getConfig()
+        saveConfig(
+            current.copy(
+                statusBarOrder = orderTransform(current.statusBarOrder).normalized(),
+                showClockSeconds = showClockSeconds
+            )
+        )
+    }
+
+    fun setShowClockSeconds(enabled: Boolean) {
+        val current = getConfig()
+        if (current.showClockSeconds == enabled) return
+        saveConfig(current.copy(showClockSeconds = enabled))
+    }
+
+    /**
+     * Pushes a transient status bar order straight to SystemUI without writing SharedPreferences,
+     * so dragging moves icons live on the real status bar and can cleanly revert on cancellation.
+     */
+    fun previewStatusBarOrder(
+        order: StatusBarOrderConfig,
+        showClockSeconds: Boolean = getConfig().showClockSeconds
+    ) {
+        val current = getConfig()
+        broadcastConfigToSystemUi(
+            current.copy(
+                statusBarOrder = order.normalized(),
+                showClockSeconds = showClockSeconds
+            ).toJson()
+        )
     }
 
     fun saveConfig(config: AppConfig) {
@@ -142,6 +190,9 @@ class ConfigRepository private constructor(private val appContext: Context) {
     private fun broadcastConfigToSystemUi(configJson: String) {
         val intent = Intent(IpcContract.ACTION_CONFIG_CHANGED).apply {
             setPackage(IpcContract.SYSTEMUI_PACKAGE)
+            // Keep preview and committed config broadcasts on the same low-latency foreground queue
+            // and coalesce rapid drag swaps so SystemUI never replays a stale backlog.
+            addFlags(Intent.FLAG_RECEIVER_FOREGROUND or Intent.FLAG_RECEIVER_REPLACE_PENDING)
             putExtra(IpcContract.KEY_CONFIG_JSON, configJson)
         }
         try {

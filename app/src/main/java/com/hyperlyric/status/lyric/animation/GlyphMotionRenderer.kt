@@ -10,28 +10,36 @@ import java.text.Bidi
 import kotlin.math.abs
 
 /** Cache grapheme boundaries and advances once per line, not once per progress tick. */
-internal class GlyphMotionRenderer(text: String, paint: Paint) {
-    private val starts = IntArray(text.length + 1)
-    private val edges = FloatArray(text.length + 1)
+internal class GlyphMotionRenderer {
+    private var starts = IntArray(0)
+    private var edges = FloatArray(0)
+    private var widths = FloatArray(0)
+    private val breaks = BreakIterator.getCharacterInstance()
     private val camera = Camera()
     private val matrix = Matrix()
     private var count = 0
 
-    init {
+    fun reset(text: String, paint: Paint) {
+        count = 0
+        if (starts.size <= text.length) {
+            val size = maxOf(64, text.length + 1)
+            starts = IntArray(size)
+            edges = FloatArray(size)
+            widths = FloatArray(size)
+        }
+        if (text.isEmpty()) return
         // Keep bidirectional text as a single shaped run rather than reordering isolated glyphs.
         if (Bidi.requiresBidi(text.toCharArray(), 0, text.length)) {
             count = 1
             starts[1] = text.length
             edges[1] = paint.measureText(text)
         } else {
-            val widths = FloatArray(text.length)
             paint.getTextWidths(text, widths)
-            val it = BreakIterator.getCharacterInstance()
-            it.setText(text)
+            breaks.setText(text)
             var x = 0f
             for (i in text.indices) {
                 // A zero advance can belong to a ligature or a combining sequence.
-                if (i > 0 && widths[i] > 0f && it.isBoundary(i)) {
+                if (i > 0 && widths[i] > 0f && breaks.isBoundary(i)) {
                     count++
                     starts[count] = i
                     edges[count] = x
@@ -41,13 +49,14 @@ internal class GlyphMotionRenderer(text: String, paint: Paint) {
             count++
             starts[count] = text.length
             edges[count] = x
+            breaks.setText("")
         }
     }
 
     fun draw(
         canvas: Canvas, text: String, paint: Paint, baseline: Float,
         mode: AnimationMode, sungX: Float, transition: Float, outgoing: Boolean,
-        left: Float, right: Float
+        left: Float, right: Float, shaderOrigin: Float
     ) {
         val wave = mode == AnimationMode.WAVE_3D
         val flipping = wave && (transition < 1f || outgoing)
@@ -65,7 +74,7 @@ internal class GlyphMotionRenderer(text: String, paint: Paint) {
             if (abs(v) < 1f) {
                 val transformed = v != 0f || h > 0f
                 if (transformed) {
-                    val cx = x + w * 0.5f
+                    val cx = x - shaderOrigin + w * 0.5f
                     val cy = baseline - em * 0.38f
                     val scale = 1f + h * if (wave) 0.06f else 0.08f
                     val dy = em * (v * 0.92f - h * if (wave) 0.20f else 0.26f)
@@ -81,7 +90,7 @@ internal class GlyphMotionRenderer(text: String, paint: Paint) {
                     paint.alpha = (originalAlpha * (1f - abs(v))).toInt()
                 }
                 // Preserve shaping context and the original line-wide karaoke gradient.
-                canvas.drawTextRun(text, starts[i], starts[i + 1], 0, text.length, x, baseline, false, paint)
+                canvas.drawTextRun(text, starts[i], starts[i + 1], 0, text.length, x - shaderOrigin, baseline, false, paint)
                 if (transformed) {
                     paint.alpha = originalAlpha
                     canvas.restore()

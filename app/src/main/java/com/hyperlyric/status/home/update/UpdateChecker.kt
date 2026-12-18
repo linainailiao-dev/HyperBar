@@ -62,7 +62,7 @@ object UpdateChecker {
                 val parsed = parseReleaseJson(body)
                     ?: return@withContext UpdateCheckResult.Error("未解析到有效的版本信息")
 
-                if (isNewerVersion(remote = parsed.versionName, current = currentVersion)) {
+                if (isNewerVersion(remote = parsed.tagName, current = currentVersion)) {
                     UpdateCheckResult.UpdateAvailable(parsed)
                 } else {
                     UpdateCheckResult.UpToDate(
@@ -138,7 +138,10 @@ object UpdateChecker {
             val cv = cParts.getOrElse(i) { 0 }
             if (rv != cv) return rv > cv
         }
-        return false
+        val (rRank, rNum) = parsePrerelease(remote)
+        val (cRank, cNum) = parsePrerelease(current)
+        if (rRank != cRank) return rRank > cRank
+        return rNum > cNum
     }
 
     private fun parseNumericSegments(version: String): List<Int> {
@@ -146,5 +149,23 @@ object UpdateChecker {
         return version.split('.').mapNotNull { seg ->
             seg.takeWhile { it.isDigit() }.toIntOrNull()
         }
+    }
+
+    private val versionCoreRegex = Regex("""^\d+(?:\.\d+)*(.*)$""")
+    private val digitsRegex = Regex("""(\d+)""")
+
+    private fun parsePrerelease(raw: String): Pair<Int, Int> {
+        val core = raw.trim().removePrefix("v").removePrefix("V").substringBefore('+').trim()
+        val match = versionCoreRegex.matchEntire(core) ?: return Int.MAX_VALUE to 0
+        val suffix = match.groupValues[1].trimStart('-', '.', '_', ' ').lowercase()
+        if (suffix.isEmpty()) return Int.MAX_VALUE to 0
+        val rank = when {
+            suffix.startsWith("rc") -> 3
+            suffix.startsWith("beta") || (suffix.startsWith("b") && suffix.drop(1).all { it.isDigit() }) -> 2
+            suffix.startsWith("alpha") || (suffix.startsWith("a") && suffix.drop(1).all { it.isDigit() }) -> 1
+            else -> 0
+        }
+        val num = digitsRegex.find(suffix)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        return rank to num
     }
 }

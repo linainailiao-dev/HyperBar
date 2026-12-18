@@ -115,16 +115,30 @@ class NotifGridClusterView(context: Context) : View(context) {
         invalidate()
     }
 
+    internal val iconSnapshot: List<IconItem> get() = icons
+
     fun getIconCount(): Int = icons.size
 
     fun getMeasuredContentWidthPx(): Int = computeDesiredWidthPx(maxAvailableWidthPx)
+
+    private var summaryCount = -1
+    private var summaryWidth = -1
+    private var summaryGroups = -1
+    private var summary = ""
 
     fun getDebugSummary(): String {
         val n = icons.size
         if (!config.enabled) return "已关闭（系统原生平铺）"
         if (n == 0) return "已接管 · 当前无通知"
+        if (n == summaryCount && lastRenderedWidthPx == summaryWidth && lastRenderedGroupCount == summaryGroups) {
+            return summary
+        }
+        summaryCount = n
+        summaryWidth = lastRenderedWidthPx
+        summaryGroups = lastRenderedGroupCount
         val wDp = (lastRenderedWidthPx / density).roundToInt()
-        return "已接管 · $n 个通知 -> ${lastRenderedGroupCount} 组 (约 ${wDp}dp)"
+        summary = "已接管 · $n 个通知 -> ${lastRenderedGroupCount} 组 (约 ${wDp}dp)"
+        return summary
     }
 
     private fun updateTintPaints() {

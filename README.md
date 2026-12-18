@@ -4,7 +4,7 @@
 
 HyperBar 是一个给 **HyperOS 4（Android 17）** 用的 Xposed 状态栏模块。你可以在左边看双语逐字歌词，把通知图标排成 2×2，再把时间、Wi-Fi 和手机信号收进右边的电量胶囊。三个功能各有开关，只用其中一个也可以。
 
-[下载最新版 APK](https://github.com/linainailiao-dev/HyperBar/releases/latest) · [v1.2.5 更新说明](CHANGELOG.md#v125) · [安装方法](#使用方法)
+[下载最新版 APK](https://github.com/linainailiao-dev/HyperBar/releases/latest) · [v1.2.7 更新说明](CHANGELOG.md#v127) · [安装方法](#使用方法)
 
 ## 状态栏三合一
 

@@ -4,7 +4,6 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
-import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
@@ -53,12 +52,13 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
 
     private var motionMode = AnimationMode.NONE
     private var glyphs: GlyphMotionRenderer? = null
+    private var glyphsDirty = true
     private var waveProgress = 1f
 
     fun setMotionMode(mode: AnimationMode) {
         if (motionMode == mode) return
         motionMode = mode
-        glyphs = null
+        glyphsDirty = true
         waveProgress = 1f
         recomputeColors(litColorBase)
         invalidateShaderCache()
@@ -91,8 +91,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
     private var karaokeProgress: Float = 1f
 
     // Cached karaoke shader state
-    private val shaderMatrix = Matrix()
-    private var lastShaderPx = Float.NaN
+    private var shaderOrigin = 0f
     private var lastRedrawPx = Float.NaN
     private var cachedShaderLit = 0
     private var cachedShaderUnlit = 0
@@ -240,7 +239,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
             changed = true
         }
         if (changed) {
-            glyphs = null
+            glyphsDirty = true
             textWidthPx = if (text.isEmpty()) 0f else textPaint.measureText(text)
             invalidateShaderCache()
             requestLayout()
@@ -311,7 +310,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         text = newText
         lineDurationMs = durationMs.coerceAtLeast(1000L)
         if (textChanged) {
-            glyphs = null
+            glyphsDirty = true
             textWidthPx = if (newText.isEmpty()) 0f else textPaint.measureText(newText)
             pendingLayoutAfterTextChange = true
             invalidateShaderCache()
@@ -404,7 +403,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         customLit = other.customLit
         customUnlit = other.customUnlit
         motionMode = other.motionMode
-        glyphs = other.glyphs
+        glyphsDirty = true
         this.litColorBase = other.litColorBase
         this.lineOpacity = other.lineOpacity
         this.litColor = other.litColor
@@ -546,7 +545,6 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
 
     private fun invalidateShaderCache() {
         lastRedrawPx = Float.NaN
-        lastShaderPx = Float.NaN
     }
 
     private fun ensureMaskShader(w: Int, mode: FadeMaskMode) {
@@ -580,6 +578,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
     }
 
     private fun prepareTextPaint() {
+        shaderOrigin = 0f
         if (!karaokeEnabled || textWidthPx <= 0f) {
             textPaint.shader = null
             textPaint.color = litColor
@@ -602,14 +601,10 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
                     cachedKaraokeShader = shader
                     cachedShaderLit = litColor
                     cachedShaderUnlit = unlitColor
-                    lastShaderPx = Float.NaN
                 }
-                val sungPx = p * textWidthPx
-                if (lastShaderPx != sungPx) {
-                    shaderMatrix.setTranslate(sungPx, 0f)
-                    shader.setLocalMatrix(shaderMatrix)
-                    lastShaderPx = sungPx
-                }
+                // Keep the native shader immutable. Translate the canvas and compensate the text
+                // origin (including glyph pivots), instead of invalidating Shader's native instance.
+                shaderOrigin = p * textWidthPx
                 textPaint.color = litColor
                 textPaint.shader = shader
             }
@@ -624,16 +619,20 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
 
     private fun drawCopy(canvas: Canvas, start: Float, baseline: Float) {
         canvas.save()
-        canvas.translate(start, 0f)
+        canvas.translate(start + shaderOrigin, 0f)
         val flipping = motionMode == AnimationMode.WAVE_3D && (waveProgress < 1f || pausedForOutgoing)
         val lifting = motionMode.movesGlyphs && hasTimedProgress && !pausedForOutgoing &&
             lastExactSungPx > 0f && lastExactSungPx < textWidthPx
         if (flipping || lifting) {
-            val renderer = glyphs ?: GlyphMotionRenderer(text, textPaint).also { glyphs = it }
+            val renderer = glyphs ?: GlyphMotionRenderer().also { glyphs = it }
+            if (glyphsDirty) {
+                renderer.reset(text, textPaint)
+                glyphsDirty = false
+            }
             renderer.draw(canvas, text, textPaint, baseline, motionMode,
-                if (lifting) lastExactSungPx else 0f, waveProgress, pausedForOutgoing, -start, width - start)
+                if (lifting) lastExactSungPx else 0f, waveProgress, pausedForOutgoing, -start, width - start, shaderOrigin)
         } else {
-            canvas.drawText(text, 0f, baseline, textPaint)
+            canvas.drawText(text, -shaderOrigin, baseline, textPaint)
         }
         canvas.restore()
     }
@@ -647,7 +646,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         val shouldLoop = forceLoop || (!isSyncedMode && infiniteMarquee && isOverflow)
 
         val maskMode = when {
-            shouldLoop -> FadeMaskMode.BOTH
+            shouldLoop && isOverflow -> FadeMaskMode.BOTH
             isOverflow -> {
                 val fadeL = scrollOffsetPx > 1f * density
                 val fadeR = scrollOffsetPx < (textWidthPx - contentW - 1f * density)
@@ -700,9 +699,13 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         private const val MIN_FONT_WEIGHT = 300
         private const val MAX_FONT_WEIGHT = 900
 
+        private val weightedFaces = WeightedFaceCache<Typeface>(32) { base, weight ->
+            Typeface.create(base, weight, false)
+        }
+
         fun resolveWeightedTypeface(baseTypeface: Typeface?, fontWeight: Int): Typeface {
             val weight = fontWeight.coerceIn(MIN_FONT_WEIGHT, MAX_FONT_WEIGHT)
-            return Typeface.create(baseTypeface ?: Typeface.DEFAULT, weight, false)
+            return weightedFaces.resolve(baseTypeface ?: Typeface.DEFAULT, weight)
         }
 
         fun applyAlpha(color: Int, factor: Float): Int {

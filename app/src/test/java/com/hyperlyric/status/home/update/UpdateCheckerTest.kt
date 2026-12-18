@@ -18,4 +18,17 @@ class UpdateCheckerTest {
         assertFalse(UpdateChecker.isNewerVersion("v1.1.9", "1.2.0"))
         assertFalse(UpdateChecker.isNewerVersion("1.2.0", "1.2.1"))
     }
+
+    @Test
+    fun updateChecker_treatsStableReleaseAsNewerThanSameNumberPrerelease() {
+        assertTrue(UpdateChecker.isNewerVersion("v1.2.6", "1.2.6Beta"))
+        assertTrue(UpdateChecker.isNewerVersion("v1.2.6", "1.2.6-beta1"))
+        assertTrue(UpdateChecker.isNewerVersion("v1.2.6-rc1", "1.2.6Beta"))
+        assertTrue(UpdateChecker.isNewerVersion("v1.2.6Beta2", "1.2.6Beta1"))
+        assertTrue(UpdateChecker.isNewerVersion("v1.2.6Beta2", "1.2.6Beta"))
+        assertTrue(UpdateChecker.isNewerVersion("v1.2.7", "1.2.6Beta"))
+        assertFalse(UpdateChecker.isNewerVersion("v1.2.6Beta", "1.2.6"))
+        assertFalse(UpdateChecker.isNewerVersion("v1.2.6Beta", "1.2.6Beta"))
+        assertFalse(UpdateChecker.isNewerVersion("v1.2.6-alpha2", "1.2.6Beta1"))
+    }
 }

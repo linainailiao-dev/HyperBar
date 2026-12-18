@@ -57,7 +57,7 @@ class SystemMediaTracker(
     // Only lives for the duration of one selection. Don't keep full-size artwork in watchedSessions.
     private class SessionRead(controller: MediaController) {
         val state = controller.playbackState
-        val metadata = controller.metadata
+        val metadata by lazy(LazyThreadSafetyMode.NONE) { controller.metadata }
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -93,29 +93,58 @@ class SystemMediaTracker(
     private var lastPlaybackState: PlaybackState? = null
     private val clock = PlaybackClock()
     private var isPlaying: Boolean = false
-    private var lastArtworkSignature: Long = 0L
+    private val artworkGate = ArtworkGate()
     private var currentArtwork: Bitmap? = null
     private var currentAccentColor: Int = DEFAULT_ACCENT_COLOR
 
     private val sessionsChangedListener =
         MediaSessionManager.OnActiveSessionsChangedListener { controllers ->
-            syncWatchedSessions(controllers)
+            if (attached) syncWatchedSessions(controllers)
         }
 
+    fun setArtworkEnabled(enabled: Boolean) {
+        if (enabled == artworkGate.enabled) return
+        artworkGate.enabled = enabled
+        if (!enabled) {
+            currentArtwork = null
+            currentAccentColor = DEFAULT_ACCENT_COLOR
+            listener.onArtworkChanged(null, DEFAULT_ACCENT_COLOR)
+        } else if (attached) {
+            val metadata = runCatching { activeController?.metadata }.getOrNull()
+            dispatchMetadataIfChanged(metadata)
+        }
+    }
+
+    fun stop() {
+        attached = false
+        runCatching { sessionManager?.removeOnActiveSessionsChangedListener(sessionsChangedListener) }
+        sessionManager = null
+        for (session in watchedSessions.values) {
+            runCatching { session.controller.unregisterCallback(session.callback) }
+        }
+        watchedSessions.clear()
+        mainHandler.removeCallbacksAndMessages(null)
+        setArtworkEnabled(false)
+        reselectActiveController(null)
+    }
+
     fun start() {
+        if (attached) return
         try {
             val mgr = context.getSystemService(Context.MEDIA_SESSION_SERVICE) as? MediaSessionManager ?: return
             sessionManager = mgr
             mgr.addOnActiveSessionsChangedListener(sessionsChangedListener, null, mainHandler)
-            refreshSessions()
             attached = true
+            refreshSessions()
             HookBridge.log("SystemMediaTracker started (multi-session live watcher)")
         } catch (t: Throwable) {
+            stop()
             HookBridge.logError("SystemMediaTracker.start", t)
         }
     }
 
     fun refreshSessions() {
+        if (!attached) return
         try {
             val controllers = sessionManager?.getActiveSessions(null)
             syncWatchedSessions(controllers)
@@ -318,6 +347,7 @@ class SystemMediaTracker(
         }
 
         override fun onMetadataChanged(metadata: MediaMetadata?) {
+            if (watchedSessions[token]?.callback !== this) return
             if (activeController?.sessionToken == token) {
                 dispatchMetadataIfChanged(metadata)
             } else {
@@ -374,16 +404,18 @@ class SystemMediaTracker(
             lastPlaybackState = null
             clock.reset()
             lastMetadata = null
-            lastArtworkSignature = 0L
+            artworkGate.reset()
             currentArtwork = null
             currentAccentColor = DEFAULT_ACCENT_COLOR
             listener.onSessionStopped()
             return
         }
 
-        // One pair of Binder reads per controller. Rank and dispatch the very same snapshot.
+        // Read playback state first. Background metadata may carry a full-size Bitmap over Binder.
         val reads = HashMap<MediaSession.Token, SessionRead>(watchedSessions.size)
-        val candidates = watchedSessions.values.map { session ->
+        val current = activeController?.sessionToken
+        val needPausedTitle = current == null || !watchedSessions.containsKey(current)
+        val candidates = watchedSessions.values.mapTo(ArrayList()) { session ->
             val read = SessionRead(session.controller)
             reads[session.token] = read
             val state = read.state?.state
@@ -392,9 +424,22 @@ class SystemMediaTracker(
                 token = session.token,
                 isPlaying = state == PlaybackState.STATE_PLAYING,
                 isBuffering = state == PlaybackState.STATE_BUFFERING,
-                hasTitle = hasSongTitle(session.controller, read.metadata),
+                hasTitle = (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING) &&
+                    hasSongTitle(session.controller, read.metadata),
                 lastPlayingOrder = session.activity.lastPlayingOrder
             )
+        }
+        // Only cold-start/removed-current fallback needs the first titled paused session.
+        if (needPausedTitle && candidates.none { it.isPlaying || (it.isBuffering && it.hasTitle) }) {
+            for (i in candidates.indices) {
+                val candidate = candidates[i]
+                if (candidate.isBuffering) continue
+                val controller = watchedSessions[candidate.token]?.controller ?: continue
+                if (hasSongTitle(controller, reads[candidate.token]?.metadata)) {
+                    candidates[i] = candidate.copy(hasTitle = true)
+                    break
+                }
+            }
         }
         val chosenToken = MediaSessionSelection.choose(
             sessions = candidates,
@@ -420,7 +465,7 @@ class SystemMediaTracker(
             clock.reset()
             lastMetadata = null
             isPlaying = false
-            lastArtworkSignature = 0L
+            artworkGate.reset()
             currentArtwork = null
             currentAccentColor = DEFAULT_ACCENT_COLOR
             HookBridge.log("Active MediaSession switched: ${prevPkg ?: "none"} -> ${chosen.packageName}")
@@ -479,24 +524,25 @@ class SystemMediaTracker(
         listener.onCarLyricLineReceived(XiaomiMusic.PACKAGE, lastRawTitle)
     }
 
-    private fun adoptTrack(song: TrackMetadata) {
-        val trackAdoptedElapsedMs = SystemClock.elapsedRealtime()
-        // Filling in artist/album/duration later on the same song is not a handover.
-        val changedSong = canonicalTitle.isNotEmpty() && (canonicalTitle != song.title ||
-            (canonicalArtist.isNotEmpty() && song.artist.isNotEmpty() && canonicalArtist != song.artist))
-        if (changedSong || canonicalTitle.isEmpty()) {
+    private fun adoptTrack(incoming: TrackMetadata) {
+        val previous = getCurrentTrack()
+        val song = TrackIdentity.resolve(previous, incoming)
+        if (song == previous) return
+        val changedSong = previous != null && !TrackIdentity.continues(previous, song)
+        if (changedSong || previous == null) {
+            val adoptedAt = SystemClock.elapsedRealtime()
             val previousPositionMs = if (changedSong) computeCurrentPositionMs(allowLivePoll = false) else 0L
-            clock.adoptTrack(trackAdoptedElapsedMs, previousPositionMs)
+            clock.adoptTrack(adoptedAt, previousPositionMs)
+            artworkGate.reset()
+            lastEmbeddedLrc = ""
+            lastRawTitle = song.title
+            pendingXiaomiLine = ""
         }
         canonicalTitle = song.title
         canonicalArtist = song.artist
         canonicalAlbum = song.album
         canonicalDurationMs = song.durationMs
-        lastRawTitle = song.title
-        lastEmbeddedLrc = ""
-        pendingXiaomiLine = ""
-        // Reconcile before an embedded lyric or LRU hit can render. A paused or hidden bar
-        // defers this read until its first eligible tick. Initial attachment has the session snapshot.
+        // Reconcile before an embedded line renders, not on a partial update of this track.
         if (changedSong && isPlaying && listener.canReadTrackAnchor()) readPlaybackAnchor()
         listener.onTrackChanged(song)
     }
@@ -526,8 +572,20 @@ class SystemMediaTracker(
             lastMetadata = next
             handleMetadata(next)
         }
-        // Covers often arrive later than the title; independently gated by artwork signature.
-        extractAndNotifyArtwork(pkg, metadata)
+        if (!artworkGate.enabled || canonicalTitle.isEmpty()) return
+        val hasBitmapKey = metadata.containsKey(MediaMetadata.METADATA_KEY_ALBUM_ART) ||
+            metadata.containsKey(MediaMetadata.METADATA_KEY_ART) ||
+            metadata.containsKey(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+        artworkGate.update(
+            hasBitmapKey = hasBitmapKey,
+            thumbnail = {
+                metadata.thumbnailFor(MediaMetadata.METADATA_KEY_ALBUM_ART)
+                    ?: metadata.thumbnailFor(MediaMetadata.METADATA_KEY_ART)
+                    ?: metadata.thumbnailFor(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+            },
+            fallback = { loadAppIconThumb(pkg, 64) },
+            publish = ::notifyArtwork
+        )
     }
 
     private fun handleMetadata(metadata: MetadataSnapshot) {
@@ -554,38 +612,13 @@ class SystemMediaTracker(
                 positionMs = computeCurrentPositionMs(allowLivePoll = false)
             )
 
-            val metadataDurationUpdated = canonicalTitle == rawTitle &&
-                canonicalDurationMs == 0L &&
-                durationMs > 0L
-
             if (looksLikeCarLyricUpdate) {
                 if (rawTitle != lastRawTitle) {
                     lastRawTitle = rawTitle
                     listener.onCarLyricLineReceived(pkg, rawTitle)
                 }
-            } else if (metadataDurationUpdated) {
-                // Same song just resolved its real duration (common when streaming starts) -> re-notify for precise duration match!
-                canonicalDurationMs = durationMs
-                if (rawArtist.isNotEmpty()) canonicalArtist = rawArtist
-                if (rawAlbum.isNotEmpty()) canonicalAlbum = rawAlbum
-                listener.onTrackChanged(
-                    TrackMetadata(
-                        packageName = pkg,
-                        title = canonicalTitle,
-                        artist = canonicalArtist,
-                        album = canonicalAlbum,
-                        durationMs = canonicalDurationMs
-                    )
-                )
-            } else if (rawTitle == canonicalTitle && rawAlbum.isNotEmpty() && rawAlbum != canonicalAlbum &&
-                (rawArtist.isEmpty() || sameArtist) && (durationMs == 0L || sameDuration)
-            ) {
-                // A player may supply the album later, without changing title or playback state.
-                canonicalAlbum = rawAlbum
-                lastEmbeddedLrc = ""
-                getCurrentTrack()?.let { listener.onTrackChanged(it) }
-            } else if (rawTitle != canonicalTitle || (!sameDuration && durationMs > 0L) || (!sameArtist && rawArtist.isNotEmpty())) {
-                adoptTrack(TrackMetadata(pkg, rawTitle, rawArtist, rawAlbum, durationMs))
+            } else {
+                adoptTrack(metadata.raw)
             }
         }
 
@@ -602,37 +635,24 @@ class SystemMediaTracker(
         }
     }
 
-    private fun extractAndNotifyArtwork(pkg: String, metadata: MediaMetadata) {
-        try {
-            val rawBmp = metadata.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
-                ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_ART)
-                ?: metadata.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
-
-            val sig = if (rawBmp != null && !rawBmp.isRecycled) {
-                val cx = rawBmp.width / 2
-                val cy = rawBmp.height / 2
-                val p1 = rawBmp.getPixel(cx.coerceAtLeast(0), cy.coerceAtLeast(0)).toLong()
-                val p2 = rawBmp.getPixel((cx / 2).coerceAtLeast(0), (cy / 2).coerceAtLeast(0)).toLong()
-                (rawBmp.width.toLong() shl 48) xor (rawBmp.height.toLong() shl 32) xor p1 xor (p2 shl 11)
-            } else {
-                pkg.hashCode().toLong() or (1L shl 62)
-            }
-
-            if (sig == lastArtworkSignature && currentArtwork != null) return
-            lastArtworkSignature = sig
-
-            val thumb: Bitmap? = if (rawBmp != null && !rawBmp.isRecycled && rawBmp.width > 0 && rawBmp.height > 0) {
-                scaleDownCenterCrop(rawBmp, 64)
-            } else {
-                loadAppIconThumb(pkg, 64)
-            }
-
-            val accent = if (thumb != null) extractVibrantAccent(thumb) else DEFAULT_ACCENT_COLOR
-            currentArtwork = thumb
-            currentAccentColor = accent
-            listener.onArtworkChanged(thumb, accent)
+    private fun MediaMetadata.thumbnailFor(key: String): Bitmap? {
+        return try {
+            val raw = getBitmap(key) ?: return null
+            if (raw.isRecycled || raw.width <= 0 || raw.height <= 0) return null
+            scaleDownCenterCrop(raw, 64)
         } catch (_: Throwable) {
+            // An invalid or concurrently recycled bitmap must not mask another key or a later cover.
+            null
         }
+    }
+
+    private fun notifyArtwork(thumb: Bitmap?) {
+        val accent = if (thumb == null) DEFAULT_ACCENT_COLOR else try {
+            extractVibrantAccent(thumb)
+        } catch (_: Throwable) { DEFAULT_ACCENT_COLOR }
+        currentArtwork = thumb
+        currentAccentColor = accent
+        runCatching { listener.onArtworkChanged(thumb, accent) }
     }
 
     private fun scaleDownCenterCrop(src: Bitmap, targetSize: Int): Bitmap {
@@ -641,16 +661,12 @@ class SystemMediaTracker(
         val side = minOf(w, h)
         val x = (w - side) / 2
         val y = (h - side) / 2
-        val cropped = if (w != h) Bitmap.createBitmap(src, x, y, side, side) else src
-        val scaled = if (side > targetSize) {
-            Bitmap.createScaledBitmap(cropped, targetSize, targetSize, true)
-        } else {
-            cropped.copy(Bitmap.Config.ARGB_8888, false)
-        }
-        if (cropped !== src && cropped !== scaled) {
-            cropped.recycle()
-        }
-        return scaled
+        // Draw the crop directly into a thumbnail instead of allocating another full-resolution bitmap.
+        val size = minOf(side, targetSize)
+        val result = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
+        Canvas(result).drawBitmap(src, android.graphics.Rect(x, y, x + side, y + side),
+            android.graphics.Rect(0, 0, size, size), android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+        return result
     }
 
     private fun loadAppIconThumb(pkg: String, targetSize: Int): Bitmap? {

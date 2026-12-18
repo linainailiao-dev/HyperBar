@@ -49,10 +49,13 @@ import com.hyperlyric.status.combinedstatus.ui.CombinedStatusTile
 import com.hyperlyric.status.common.config.AppConfig
 import com.hyperlyric.status.common.config.ConfigRepository
 import com.hyperlyric.status.common.ipc.SystemUiStatus
+import com.hyperlyric.status.common.systemui.coordinator.SystemUiBindings
 import com.hyperlyric.status.common.ui.ConfigSwitchRow
 import com.hyperlyric.status.common.ui.HookBadge
 import com.hyperlyric.status.common.ui.Md3Switch
 import com.hyperlyric.status.common.ui.SectionCard
+import com.hyperlyric.status.statusbarorder.ui.StatusBarOrderTile
+import com.hyperlyric.status.statusgrid.model.STATUS_ICON_GRID_VISIBLE
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -63,9 +66,11 @@ internal fun HomeHubContent(
     contentPadding: PaddingValues,
     onOpenLyrics: () -> Unit,
     onOpenNotifGrid: () -> Unit,
-    onOpenCombinedStatus: () -> Unit
+    onOpenCombinedStatus: () -> Unit,
+    onOpenStatusBarOrder: () -> Unit
 ) {
-    val active = status.connected && status.statusBarBound
+    val active = status.isSystemUiConnected
+    val standby = remember(config) { !SystemUiBindings.from(config).hasAnyActive }
     val selfHooked = remember { ModuleStatus.isSelfHooked() }
     val statusContainer = if (active) {
         MaterialTheme.colorScheme.primaryContainer
@@ -116,15 +121,33 @@ internal fun HomeHubContent(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = if (active) "已激活 · SystemUI (PID ${status.systemUiPid})" else "未检测到 SystemUI 心跳",
+                                text = when {
+                                    !active -> "未检测到 SystemUI 心跳"
+                                    standby -> "已激活 · 全部功能待机"
+                                    else -> "已激活 · SystemUI (PID ${status.systemUiPid})"
+                                },
                                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                 color = onStatusContainer
                             )
                             Text(
-                                text = if (active) {
+                                text = if (active && standby) {
+                                    "SystemUI (PID ${status.systemUiPid}) · 开启功能后自动挂载"
+                                } else if (active) {
                                     val lyricState = if (config.lyric.enabled) "双语歌词开启" else "双语歌词关闭"
-                                    val gridState = if (config.notifGrid.enabled) "通知四宫格开启" else "通知四宫格关闭"
-                                    "$lyricState · $gridState"
+                                    val gridState = if (STATUS_ICON_GRID_VISIBLE) {
+                                        when {
+                                            config.notifGrid.enabled && config.statusIconGrid.enabled -> "通知+状态四宫格开启"
+                                            config.notifGrid.enabled -> "通知四宫格开启"
+                                            config.statusIconGrid.enabled -> "状态四宫格开启"
+                                            else -> "四宫格关闭"
+                                        }
+                                    } else {
+                                        if (config.notifGrid.enabled) "通知四宫格开启" else "通知四宫格关闭"
+                                    }
+                                    val combinedState = if (config.combinedStatus.enabled) " · 三合一开启" else ""
+                                    val orderState = if (config.statusBarOrder.enabled) " · 排序开启" else ""
+                                    val clockSecState = if (config.showClockSeconds) " · 时间显秒" else ""
+                                    "$lyricState · $gridState$combinedState$orderState$clockSecState"
                                 } else if (selfHooked) {
                                     "请确认作用域勾选了「系统界面 (com.android.systemui)」并重启系统界面"
                                 } else {
@@ -146,6 +169,9 @@ internal fun HomeHubContent(
                             HookBadge("明暗反色", status.darkHooked)
                             HookBadge("超级岛监听", status.islandHooked)
                             HookBadge("通知四宫格", status.notifGridHooked)
+                            if (STATUS_ICON_GRID_VISIBLE) {
+                                HookBadge("状态四宫格", status.statusGridHooked)
+                            }
                             HookBadge("通知歌词", status.notifHooked)
                             HookBadge("MediaSession", status.mediaHooked)
                         }
@@ -163,7 +189,7 @@ internal fun HomeHubContent(
                                 color = onStatusContainer.copy(alpha = 0.88f)
                             )
                         }
-                        if (status.widthDebugInfo.isNotBlank()) {
+                        if (config.lyric.enabled && status.widthDebugInfo.isNotBlank()) {
                             Text(
                                 text = "歌词宽度诊断：${status.widthDebugInfo}",
                                 style = MaterialTheme.typography.bodySmall,
@@ -213,19 +239,43 @@ internal fun HomeHubContent(
 
                     FeatureGridTile(
                         modifier = Modifier.weight(1f),
-                        title = "通知四宫格",
-                        subtitle = "四个一组 2×2 折叠\n大幅省空间 · 超级岛适配",
+                        title = if (STATUS_ICON_GRID_VISIBLE) "图标四合一" else "通知图标四合一",
+                        subtitle = if (STATUS_ICON_GRID_VISIBLE) {
+                            "左侧通知 · 右侧系统状态\n2×2 折叠 · 超级岛避让"
+                        } else {
+                            "四个一组 2×2 紧凑折叠\n节省空间 · 多种样式"
+                        },
                         enabledContainer = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
                         accentColor = MaterialTheme.colorScheme.tertiary,
-                        enabled = config.notifGrid.enabled,
-                        liveHint = if (config.notifGrid.enabled) {
-                            config.notifGrid.mode.label
+                        enabled = if (STATUS_ICON_GRID_VISIBLE) {
+                            config.notifGrid.enabled || config.statusIconGrid.enabled
                         } else {
-                            "已关闭"
+                            config.notifGrid.enabled
+                        },
+                        liveHint = if (STATUS_ICON_GRID_VISIBLE) {
+                            when {
+                                config.notifGrid.enabled && config.statusIconGrid.enabled -> "通知 + 状态全开"
+                                config.notifGrid.enabled -> "通知 · ${config.notifGrid.mode.label}"
+                                config.statusIconGrid.enabled -> "状态 · ${config.statusIconGrid.mode.label}"
+                                else -> "已关闭"
+                            }
+                        } else {
+                            if (config.notifGrid.enabled) config.notifGrid.mode.label else "已关闭"
                         },
                         iconContent = { NotifGridFeatureIcon() },
                         onToggle = { enabled ->
-                            configRepository.updateNotifGrid { it.copy(enabled = enabled) }
+                            if (!STATUS_ICON_GRID_VISIBLE) {
+                                configRepository.updateNotifGrid { it.copy(enabled = enabled) }
+                            } else if (enabled) {
+                                configRepository.updateNotifGrid { it.copy(enabled = true) }
+                            } else {
+                                if (config.notifGrid.enabled) {
+                                    configRepository.updateNotifGrid { it.copy(enabled = false) }
+                                }
+                                if (config.statusIconGrid.enabled) {
+                                    configRepository.updateStatusIconGrid { it.copy(enabled = false) }
+                                }
+                            }
                         },
                         onClick = onOpenNotifGrid
                     )
@@ -238,7 +288,18 @@ internal fun HomeHubContent(
                     onClick = onOpenCombinedStatus
                 )
 
-                if (active && (status.currentMainLine.isNotBlank() || status.notifGridDebugInfo.isNotBlank())) {
+                Spacer(Modifier.height(12.dp))
+                StatusBarOrderTile(
+                    config = config.statusBarOrder,
+                    showClockSeconds = config.showClockSeconds,
+                    onToggle = { enabled -> configRepository.updateStatusBarOrder { it.copy(enabled = enabled) } },
+                    onClick = onOpenStatusBarOrder
+                )
+
+                val showLyricDebug = config.lyric.enabled && status.currentMainLine.isNotBlank()
+                val showNotifGridDebug = config.notifGrid.enabled && status.notifGridDebugInfo.isNotBlank()
+                val showStatusGridDebug = STATUS_ICON_GRID_VISIBLE && config.statusIconGrid.enabled && status.statusGridDebugInfo.isNotBlank()
+                if (active && (showLyricDebug || showNotifGridDebug || showStatusGridDebug)) {
                     Spacer(Modifier.height(12.dp))
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -249,7 +310,7 @@ internal fun HomeHubContent(
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
-                            if (config.lyric.enabled && status.currentMainLine.isNotBlank()) {
+                            if (showLyricDebug) {
                                 Text(
                                     text = "歌词：${status.currentMainLine}",
                                     style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
@@ -258,9 +319,18 @@ internal fun HomeHubContent(
                                     overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            if (status.notifGridDebugInfo.isNotBlank()) {
+                            if (showNotifGridDebug) {
                                 Text(
                                     text = "通知四宫格：${status.notifGridDebugInfo}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (showStatusGridDebug) {
+                                Text(
+                                    text = "状态四宫格：${status.statusGridDebugInfo}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,

@@ -43,9 +43,21 @@ internal class StatusBarTextTint {
             ?: clock?.takeIf { colorIfShown(it) != null }
             ?: findText(header, clocksOnly = true)
         reference = source?.let { WeakReference(it) }
-        // Only demand-driven calls can retry. In particular, no timer is posted for a hidden clock.
-        nextSearch = if (source == null) now + 4_000L else 0L
+        // Only demand-driven calls can retry. Avoid 4s backoff during transient pull-down fade-ins
+        // where ancestor alpha is temporarily below 0.5f.
+        val fadingIn = isFading(icons) || isFading(header)
+        nextSearch = if (source == null && !fadingIn) now + 4_000L else 0L
         return source?.let { opaqueColor(it) }
+    }
+
+    private fun isFading(root: View?): Boolean {
+        if (root == null || !root.isShown) return false
+        var node: View? = root
+        while (node != null) {
+            if (node.visibility == View.VISIBLE && node.alpha < .5f) return true
+            node = node.parent as? View
+        }
+        return false
     }
 
     private fun visible(view: View): Boolean = view.visibility == View.VISIBLE && view.alpha >= .5f &&

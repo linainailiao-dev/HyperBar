@@ -46,12 +46,13 @@ import com.hyperlyric.status.common.ui.HookBadge
 @Composable
 internal fun ActivationStatusCard(
     status: SystemUiStatus,
+    lyricEnabled: Boolean,
     isTestingRealStatusBar: Boolean,
     onRefresh: () -> Unit,
     onRematchLyric: () -> Unit,
     onToggleRealTest: () -> Unit
 ) {
-    val active = status.connected && status.statusBarBound
+    val active = status.isSystemUiConnected
     val selfHooked = remember { ModuleStatus.isSelfHooked() }
     val statusColor = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
 
@@ -80,7 +81,9 @@ internal fun ActivationStatusCard(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = if (active) {
+                            text = if (active && !lyricEnabled) {
+                                "双语歌词关闭"
+                            } else if (active) {
                                 "当前源：${status.activeSource}" +
                                     (if (status.currentTrackTitle.isNotBlank()) " · ${status.currentTrackTitle}" else "") +
                                     (if (status.calibrationOffsetMs != 0L) " · 自动校准 ${status.calibrationOffsetMs}ms" else "")
@@ -125,21 +128,21 @@ internal fun ActivationStatusCard(
                         color = MaterialTheme.colorScheme.secondary
                     )
                 }
-                if (status.widthDebugInfo.isNotBlank()) {
+                if (lyricEnabled && status.widthDebugInfo.isNotBlank()) {
                     Text(
                         text = "歌词宽度诊断：${status.widthDebugInfo}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.secondary
                     )
                 }
-                if (status.syncDebugInfo.isNotBlank()) {
+                if (lyricEnabled && status.syncDebugInfo.isNotBlank()) {
                     Text(
                         text = "对轴诊断：${status.syncDebugInfo}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                if (status.currentMainLine.isNotBlank()) {
+                if (lyricEnabled && status.currentMainLine.isNotBlank()) {
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         shape = RoundedCornerShape(12.dp),

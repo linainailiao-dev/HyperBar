@@ -20,21 +20,14 @@ internal class LatestLyricMatcher(
     ) { task -> Thread(task, "HyperBar-Match").apply { isDaemon = true } }
         .apply { allowCoreThreadTimeOut(true) }
     @Volatile private var current: Match? = null
-    // Access order mutates on get, so both reads and writes are guarded by the matcher lock.
-    private val results = object : LinkedHashMap<String, TimedLyricTrack>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, TimedLyricTrack>): Boolean = size > 60
-    }
 
     @Synchronized fun start(
         id: String,
         metadata: TrackMetadata,
-        explicitRematch: Boolean = false,
         deliver: (TimedLyricTrack?, Boolean) -> Unit
     ) {
         current?.let { cancel(it.id) }
-        val key = metadata.stableKey
-        val hit = if (explicitRematch) null else results[key]
-        val match = Match(id, metadata, key, hit, deliver)
+        val match = Match(id, metadata, deliver)
         current = match
         workers.execute(match)
     }
@@ -43,29 +36,23 @@ internal class LatestLyricMatcher(
         val match = current?.takeIf { it.id == id } ?: return
         current = null
         workers.remove(match)
-        match.lookup?.cancel()
+        match.lookup.cancel()
     }
 
     private inner class Match(
         val id: String,
         val metadata: TrackMetadata,
-        val key: String,
-        val hit: TimedLyricTrack?,
         val deliver: (TimedLyricTrack?, Boolean) -> Unit
     ) : Runnable {
-        val lookup = if (hit != null) null else createLookup { reference ->
+        val lookup = createLookup { reference ->
             if (current === this) deliver(reference, false)
         }
 
         override fun run() {
             if (current !== this) return
-            val result = hit ?: runCatching { lookup?.fetchBilingualLyric(metadata) }.getOrNull()
+            val result = runCatching { lookup.fetchBilingualLyric(metadata) }.getOrNull()
             synchronized(this@LatestLyricMatcher) {
                 if (current !== this) return
-                // Never cache previews, cancelled workers, failures or another song's response.
-                if (hit == null && result != null && result.trackKey == key && result.lines.isNotEmpty()) {
-                    results[key] = result
-                }
                 current = null
             }
             deliver(result, true)

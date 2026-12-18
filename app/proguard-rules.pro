@@ -1,38 +1,24 @@
-# Keep Xposed entry point, hooks, self-check, IPC provider, and native lyric renderer
--keep class com.hyperlyric.status.xposed.** { *; }
--keep class com.hyperlyric.status.ModuleStatus { *; }
--keep class com.hyperlyric.status.ipc.** { *; }
--keep class com.hyperlyric.status.common.hook.** { *; }
--keep class com.hyperlyric.status.common.systemui.coordinator.** { *; }
--keep class com.hyperlyric.status.common.ipc.** { *; }
--keep class com.hyperlyric.status.common.config.AppConfig { *; }
--keep class com.hyperlyric.status.home.theme.AppThemeConfig { *; }
--keep class com.hyperlyric.status.home.theme.AppThemeMode { *; }
--keep class com.hyperlyric.status.home.theme.AppColorSeed { *; }
--keep class com.hyperlyric.status.lyric.model.** { *; }
--keep class com.hyperlyric.status.lyric.island.** { *; }
--keep class com.hyperlyric.status.lyric.hook.** { *; }
--keep class com.hyperlyric.status.lyric.engine.LyricRequestEpoch { *; }
--keep class com.hyperlyric.status.lyric.media.** { *; }
--keep class com.hyperlyric.status.lyric.renderer.** { *; }
--keep class com.hyperlyric.status.lyric.animation.** { *; }
--keep class com.hyperlyric.status.notifgrid.model.** { *; }
--keep class com.hyperlyric.status.notifgrid.hook.** { *; }
--keep class com.hyperlyric.status.notifgrid.renderer.** { *; }
--keep class com.hyperlyric.status.HyperLyricApp { *; }
--keep class com.hyperlyric.status.ui.MainActivity { *; }
-
-# Keep modern libxposed API 101+ entry classes and java_init.list mapping
--dontwarn io.github.libxposed.**
--keep class io.github.libxposed.** { *; }
--adaptresourcefilecontents META-INF/xposed/java_init.list
--keep public class * extends io.github.libxposed.api.XposedModule {
+# Names and callback contracts referenced by the two framework entry lists.
+-keep,allowoptimization class com.hyperlyric.status.xposed.XposedEntry {
+    public <init>();
+    public void handleLoadPackage(...);
+}
+-keep,allowoptimization class com.hyperlyric.status.xposed.ModernXposedEntry {
+    public <init>();
+    public void onModuleLoaded(...);
+    public void onPackageReady(...);
+}
+-keep,allowoptimization class com.hyperlyric.status.ipc.LyricProvider {
     public <init>();
 }
+# Hooked by name: never inline or fold this method into its callers.
+-keep class com.hyperlyric.status.ModuleStatus {
+    public static boolean isSelfHooked();
+}
 
-# Keep legacy Xposed compileOnly API fallback references intact
+# Framework APIs are supplied at runtime, not packaged into the application.
 -dontwarn de.robv.android.xposed.**
--keep class de.robv.android.xposed.** { *; }
+-dontwarn io.github.libxposed.**
 
 # OkHttp / Okio optional platform dependencies
 -dontwarn okhttp3.**

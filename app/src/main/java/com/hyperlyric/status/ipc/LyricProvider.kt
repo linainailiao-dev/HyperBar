@@ -64,8 +64,7 @@ class LyricProvider : ContentProvider() {
                     album = extras.getString(IpcContract.KEY_ALBUM).orEmpty(),
                     durationMs = extras.getLong(IpcContract.KEY_DURATION_MS, 0L)
                 )
-                val rematch = extras.getBoolean(IpcContract.KEY_EXPLICIT_REMATCH, false)
-                matcher.start(arg, metadata, explicitRematch = rematch) { track, complete ->
+                matcher.start(arg, metadata) { track, complete ->
                     val code = if (complete) IpcContract.MATCH_COMPLETE else IpcContract.MATCH_PREVIEW
                     receiver.send(code, Bundle().apply {
                         if (track != null) putString(IpcContract.KEY_LYRIC_JSON, track.toJson())

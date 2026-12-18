@@ -19,16 +19,65 @@ object HookBridge {
 
     interface HookBackend {
         val frameworkInfo: String
-        fun hookAfter(method: Method, callback: (thisObject: Any?, args: Array<Any?>) -> Unit): Boolean
+        fun hookAfter(method: Method, callback: (thisObject: Any?, args: List<Any?>) -> Unit): Boolean
         /**
          * Intercepts before original method runs. Return `true` from [shouldSkipOriginal] to skip
          * the original method (returning null for void methods); return `false` to proceed normally.
          */
-        fun hookBeforeSkip(method: Method, shouldSkipOriginal: (thisObject: Any?, args: Array<Any?>) -> Boolean): Boolean
-        fun hookReplace(method: Method, replacement: (thisObject: Any?, args: Array<Any?>) -> Any?): Boolean
+        fun hookBeforeSkip(method: Method, shouldSkipOriginal: (thisObject: Any?, args: List<Any?>) -> Boolean): Boolean
+        fun hookReplace(method: Method, replacement: (thisObject: Any?, args: List<Any?>) -> Any?): Boolean
+        /**
+         * Wraps the original method so [after] is guaranteed to run in a `finally` path whenever
+         * [before] returns a non-null token (even if the original method throws).
+         */
+        fun hookAround(
+            method: Method,
+            before: (thisObject: Any?, args: List<Any?>) -> Any?,
+            after: (thisObject: Any?, args: List<Any?>, token: Any) -> Unit
+        ): Boolean
         fun log(msg: String)
         fun logError(msg: String, t: Throwable)
     }
+
+    /** Install a feature's hooks synchronously. Permanent boot hooks have no owner. */
+    internal class Hooks {
+        private val handles = ArrayList<() -> Unit>()
+        val isEmpty: Boolean get() = handles.isEmpty()
+
+        fun install(block: () -> Unit) {
+            val outer = installing.get()
+            installing.set(handles)
+            try {
+                block()
+            } finally {
+                if (outer == null) installing.remove() else installing.set(outer)
+            }
+        }
+
+        /** A failed attempt rolls back only the handles acquired in that attempt. */
+        fun installChecked(block: () -> Boolean): Boolean {
+            val start = handles.size
+            var committed = false
+            try {
+                install { committed = block() }
+                return committed
+            } finally {
+                if (!committed) releaseFrom(start)
+            }
+        }
+
+        fun clear() = releaseFrom(0)
+
+        private fun releaseFrom(start: Int) {
+            while (handles.size > start) {
+                val release = handles.removeAt(handles.lastIndex)
+                try { release() } catch (t: Throwable) { logError("unhook", t) }
+            }
+        }
+    }
+
+    private val installing = ThreadLocal<MutableList<() -> Unit>>()
+    internal fun trackUnhook(unhook: () -> Unit): Boolean = installing.get()?.add(unhook) == true
 
     private val MISSING_SENTINEL = Any()
     private val fieldCache = ConcurrentHashMap<Class<*>, ConcurrentHashMap<String, Any>>()
@@ -78,7 +127,32 @@ object HookBridge {
         null
     }
 
-    fun findMethodOrNull(cls: Class<*>, methodName: String, vararg paramTypes: Class<*>): Method? {
+    private data class Signature(
+        val owner: Class<*>, val name: String, val types: List<Class<*>?>,
+        val staticOnly: Boolean = false, val exact: Boolean = false
+    )
+    private val methods = ConcurrentHashMap<Signature, Any>()
+    internal val methodScans = java.util.concurrent.atomic.AtomicLong()
+
+    private inline fun cached(key: Signature, resolve: () -> Method?): Method? {
+        methods[key]?.let { return it as? Method }
+        return synchronized(methods) {
+            val value = methods[key] ?: run {
+                methodScans.incrementAndGet()
+                val found = resolve() ?: MISSING_SENTINEL
+                methods[key] = found
+                found
+            }
+            value as? Method
+        }
+    }
+
+    fun findMethodOrNull(cls: Class<*>, methodName: String, vararg paramTypes: Class<*>): Method? =
+        cached(Signature(cls, methodName, paramTypes.toList(), exact = true)) {
+            findExact(cls, methodName, *paramTypes)
+        }
+
+    private fun findExact(cls: Class<*>, methodName: String, vararg paramTypes: Class<*>): Method? {
         var cur: Class<*>? = cls
         while (cur != null) {
             try {
@@ -100,7 +174,7 @@ object HookBridge {
         cls: Class<*>,
         methodName: String,
         vararg paramTypes: Class<*>,
-        callback: (thisObject: Any?, args: Array<Any?>) -> Unit
+        callback: (thisObject: Any?, args: List<Any?>) -> Unit
     ): Boolean {
         val activeBackend = backend ?: return false
         val method = findMethodOrNull(cls, methodName, *paramTypes)
@@ -115,7 +189,7 @@ object HookBridge {
         cls: Class<*>,
         methodName: String,
         vararg paramTypes: Class<*>,
-        shouldSkipOriginal: (thisObject: Any?, args: Array<Any?>) -> Boolean
+        shouldSkipOriginal: (thisObject: Any?, args: List<Any?>) -> Boolean
     ): Boolean {
         val activeBackend = backend ?: return false
         val method = findMethodOrNull(cls, methodName, *paramTypes)
@@ -130,7 +204,7 @@ object HookBridge {
         cls: Class<*>,
         methodName: String,
         vararg paramTypes: Class<*>,
-        replacement: (thisObject: Any?, args: Array<Any?>) -> Any?
+        replacement: (thisObject: Any?, args: List<Any?>) -> Any?
     ): Boolean {
         val activeBackend = backend ?: return false
         val method = findMethodOrNull(cls, methodName, *paramTypes)
@@ -139,6 +213,22 @@ object HookBridge {
             return false
         }
         return activeBackend.hookReplace(method, replacement)
+    }
+
+    fun hookAround(
+        cls: Class<*>,
+        methodName: String,
+        vararg paramTypes: Class<*>,
+        before: (thisObject: Any?, args: List<Any?>) -> Any?,
+        after: (thisObject: Any?, args: List<Any?>, token: Any) -> Unit
+    ): Boolean {
+        val activeBackend = backend ?: return false
+        val method = findMethodOrNull(cls, methodName, *paramTypes)
+        if (method == null) {
+            log("Method not found for hookAround: ${cls.name}.$methodName(${paramTypes.joinToString { it.simpleName }})")
+            return false
+        }
+        return activeBackend.hookAround(method, before, after)
     }
 
     fun findFieldOrNull(cls: Class<*>, fieldName: String): Field? {
@@ -203,17 +293,23 @@ object HookBridge {
         }
     }
 
+    // Callers distinguish an absent method from a successful void invocation. Do not collect a
+    // stack trace on a cached miss or share a mutable Throwable between unrelated callers.
+    private class MissingMethod(name: String) : NoSuchMethodException(name) {
+        override fun fillInStackTrace(): Throwable = this
+    }
+
     @Throws(Throwable::class)
     fun callMethod(obj: Any, methodName: String, vararg args: Any?): Any? {
         val method = findCompatibleMethod(obj.javaClass, methodName, args, requireStatic = false)
-            ?: throw NoSuchMethodException("${obj.javaClass.name}.$methodName(${args.size} args)")
+            ?: throw MissingMethod("${obj.javaClass.name}.$methodName(${args.size} args)")
         return invokeUnwrapped(method, obj, args)
     }
 
     @Throws(Throwable::class)
     fun callStaticMethod(cls: Class<*>, methodName: String, vararg args: Any?): Any? {
         val method = findCompatibleMethod(cls, methodName, args, requireStatic = true)
-            ?: throw NoSuchMethodException("static ${cls.name}.$methodName(${args.size} args)")
+            ?: throw MissingMethod("static ${cls.name}.$methodName(${args.size} args)")
         return invokeUnwrapped(method, null, args)
     }
 
@@ -226,6 +322,15 @@ object HookBridge {
     }
 
     private fun findCompatibleMethod(
+        cls: Class<*>, methodName: String, args: Array<out Any?>, requireStatic: Boolean
+    ): Method? {
+        val types = if (args.isEmpty()) emptyList() else args.map { it?.javaClass }
+        return cached(Signature(cls, methodName, types, requireStatic)) {
+            scanCompatibleMethod(cls, methodName, args, requireStatic)
+        }
+    }
+
+    private fun scanCompatibleMethod(
         cls: Class<*>,
         methodName: String,
         args: Array<out Any?>,
