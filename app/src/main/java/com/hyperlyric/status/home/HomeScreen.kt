@@ -54,6 +54,7 @@ import com.hyperlyric.status.common.ui.ConfigSwitchRow
 import com.hyperlyric.status.common.ui.HookBadge
 import com.hyperlyric.status.common.ui.Md3Switch
 import com.hyperlyric.status.common.ui.SectionCard
+import com.hyperlyric.status.customclock.ui.CustomClockTile
 import com.hyperlyric.status.statusbarorder.ui.StatusBarOrderTile
 import com.hyperlyric.status.statusgrid.model.STATUS_ICON_GRID_VISIBLE
 
@@ -67,7 +68,8 @@ internal fun HomeHubContent(
     onOpenLyrics: () -> Unit,
     onOpenNotifGrid: () -> Unit,
     onOpenCombinedStatus: () -> Unit,
-    onOpenStatusBarOrder: () -> Unit
+    onOpenStatusBarOrder: () -> Unit,
+    onOpenCustomClock: () -> Unit
 ) {
     val active = status.isSystemUiConnected
     val standby = remember(config) { !SystemUiBindings.from(config).hasAnyActive }
@@ -146,8 +148,9 @@ internal fun HomeHubContent(
                                     }
                                     val combinedState = if (config.combinedStatus.enabled) " · 三合一开启" else ""
                                     val orderState = if (config.statusBarOrder.enabled) " · 排序开启" else ""
-                                    val clockSecState = if (config.showClockSeconds) " · 时间显秒" else ""
-                                    "$lyricState · $gridState$combinedState$orderState$clockSecState"
+                                    val customClockState = if (config.customClock.enabled) " · 蓝图时钟开启" else ""
+                                    val clockSecState = if (config.showClockSeconds && !config.customClock.enabled) " · 时间显秒" else ""
+                                    "$lyricState · $gridState$combinedState$orderState$customClockState$clockSecState"
                                 } else if (selfHooked) {
                                     "请确认作用域勾选了「系统界面 (com.android.systemui)」并重启系统界面"
                                 } else {
@@ -294,6 +297,16 @@ internal fun HomeHubContent(
                     showClockSeconds = config.showClockSeconds,
                     onToggle = { enabled -> configRepository.updateStatusBarOrder { it.copy(enabled = enabled) } },
                     onClick = onOpenStatusBarOrder
+                )
+
+                Spacer(Modifier.height(12.dp))
+                CustomClockTile(
+                    config = config.customClock,
+                    onToggle = { enabled ->
+                        if (enabled && config.customClock.presetId.isBlank()) onOpenCustomClock()
+                        else configRepository.updateCustomClock { it.copy(enabled = enabled) }
+                    },
+                    onClick = onOpenCustomClock
                 )
 
                 val showLyricDebug = config.lyric.enabled && status.currentMainLine.isNotBlank()

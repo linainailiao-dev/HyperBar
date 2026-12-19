@@ -24,7 +24,9 @@ internal data class LayoutPieceInput(
     val minWidth: Int = 0,
     val isPlaceholder: Boolean = false,
     // Only STATUS_ICONS needs its SystemUI slot to distinguish different icons in one group.
-    val iconSlot: String? = null
+    val iconSlot: String? = null,
+    val gridWidths: List<Int> = emptyList(),
+    val fixedGap: Boolean = false
 )
 
 internal data class LayoutPieceOutput(
@@ -57,6 +59,37 @@ internal data class DropTarget(
  * Kept free of `android.view.*` types so every edge case runs in offline JVM unit tests.
  */
 internal object StatusBarOrderPlanner {
+
+    /** Intersect, do not add: operator/privacy reservations may already include this inset. */
+    fun preserveOuterInsets(base: ZoneBounds, width: Int, start: Int, end: Int, rtl: Boolean): ZoneBounds {
+        val left = (if (rtl) end else start).coerceIn(base.leftStart, base.leftEnd)
+        val right = (width - if (rtl) start else end).coerceIn(base.rightStart, base.rightEnd)
+        return if (left == base.leftStart && right == base.rightEnd) base
+        else base.copy(leftStart = left, rightEnd = right)
+    }
+
+    /** Parent geometry only: a child may already carry a previous reorder offset. */
+    fun nativeOuterInset(
+        hostLeft: Int, hostWidth: Int, contentsWidth: Int, fromRight: Boolean,
+        hostPadding: Int, firstMargin: Int, fallback: Int
+    ): Int {
+        if (hostWidth <= 0 || hostLeft < 0 || hostLeft + hostWidth > contentsWidth) return fallback
+        val edge = if (fromRight) contentsWidth - hostLeft - hostWidth else hostLeft
+        return maxOf(fallback, edge + hostPadding + firstMargin)
+    }
+
+    /** Native status icons are end-aligned in their own host. The battery is a sibling,
+     * not another icon: the space between those slots is already in the host layout. */
+    fun nativeBatteryGap(
+        hostWidth: Int, endPadding: Int, batteryWidth: Int,
+        iconsLeft: Int, iconsWidth: Int, iconsEndPadding: Int, isRtl: Boolean, fallback: Int
+    ): Int {
+        if (hostWidth <= 0 || iconsWidth <= 0 || batteryWidth <= 0) return fallback
+        val iconsEnd = if (isRtl) hostWidth - iconsLeft else iconsLeft + iconsWidth
+        val gap = hostWidth - endPadding - batteryWidth - iconsEnd + iconsEndPadding
+        // Ignore stale frames while the two hosts are being measured independently.
+        return gap.takeIf { it in 0..maxOf(fallback * 2, iconsEndPadding) } ?: fallback
+    }
 
     fun classifyRightSlot(slot: String?, simpleName: String?): StatusBarItem = when {
         slot == "network_speed" || simpleName == "NetworkSpeedView" -> StatusBarItem.NETWORK_SPEED
@@ -298,21 +331,22 @@ internal object StatusBarOrderPlanner {
         }
         if (!island || required + inset <= zoneWidth) return inset
 
-        // Preserve the cutout/island clearance. First tighten inter-item gaps, then use
-        // only the safe part of the outer padding (never carrier/privacy reservations).
+        // Tighten internal gaps only. Borrowing from the outer inset before packZone
+        // drops icons would pin the surviving clock/battery against the screen edge.
+        fun slack(i: Int) = if (pieces[i].fixedGap) 0 else (gap(i) - minGapPx).coerceAtLeast(0)
         var availableGaps = 0
-        for (i in 1 until pieces.size) availableGaps += (gap(i) - minGapPx).coerceAtLeast(0)
+        for (i in 1 until pieces.size) availableGaps += slack(i)
         var take = minOf(required + inset - zoneWidth, availableGaps)
         for (i in 1 until pieces.size) {
             if (take == 0) break
-            val room = (gap(i) - minGapPx).coerceAtLeast(0)
+            val room = slack(i)
             if (room == 0) continue
             val delta = (take * room.toFloat() / availableGaps).roundToInt().coerceAtMost(room)
             if (delta != 0) setGap(i, gap(i) - delta)
             availableGaps -= room
             take -= delta
         }
-        return maxOf(-edgeRoom, minOf(inset, zoneWidth - required))
+        return inset
     }
 
     /**
@@ -426,7 +460,10 @@ internal object StatusBarOrderPlanner {
         val visible = BooleanArray(n) { pieces[it].width > 0 || pieces[it].flexible }
         val allocW = IntArray(n) { pieces[it].width.coerceAtLeast(0) }
 
-        fun span(i: Int): Int = if (!visible[i]) 0 else pieces[i].gapStart + allocW[i] + pieces[i].gapEnd
+        // Gaps adjoining a padded grid may give up their spare space before an entire
+        // group is dropped. Never tighten the iOS signal / type / battery gaps.
+        val gaps = IntArray(n) { pieces[it].gapStart + pieces[it].gapEnd }
+        fun span(i: Int): Int = if (!visible[i]) 0 else gaps[i] + allocW[i]
         fun totalSpan(): Int {
             var sum = 0
             var first = true
@@ -456,6 +493,25 @@ internal object StatusBarOrderPlanner {
                 excess -= span(i)
                 visible[i] = false
                 allocW[i] = 0
+            }
+        }
+
+        val grid = pieces.indexOfFirst { it.gridWidths.isNotEmpty() }
+        if (grid >= 0 && visible[grid] && excess > 0) {
+            excess = totalSpan() - avail
+            val next = (grid + 1 until n).firstOrNull { visible[it] }
+            val before = if ((0 until grid).any { visible[it] } && !pieces[grid].fixedGap) gaps[grid] else 0
+            val after = if (next != null && !pieces[next].fixedGap) gaps[next] else 0
+            val spare = before + after
+            // Only spend spacing if it buys another full group or badge.
+            val budget = allocW[grid] - excess
+            val fit = pieces[grid].gridWidths.firstOrNull { it <= budget + spare }
+            if (fit != null && fit > budget) {
+                val take = fit - budget
+                val first = (take / 2).coerceIn(maxOf(0, take - after), minOf(before, take))
+                gaps[grid] -= first
+                if (next != null) gaps[next] -= take - first
+                excess -= take
             }
         }
 
@@ -505,14 +561,22 @@ internal object StatusBarOrderPlanner {
             allocW[dropIdx] = 0
         }
 
+        if (grid >= 0 && visible[grid]) {
+            // Reclaim space after drops, then pack neighbours against real ink, not the
+            // arbitrary pixel budget that caused the renderer to switch to fewer groups.
+            val budget = allocW[grid] + avail - totalSpan()
+            allocW[grid] = pieces[grid].gridWidths.firstOrNull { it <= budget } ?: 0
+            visible[grid] = allocW[grid] > 0
+        }
         val first = visible.indexOfFirst { it }
         val leftX = IntArray(n)
         var cursor = if (packFromRight) zoneEnd else zoneStart
         val indices = if (packFromRight != reverseVisual) n - 1 downTo 0 else 0 until n
         for (i in indices) {
             if (!visible[i]) continue
-            val gapStart = if (i == first && i > 0) 0 else pieces[i].gapStart
-            val gapEnd = if (i == first && i > 0) 0 else pieces[i].gapEnd
+            val trimmed = pieces[i].gapStart + pieces[i].gapEnd - gaps[i]
+            val gapStart = if (i == first && i > 0) 0 else (pieces[i].gapStart - trimmed).coerceAtLeast(0)
+            val gapEnd = if (i == first && i > 0) 0 else gaps[i] - gapStart
             if (packFromRight) {
                 cursor -= gapEnd + allocW[i]
                 leftX[i] = cursor

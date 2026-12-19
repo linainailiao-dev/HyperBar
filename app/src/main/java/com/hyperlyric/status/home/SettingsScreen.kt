@@ -172,11 +172,12 @@ fun SettingsScreen(
             onDismissRequest = { showResetDialog = false },
             icon = { Icon(Icons.Rounded.Refresh, contentDescription = null) },
             title = { Text("重置所有模块配置？") },
-            text = { Text("将恢复状态栏双语歌词与通知四宫格为出厂默认参数（不影响当前应用主题外观）。") },
+            text = { Text("重置模块参数并停用自定义时钟。保留时钟项目、草稿、上次应用的版本和应用主题。") },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        configRepository.saveConfig(AppConfig())
+                        val clock = configRepository.getConfig().customClock
+                        configRepository.saveConfig(AppConfig(customClock = clock.copy(enabled = false)))
                         showResetDialog = false
                     }
                 ) {
@@ -331,7 +332,7 @@ fun SettingsScreen(
                 SettingsActionRow(
                     icon = Icons.Rounded.Build,
                     title = "重置模块默认参数",
-                    subtitle = "恢复状态栏双语歌词与通知四宫格的所有参数为推荐默认值",
+                    subtitle = "恢复模块默认值，保留时钟作品和应用主题",
                     onClick = { showResetDialog = true }
                 )
             }

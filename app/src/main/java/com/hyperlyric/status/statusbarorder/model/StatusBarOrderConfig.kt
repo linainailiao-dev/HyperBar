@@ -139,8 +139,25 @@ data class StatusBarOrderConfig(
         return sigIdx == 0 && batIdx == 3 && typeIdx in 1..2 && wifiIdx in 1..2
     }
 
+    // When unified ordering owns island avoidance, even contiguous iOS parts must be
+    // independently droppable. Otherwise a wider mapped label can evict the whole battery.
     fun needsIos26Split(combinedEnabled: Boolean, combinedStyle: CombinedStyle): Boolean =
-        enabled && combinedEnabled && combinedStyle == CombinedStyle.IOS26 && !isIos26ContiguousDefault()
+        enabled && combinedEnabled && combinedStyle == CombinedStyle.IOS26 &&
+            (isCrossSide || needsMobileSplit || !isIos26ContiguousDefault())
+
+    /** HyperOS puts the type first; the unsplit iOS drawable puts the signal first.
+     * Preserve that appearance when splitting only for width, never for a custom sequence. */
+    internal fun ios26PartOrder(order: List<StatusBarItem>): List<StatusBarItem> {
+        val i = order.indexOf(StatusBarItem.NETWORK_TYPE)
+        if (i < 0 || i + DEFAULT_IOS26_SLICE.size > order.size) return order
+        for (j in DEFAULT_IOS26_SLICE.indices) {
+            if (order[i + j] != DEFAULT_IOS26_SLICE[j]) return order
+        }
+        return order.toMutableList().apply {
+            this[i] = StatusBarItem.MOBILE_SIGNAL
+            this[i + 1] = StatusBarItem.NETWORK_TYPE
+        }
+    }
 
     fun needsUnifiedLayout(combinedEnabled: Boolean, combinedStyle: CombinedStyle): Boolean =
         isCrossSide || needsMobileSplit || needsIos26Split(combinedEnabled, combinedStyle)

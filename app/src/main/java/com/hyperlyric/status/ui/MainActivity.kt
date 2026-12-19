@@ -8,6 +8,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hyperlyric.status.common.config.ConfigRepository
 import com.hyperlyric.status.home.MainScreen
@@ -24,25 +27,21 @@ class MainActivity : ComponentActivity() {
         setContent {
             val themeConfig by configRepository.themeFlow.collectAsStateWithLifecycle()
             val darkTheme = resolveIsDarkTheme(themeConfig)
-
-            DisposableEffect(darkTheme) {
-                enableEdgeToEdge(
-                    statusBarStyle = if (darkTheme) {
-                        SystemBarStyle.dark(Color.TRANSPARENT)
-                    } else {
-                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
-                    },
-                    navigationBarStyle = if (darkTheme) {
-                        SystemBarStyle.dark(Color.TRANSPARENT)
-                    } else {
-                        SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
-                    }
-                )
+            var darkCanvas by remember { mutableStateOf(false) }
+            // Keep a single owner for system bar appearance, even on a theme change in fullscreen.
+            val darkBars = darkTheme || darkCanvas
+            DisposableEffect(darkBars) {
+                val style = if (darkBars) {
+                    SystemBarStyle.dark(Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(Color.TRANSPARENT, Color.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
                 onDispose {}
             }
 
             HyperBarTheme(themeConfig = themeConfig) {
-                MainScreen(configRepository = configRepository)
+                MainScreen(configRepository = configRepository, onDarkCanvasChanged = { darkCanvas = it })
             }
         }
     }

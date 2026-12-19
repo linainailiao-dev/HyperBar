@@ -1,5 +1,7 @@
 package com.hyperlyric.status.statusbarorder.model
 
+import com.hyperlyric.status.notifgrid.model.NotifGridConfig
+import com.hyperlyric.status.notifgrid.model.NotifGridLayout
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,6 +10,182 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class StatusBarOrderPlannerTest {
+
+    @Test fun partialNotificationGroupsKeepTheSameGapToBothNeighbours() {
+        val bounds = ZoneBounds(30, 250, 350, 570)
+        val contentWidths = listOf(18, 18, 39, 39, 67, 67, 88, 88)
+        for (rtl in listOf(false, true)) for ((index, width) in contentWidths.withIndex()) {
+            val widths = NotifGridLayout(NotifGridConfig(), 2f, index + 1).slotWidths(8)
+            val expected = 8 + width
+            val start = if (rtl) 0 else 8
+            val end = if (rtl) 8 else 0
+            val parts = listOf(
+                LayoutPieceInput(0, StatusBarItem.CLOCK, 60),
+                LayoutPieceInput(1, StatusBarItem.NOTIFICATIONS, widths.first(), start, end,
+                    flexible = true, minWidth = widths.last(), gridWidths = widths),
+                LayoutPieceInput(2, StatusBarItem.NETWORK_SPEED, 25, start, end)
+            )
+            val out = StatusBarOrderPlanner.planDualZoneLayout(rtl, bounds, parts, emptyList())
+            assertTrue(out.all { it.visible })
+            assertEquals(expected, out[1].allocatedWidthPx)
+            val ordered = out.sortedBy { it.targetLeftPx }
+            for ((a, b) in ordered.zipWithNext()) {
+                assertEquals(8, b.targetLeftPx - a.targetLeftPx - a.allocatedWidthPx)
+            }
+        }
+    }
+
+    @Test fun eightNotificationsUseTheLargestCompleteSlotBeforeNetworkSpeed() {
+        val layout = NotifGridLayout(NotifGridConfig(), 1.5f, 8)
+        val widths = layout.slotWidths(6)
+        assertEquals(listOf(72, 36), widths)
+        for (rtl in listOf(false, true)) for (available in 175..236) {
+            fun part(i: Int, item: StatusBarItem, w: Int, gap: Int) = LayoutPieceInput(
+                i, item, w, if (rtl) 0 else gap, if (rtl) gap else 0
+            )
+            val left = listOf(
+                part(0, StatusBarItem.CLOCK, 60, 0),
+                part(1, StatusBarItem.NOTIFICATIONS, 72, 6).copy(
+                    flexible = true, minWidth = widths.last(), gridWidths = widths),
+                part(2, StatusBarItem.NETWORK_SPEED, 25, 6),
+                part(3, StatusBarItem.STATUS_ICONS, 21, 3), part(4, StatusBarItem.STATUS_ICONS, 21, 2)
+            )
+            val b = ZoneBounds(60, 60 + available, 600 - available, 600)
+            val out = StatusBarOrderPlanner.planDualZoneLayout(rtl, b, left, emptyList())
+            val grid = out[1]
+            val speed = out[2]
+            assertTrue(out.all { it.visible })
+            assertEquals(if (available >= 204) 72 else 36, grid.allocatedWidthPx)
+            val ink = layout.plan(grid.allocatedWidthPx - 6).totalWidthPx + 6
+            val gap = if (rtl) grid.targetLeftPx - speed.targetLeftPx - 25
+                else speed.targetLeftPx - grid.targetLeftPx - ink
+            assertTrue("$rtl $available $gap", gap in 0..6)
+        }
+    }
+
+    @Test fun splitIosGapsSurviveIslandPressureAndMappedLabelRemoval() {
+        for (rtl in listOf(false, true)) for (width in 40..185) {
+            fun part(i: Int, item: StatusBarItem, w: Int, gap: Int) = LayoutPieceInput(
+                i, item, w, if (rtl) 0 else gap, if (rtl) gap else 0, fixedGap = i >= 2
+            )
+            val pieces = mutableListOf(part(0, StatusBarItem.STATUS_ICONS, 20, 0),
+                part(1, StatusBarItem.MOBILE_SIGNAL, 28, 5),
+                part(2, StatusBarItem.NETWORK_TYPE, 36, 7), part(3, StatusBarItem.BATTERY, 40, 7))
+            val planner = StatusBarOrderPlanner
+            planner.fitZone(pieces, width, true, rtl, 0, 0, 1, true)
+            val bounds = ZoneBounds(60, 60 + width, 600 - width, 600)
+            val out = planner.planDualZoneLayout(rtl, bounds, emptyList(), pieces)
+            assertTrue(out[3].visible)
+            assertEquals(width >= 75, out[1].visible)
+            assertEquals(width >= 118, out[2].visible)
+            val parts = out.drop(1).filter { it.visible }.sortedBy { it.targetLeftPx }
+            for ((a,b) in parts.zipWithNext()) assertEquals(7, b.targetLeftPx - a.targetLeftPx - a.allocatedWidthPx)
+        }
+    }
+
+
+    @Test
+    fun islandOverflowNeverBorrowsTheOuterEdgeForIconsThatWillBeDropped() {
+        val pieces = mutableListOf(
+            LayoutPieceInput(0, StatusBarItem.CLOCK, 60),
+            LayoutPieceInput(1, StatusBarItem.NETWORK_SPEED, 25, gapStart = 8),
+            LayoutPieceInput(2, StatusBarItem.STATUS_ICONS, 32, gapStart = 8),
+            LayoutPieceInput(3, StatusBarItem.NOTIFICATIONS, 32, gapStart = 8, flexible = true, minWidth = 28)
+        )
+        val inset = StatusBarOrderPlanner.fitZone(pieces, 96, false, false, 0, 38, 2, true)
+        assertEquals(0, inset)
+        val result = StatusBarOrderPlanner.planDualZoneLayout(false, ZoneBounds(60, 156, 440, 520), pieces, emptyList())
+        assertEquals(60, result.first().targetLeftPx)
+        assertTrue(result.first().visible)
+        assertFalse(result[2].visible)
+    }
+
+    @Test
+    fun dualIslandAndMappedNetworkShrinkAndRestoreWithoutOverlapInEitherDirection() {
+        val planner = StatusBarOrderPlanner
+        for (rtl in listOf(false, true)) {
+            for (width in (200 downTo 42) + (42..200)) {
+                fun piece(id: Int, type: StatusBarItem, w: Int, gap: Int = 5) = LayoutPieceInput(
+                    id, type, w, gapStart = if (rtl) 0 else gap, gapEnd = if (rtl) gap else 0
+                )
+                val left = mutableListOf(
+                    piece(0, StatusBarItem.CLOCK, 60, 0), piece(1, StatusBarItem.NETWORK_SPEED, 25),
+                    piece(2, StatusBarItem.STATUS_ICONS, 30), piece(3, StatusBarItem.STATUS_ICONS, 20)
+                )
+                val right = mutableListOf(
+                    piece(4, StatusBarItem.MOBILE_SIGNAL, 28, 0),
+                    piece(5, StatusBarItem.NETWORK_TYPE, if (width % 2 == 0) 35 else 98),
+                    piece(6, StatusBarItem.BATTERY, 42)
+                )
+                assertEquals(0, planner.fitZone(left, width, false, rtl, 0, 32, 2, true))
+                assertEquals(0, planner.fitZone(right, width, true, rtl, 0, 32, 2, true))
+                val bounds = ZoneBounds(60, 60 + width, 510 - width, 510)
+                val output = planner.planDualZoneLayout(rtl, bounds, left, right)
+                val battery = output[6]
+                assertTrue(battery.visible)
+                assertEquals(if (rtl) 60 else 510 - 42, battery.targetLeftPx)
+                if (width >= 72) assertTrue(output[4].visible)
+                if (width >= 178) assertTrue(output.all { it.visible })
+                val shown = output.filter { it.visible }.sortedBy { it.targetLeftPx }
+                for (part in shown) {
+                    val zoneLeft = (part.id < left.size) != rtl
+                    val from = if (zoneLeft) bounds.leftStart else bounds.rightStart
+                    assertTrue(part.targetLeftPx >= from)
+                    assertTrue(part.targetLeftPx + part.allocatedWidthPx <= from + width)
+                }
+                for ((a, b) in shown.zipWithNext()) {
+                    assertTrue(a.targetLeftPx + a.allocatedWidthPx <= b.targetLeftPx)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun speedCrossingCutoutLeavesRestingClockNotificationsAndBluetoothInPlace() {
+        val planner = StatusBarOrderPlanner
+        val base = ZoneBounds(54, 330, 390, 654)
+        val start = planner.nativeOuterInset(54, 276, 720, false, 2, 2, 54)
+        val bounds = planner.preserveOuterInsets(base, 720, start, 66, false)
+        val clock = LayoutPieceInput(0, StatusBarItem.CLOCK, 60)
+        val notif = LayoutPieceInput(1, StatusBarItem.NOTIFICATIONS, 66, gapStart = 4)
+        val speed = LayoutPieceInput(2, StatusBarItem.NETWORK_SPEED, 25, gapStart = 4)
+        val bluetooth = LayoutPieceInput(3, StatusBarItem.STATUS_ICONS, 22, gapStart = 2)
+        val batteryGap = planner.nativeBatteryGap(172, 0, 104, 0, 66, 0, false, 6)
+        val battery = LayoutPieceInput(4, StatusBarItem.BATTERY, 104, gapStart = batteryGap)
+        fun positions(onLeft: Boolean): Map<Int, Int> {
+            val left = if (onLeft) listOf(clock, notif, speed) else listOf(clock, notif)
+            val right = if (onLeft) listOf(bluetooth.copy(gapStart = 0), battery)
+                else listOf(speed.copy(gapStart = 0), bluetooth, battery)
+            return planner.planDualZoneLayout(false, bounds, left, right).associate { it.id to it.targetLeftPx }
+        }
+        val expected = mapOf(0 to 58, 1 to 122, 3 to 526, 4 to 550)
+        for (move in listOf(false, true, false, true, false)) {
+            assertEquals(expected, positions(move).filterKeys { it != speed.id })
+        }
+    }
+
+    @Test
+    fun rtlEdgesAndBatteryGapMirrorNativeContainers() {
+        val planner = StatusBarOrderPlanner
+        val start = planner.nativeOuterInset(390, 276, 720, true, 2, 2, 54)
+        assertEquals(58, start)
+        assertEquals(ZoneBounds(66, 330, 390, 662),
+            planner.preserveOuterInsets(ZoneBounds(54, 330, 390, 666), 720, start, 66, true))
+        assertEquals(2, planner.nativeBatteryGap(172, 0, 104, 106, 66, 0, true, 6))
+        assertEquals(0, planner.nativeBatteryGap(172, 0, 104, 0, 68, 0, false, 6))
+    }
+
+    @Test
+    fun nativeInsetsDoNotAccumulateOrConsumeIslandAndPrivacySpace() {
+        val planner = StatusBarOrderPlanner
+        val base = ZoneBounds(80, 215, 505, 630)
+        assertEquals(base, planner.preserveOuterInsets(base, 720, 58, 66, false))
+        val applied = planner.preserveOuterInsets(base, 720, 88, 99, false)
+        assertEquals(ZoneBounds(88, 215, 505, 621), applied)
+        assertEquals(applied, planner.preserveOuterInsets(applied, 720, 88, 99, false))
+        assertEquals(54, planner.nativeOuterInset(0, 0, 720, false, 0, 4, 54))
+        assertEquals(6, planner.nativeBatteryGap(172, 0, 104, 0, 100, 0, false, 6))
+    }
 
     @Test
     fun classifyRightSlotMapsKnownSlotsAndFallback() {

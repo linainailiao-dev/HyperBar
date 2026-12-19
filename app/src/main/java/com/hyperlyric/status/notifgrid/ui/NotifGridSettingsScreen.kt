@@ -309,8 +309,8 @@ internal fun NotifGridSettingsScreen(
                 item {
                     SectionCard(title = "尺寸微调与共存策略", badge = "实时热生效") {
                         ConfigSwitchRow(
-                            title = "仅 2 条通知时单行排布 (1×2)",
-                            subtitle = "关闭则始终按标准 2×2 网格从左上开始填充",
+                            title = "每组只有 2 个图标时横排",
+                            subtitle = "关闭时上下排列，只占一列。单个图标始终居中，只占一格。",
                             checked = grid.compactTwoIcons,
                             onCheckedChange = { c ->
                                 onUpdate { it.copy(compactTwoIcons = c) }

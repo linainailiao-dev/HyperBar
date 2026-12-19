@@ -955,6 +955,14 @@ internal class BatteryHost(
         if (view.parent !== parent) {
             (view.parent as? ViewGroup)?.removeView(view)
             parent.addView(view, ViewGroup.LayoutParams(partW, batH))
+        } else {
+            // The next parent measure must not restore the previous 5G / Wi-Fi width.
+            val lp = view.layoutParams
+            if (lp.width != partW || lp.height != batH) {
+                lp.width = partW
+                lp.height = batH
+                view.layoutParams = lp
+            }
         }
         if (view.visibility != View.VISIBLE) view.visibility = View.VISIBLE
         if (view.alpha != battery.alpha) view.alpha = battery.alpha

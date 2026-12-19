@@ -28,6 +28,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -41,6 +42,7 @@ import com.hyperlyric.status.home.update.ReleaseUpdateInfo
 import com.hyperlyric.status.home.update.UpdateCheckResult
 import com.hyperlyric.status.home.update.UpdateChecker
 import com.hyperlyric.status.combinedstatus.ui.CombinedStatusScreen
+import com.hyperlyric.status.customclock.ui.CustomClockScreen
 import com.hyperlyric.status.lyric.ui.LyricSettingsScreen
 import com.hyperlyric.status.notifgrid.ui.NotifGridSettingsScreen
 import com.hyperlyric.status.statusbarorder.ui.StatusBarOrderScreen
@@ -57,12 +59,13 @@ private enum class DetailPage {
     LYRICS,
     NOTIF_GRID,
     COMBINED_STATUS,
-    STATUS_BAR_ORDER
+    STATUS_BAR_ORDER,
+    CUSTOM_CLOCK
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun MainScreen(configRepository: ConfigRepository) {
+fun MainScreen(configRepository: ConfigRepository, onDarkCanvasChanged: (Boolean) -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val config by configRepository.configFlow.collectAsStateWithLifecycle()
@@ -78,7 +81,7 @@ fun MainScreen(configRepository: ConfigRepository) {
     }
 
     var selectedTab by remember { mutableStateOf(RootTab.HOME) }
-    var detailPage by remember { mutableStateOf(DetailPage.NONE) }
+    var detailPage by rememberSaveable { mutableStateOf(DetailPage.NONE) }
     var isTestingRealStatusBar by remember { mutableStateOf(false) }
 
     // GitHub update check state
@@ -202,6 +205,13 @@ fun MainScreen(configRepository: ConfigRepository) {
             onBack = { detailPage = DetailPage.NONE }
         )
 
+        DetailPage.CUSTOM_CLOCK -> CustomClockScreen(
+            config = config.customClock,
+            repository = configRepository,
+            onFullscreenChanged = onDarkCanvasChanged,
+            onBack = { detailPage = DetailPage.NONE }
+        )
+
         DetailPage.NONE -> {
             Scaffold(
                 containerColor = MaterialTheme.colorScheme.background,
@@ -283,7 +293,8 @@ fun MainScreen(configRepository: ConfigRepository) {
                         onOpenLyrics = { detailPage = DetailPage.LYRICS },
                         onOpenNotifGrid = { detailPage = DetailPage.NOTIF_GRID },
                         onOpenCombinedStatus = { detailPage = DetailPage.COMBINED_STATUS },
-                        onOpenStatusBarOrder = { detailPage = DetailPage.STATUS_BAR_ORDER }
+                        onOpenStatusBarOrder = { detailPage = DetailPage.STATUS_BAR_ORDER },
+                        onOpenCustomClock = { detailPage = DetailPage.CUSTOM_CLOCK }
                     )
 
                     RootTab.SETTINGS -> SettingsScreen(

@@ -49,7 +49,7 @@ class LyricProvider : ContentProvider() {
                     }
                 }
                 Bundle().apply {
-                    putString(IpcContract.KEY_CONFIG_JSON, configRepo.getConfig().toJson())
+                    putString(IpcContract.KEY_CONFIG_JSON, configRepo.getConfig().toSystemUiJson())
                 }
             }
 

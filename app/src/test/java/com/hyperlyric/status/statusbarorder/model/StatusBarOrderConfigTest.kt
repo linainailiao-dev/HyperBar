@@ -31,7 +31,7 @@ class StatusBarOrderConfigTest {
             rightIds = listOf("wifi", "mobile", "network_speed", "status_icons", "battery")
         )
         assertTrue(cfg.enabled)
-        assertEquals(listOf(StatusBarItem.NOTIFICATIONS, StatusBarItem.CLOCK), cfg.leftOrder)
+        assertEquals(listOf(StatusBarItem.NOTIFICATIONS, StatusBarItem.CLOCK, StatusBarItem.LYRIC), cfg.leftOrder)
         assertEquals(
             listOf(
                 StatusBarItem.WIFI,
@@ -55,7 +55,7 @@ class StatusBarOrderConfigTest {
             rightIds = listOf("wifi", "battery")
         )
         assertEquals(
-            listOf(StatusBarItem.CLOCK, StatusBarItem.WIFI, StatusBarItem.NOTIFICATIONS),
+            listOf(StatusBarItem.CLOCK, StatusBarItem.LYRIC, StatusBarItem.WIFI, StatusBarItem.NOTIFICATIONS),
             cfg.leftOrder
         )
         assertEquals(
@@ -106,7 +106,25 @@ class StatusBarOrderConfigTest {
     }
 
     @Test
-    fun ios26SplitTriggersOnlyWhenEnabledAndIos26AndNonContiguous() {
+    fun crossSideIosOrderingKeepsTheBatteryIndependentOfMappedLabels() {
+        val default = StatusBarOrderConfig(enabled = true).withNetworkLabels("", "5GA", "")
+        assertFalse(default.needsIos26Split(true, CombinedStyle.IOS26))
+        val cfg = default.moveItemTo(StatusBarItem.NETWORK_SPEED, BarSide.LEFT, 1)
+            .moveItemTo(StatusBarItem.STATUS_ICONS, BarSide.LEFT, 2)
+        assertTrue(cfg.isIos26ContiguousDefault())
+        assertTrue(cfg.needsUnifiedLayout(true, CombinedStyle.IOS26))
+        assertTrue(cfg.needsIos26Split(true, CombinedStyle.IOS26))
+        assertFalse(cfg.needsIos26Split(true, CombinedStyle.CAPSULE))
+        assertFalse(cfg.copy(enabled = false).needsIos26Split(true, CombinedStyle.IOS26))
+        assertEquals(listOf(StatusBarItem.MOBILE_SIGNAL, StatusBarItem.NETWORK_TYPE,
+            StatusBarItem.WIFI, StatusBarItem.BATTERY), cfg.ios26PartOrder(cfg.rightOrder))
+        assertEquals(StatusBarItem.NETWORK_TYPE, cfg.rightOrder.first())
+        val custom = cfg.moveItemTo(StatusBarItem.BATTERY, BarSide.RIGHT, 1)
+        assertEquals(custom.rightOrder, custom.ios26PartOrder(custom.rightOrder))
+    }
+
+    @Test
+    fun ios26SplitTracksUnifiedOrderingAndKeepsSameSideFastPath() {
         val movedSpeed = StatusBarOrderConfig(enabled = true)
             .moveItemTo(StatusBarItem.STATUS_ICONS, BarSide.RIGHT, 0)
         assertTrue(movedSpeed.isIos26ContiguousDefault())
@@ -126,7 +144,9 @@ class StatusBarOrderConfigTest {
             )
         )
         assertTrue(iosNativeOrder.isIos26ContiguousDefault())
-        assertFalse(iosNativeOrder.needsIos26Split(true, CombinedStyle.IOS26))
+        assertTrue(iosNativeOrder.needsMobileSplit)
+        assertTrue(iosNativeOrder.needsIos26Split(true, CombinedStyle.IOS26))
+        assertEquals(iosNativeOrder.rightOrder, iosNativeOrder.ios26PartOrder(iosNativeOrder.rightOrder))
 
         val splitBattery = StatusBarOrderConfig(enabled = true)
             .moveItemTo(StatusBarItem.BATTERY, BarSide.RIGHT, 2)
@@ -143,6 +163,7 @@ class StatusBarOrderConfigTest {
     fun moveToggleEmptySideControlCenterOrderAndReset() {
         var cfg = StatusBarOrderConfig(enabled = true)
         cfg = cfg.moveItemTo(StatusBarItem.CLOCK, BarSide.RIGHT, 99)
+        cfg = cfg.moveItemTo(StatusBarItem.LYRIC, BarSide.RIGHT, 0)
         cfg = cfg.moveItemTo(StatusBarItem.NOTIFICATIONS, BarSide.RIGHT, 0)
         assertTrue(cfg.leftOrder.isEmpty())
         assertEquals(StatusBarItem.entries.size, cfg.rightOrder.size)
@@ -150,6 +171,7 @@ class StatusBarOrderConfigTest {
         assertEquals(StatusBarItem.NOTIFICATIONS, cfg.rightOrder.first())
 
         val cc = cfg.controlCenterOrder
+        assertFalse(StatusBarItem.LYRIC in cc)
         assertFalse(StatusBarItem.CLOCK in cc)
         assertFalse(StatusBarItem.NOTIFICATIONS in cc)
         assertEquals(StatusBarOrderConfig.DEFAULT_RIGHT, cc)
@@ -164,8 +186,10 @@ class StatusBarOrderConfigTest {
         assertEquals(StatusBarItem.WIFI, toggledBack.rightOrder.first())
 
         val movedAdj = StatusBarOrderConfig(enabled = true).moveAdjacent(StatusBarItem.CLOCK, 1)
-        assertEquals(listOf(StatusBarItem.NOTIFICATIONS, StatusBarItem.CLOCK), movedAdj.leftOrder)
-        assertEquals(movedAdj, movedAdj.moveAdjacent(StatusBarItem.CLOCK, 1))
+        assertEquals(listOf(StatusBarItem.LYRIC, StatusBarItem.CLOCK, StatusBarItem.NOTIFICATIONS), movedAdj.leftOrder)
+        val atEnd = movedAdj.moveAdjacent(StatusBarItem.CLOCK, 1)
+        assertEquals(listOf(StatusBarItem.LYRIC, StatusBarItem.NOTIFICATIONS, StatusBarItem.CLOCK), atEnd.leftOrder)
+        assertEquals(atEnd, atEnd.moveAdjacent(StatusBarItem.CLOCK, 1))
 
         val reset = cfg.resetOrder()
         assertTrue(reset.enabled)

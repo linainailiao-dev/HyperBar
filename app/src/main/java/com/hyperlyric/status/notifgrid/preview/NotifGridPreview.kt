@@ -35,7 +35,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hyperlyric.status.common.ui.SectionCard
 import com.hyperlyric.status.notifgrid.model.NotifGridConfig
-import com.hyperlyric.status.notifgrid.model.NotifGridMode
+import com.hyperlyric.status.notifgrid.model.NotifGridLayout
+import com.hyperlyric.status.statusgrid.hook.computeStatusIconGridPlan
 import com.hyperlyric.status.statusgrid.model.StatusIconGridConfig
 import com.hyperlyric.status.statusgrid.ui.ComposeStatusIconGridPreviewStrip
 import kotlin.math.min
@@ -84,31 +85,17 @@ internal fun NotifGridPreviewCard(
     val pillBg = if (lightMode) Color(0x160F172A) else Color(0x26FFFFFF)
     val pillBorder = if (lightMode) Color(0x220F172A) else Color(0x30FFFFFF)
     val items = SAMPLE_NOTIF_ICONS.take(sampleCount)
-
-    // Estimate width savings for whichever side is currently focused
-    val activeCount = if (focusStatusIcons) statusSampleCount else sampleCount
+    // Use dp as the layout unit here. The preview and the on-device strip share cell counts,
+    // partial groups, padding and badge placement.
+    val geometry = NotifGridLayout(grid, 1f, items.size)
+    val plan = geometry.plan(Int.MAX_VALUE)
+    val activeCount = if (focusStatusIcons) statusSampleCount else items.size
     val activeEnabled = if (focusStatusIcons) statusGrid.enabled else grid.enabled
-    val activeMode = if (focusStatusIcons) statusGrid.mode else grid.mode
-    val activeMini = if (focusStatusIcons) statusGrid.miniIconSizeDp else grid.miniIconSizeDp
-    val activeCellGap = if (focusStatusIcons) statusGrid.cellGapDp else grid.cellGapDp
-    val activeGroupGap = if (focusStatusIcons) statusGrid.groupGapDp else grid.groupGapDp
-    val activeMaxGroups = if (focusStatusIcons) statusGrid.maxGroups else grid.maxGroups
-
     val nativeWidthDp = if (activeCount == 0) 0 else activeCount * 15 + (activeCount - 1) * 5
-    val usePill = activeMode == NotifGridMode.PILL_2X2 || activeMode == NotifGridMode.SINGLE_BADGE
-    val singleClusterDp = activeMini * 2f + activeCellGap + if (usePill) 4.4f else 0f
     val gridWidthDp = when {
-        activeCount == 0 -> 0
         !activeEnabled -> nativeWidthDp
-        activeMode == NotifGridMode.SMART_HYBRID && activeCount == 1 -> 15
-        activeMode == NotifGridMode.SINGLE_BADGE -> singleClusterDp.roundToInt()
-        else -> {
-            val shown = min(activeCount, activeMaxGroups * 4)
-            val groups = (shown + 3) / 4
-            var w = groups * singleClusterDp + (groups - 1) * activeGroupGap
-            if (activeCount > shown) w += activeGroupGap + 19f
-            w.roundToInt()
-        }
+        focusStatusIcons -> computeStatusIconGridPlan(activeCount, statusGrid, Int.MAX_VALUE, 1f).totalWidthPx
+        else -> plan.totalWidthPx
     }
     val savedPct = if (nativeWidthDp > 0 && activeEnabled) {
         ((1f - gridWidthDp.toFloat() / nativeWidthDp.toFloat()) * 100f).roundToInt().coerceAtLeast(0)
@@ -193,7 +180,8 @@ internal fun NotifGridPreviewCard(
                     } else {
                         ComposeNotifGridStrip(
                             items = items,
-                            grid = grid,
+                            geometry = geometry,
+                            plan = plan,
                             fgColor = fgColor,
                             pillBg = pillBg,
                             pillBorder = pillBorder
@@ -345,15 +333,16 @@ internal fun NotifGridPreviewCard(
 @Composable
 private fun ComposeNotifGridStrip(
     items: List<SampleNotifIcon>,
-    grid: NotifGridConfig,
+    geometry: NotifGridLayout,
+    plan: NotifGridLayout.Plan,
     fgColor: Color,
     pillBg: Color,
     pillBorder: Color
 ) {
-    if (grid.mode == NotifGridMode.SMART_HYBRID && items.size == 1) {
+    if (geometry.singleNormalIcon) {
         Box(
             modifier = Modifier
-                .size(15.dp)
+                .size(geometry.miniPx.dp)
                 .clip(RoundedCornerShape(4.dp))
                 .background(items[0].color),
             contentAlignment = Alignment.Center
@@ -363,106 +352,53 @@ private fun ComposeNotifGridStrip(
         return
     }
 
-    val usePill = grid.mode == NotifGridMode.PILL_2X2 || grid.mode == NotifGridMode.SINGLE_BADGE
-    val miniDp = grid.miniIconSizeDp.dp
-    val cellGap = grid.cellGapDp.dp
-    val groupGap = grid.groupGapDp.dp
-
-    if (grid.mode == NotifGridMode.SINGLE_BADGE) {
-        val hasMore = items.size > 4
-        val chunk = if (hasMore) items.take(3) else items
-        val moreLabel = if (items.size - 3 > 9) "9+" else "+${items.size - 3}"
-        SingleClusterBox(
-            chunk = chunk,
-            moreBadgeText = if (hasMore) moreLabel else null,
-            usePill = true,
-            compactTwo = grid.compactTwoIcons && !hasMore && chunk.size <= 2,
-            miniDp = miniDp,
-            cellGap = cellGap,
-            fgColor = fgColor,
-            pillBg = pillBg,
-            pillBorder = pillBorder
-        )
-        return
-    }
-
-    val maxShown = grid.maxGroups.coerceIn(1, 3) * 4
-    val shown = items.take(maxShown)
-    val overflow = (items.size - shown.size).coerceAtLeast(0)
+    val cellGap = geometry.cellGapPx.dp
+    val boxMod = if (geometry.pillPadPx > 0f) {
+        Modifier
+            .clip(RoundedCornerShape(5.dp))
+            .background(pillBg)
+            .border(0.75.dp, pillBorder, RoundedCornerShape(5.dp))
+            .padding(geometry.pillPadPx.dp)
+    } else Modifier
 
     Row(
-        horizontalArrangement = Arrangement.spacedBy(groupGap),
+        horizontalArrangement = Arrangement.spacedBy(geometry.groupGapPx.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        for (i in shown.indices step 4) {
-            val chunk = shown.subList(i, min(i + 4, shown.size))
-            SingleClusterBox(
-                chunk = chunk,
-                moreBadgeText = null,
-                usePill = usePill,
-                compactTwo = grid.compactTwoIcons && chunk.size <= 2,
-                miniDp = miniDp,
-                cellGap = cellGap,
-                fgColor = fgColor,
-                pillBg = pillBg,
-                pillBorder = pillBorder
-            )
+        val label = if (plan.overflowCount > 9) "9+" else "+${plan.overflowCount}"
+        for (g in 0 until plan.visibleClusterCount) {
+            val cluster = geometry.cluster(g)
+            Column(modifier = boxMod, verticalArrangement = Arrangement.spacedBy(cellGap)) {
+                for (row in 0 until cluster.rows) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(cellGap)) {
+                        val first = row * cluster.columns
+                        for (slot in first until min(first + cluster.columns, cluster.cells)) {
+                            val more = plan.useSingleCellOverflow && slot == 3
+                            MiniCell(
+                                if (more) null else items[4 * g + slot], if (more) label else null,
+                                geometry.miniPx.dp, fgColor, pillBg
+                            )
+                        }
+                    }
+                }
+            }
         }
-        if (overflow > 0) {
+        if (plan.overflowBadgeW > 0f) {
             Box(
                 modifier = Modifier
+                    .width(plan.overflowBadgeW.dp)
                     .height(14.dp)
                     .clip(RoundedCornerShape(99.dp))
-                    .background(pillBg)
-                    .padding(horizontal = 4.dp),
+                    .background(pillBg),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = "+$overflow",
+                    text = "+${plan.overflowCount}",
                     color = fgColor,
                     fontSize = 8.sp,
                     fontWeight = FontWeight.Bold,
                     lineHeight = 9.sp
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SingleClusterBox(
-    chunk: List<SampleNotifIcon>,
-    moreBadgeText: String?,
-    usePill: Boolean,
-    compactTwo: Boolean,
-    miniDp: androidx.compose.ui.unit.Dp,
-    cellGap: androidx.compose.ui.unit.Dp,
-    fgColor: Color,
-    pillBg: Color,
-    pillBorder: Color
-) {
-    val boxMod = if (usePill) {
-        Modifier
-            .clip(RoundedCornerShape(5.dp))
-            .background(pillBg)
-            .border(0.75.dp, pillBorder, RoundedCornerShape(5.dp))
-            .padding(2.dp)
-    } else {
-        Modifier
-    }
-
-    Column(
-        modifier = boxMod,
-        verticalArrangement = Arrangement.spacedBy(cellGap)
-    ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(cellGap)) {
-            MiniCell(chunk.getOrNull(0), null, miniDp, fgColor, pillBg)
-            MiniCell(chunk.getOrNull(1), null, miniDp, fgColor, pillBg)
-        }
-        if (!compactTwo) {
-            Row(horizontalArrangement = Arrangement.spacedBy(cellGap)) {
-                MiniCell(chunk.getOrNull(2), null, miniDp, fgColor, pillBg)
-                MiniCell(chunk.getOrNull(3), moreBadgeText, miniDp, fgColor, pillBg)
             }
         }
     }
@@ -510,9 +446,6 @@ private fun MiniCell(
                     lineHeight = 6.sp
                 )
             }
-        }
-        else -> {
-            Spacer(modifier = Modifier.size(size))
         }
     }
 }

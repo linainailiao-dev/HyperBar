@@ -16,7 +16,7 @@ import android.graphics.drawable.Drawable
 import android.util.SparseArray
 import android.view.View
 import com.hyperlyric.status.notifgrid.model.NotifGridConfig
-import com.hyperlyric.status.notifgrid.model.NotifGridMode
+import com.hyperlyric.status.notifgrid.model.NotifGridLayout
 import kotlin.math.ceil
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -40,6 +40,7 @@ class NotifGridClusterView(context: Context) : View(context) {
     private var icons: List<IconItem> = emptyList()
     private var tintColor: Int = Color.WHITE
     private var maxAvailableWidthPx: Int = Int.MAX_VALUE
+    private var hasOrderedSlot = false
 
     private val pillFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val pillStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -57,7 +58,8 @@ class NotifGridClusterView(context: Context) : View(context) {
     private val savedBounds = Rect()
     private val badgeMetrics = Paint.FontMetrics()
     private val tintFilters = SparseArray<PorterDuffColorFilter>()
-    private var drawPlan = LayoutPlan()
+    private var geometry = NotifGridLayout(config, density, 0)
+    private var drawPlan = geometry.plan(0)
     private var badgeLabel = ""
 
     private var lastRenderedGroupCount: Int = 0
@@ -72,6 +74,8 @@ class NotifGridClusterView(context: Context) : View(context) {
     fun applyConfig(newConfig: NotifGridConfig) {
         if (config == newConfig) return
         config = newConfig
+        geometry = NotifGridLayout(config, density, icons.size)
+        updateDrawPlan()
         requestLayout()
         invalidate()
     }
@@ -83,10 +87,13 @@ class NotifGridClusterView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun setMaxAvailableWidthPx(maxWidthPx: Int) {
+    fun setMaxAvailableWidthPx(maxWidthPx: Int, ordered: Boolean = false) {
         val safe = maxWidthPx.coerceAtLeast(0)
-        if (maxAvailableWidthPx != safe) {
+        if (maxAvailableWidthPx != safe || hasOrderedSlot != ordered) {
+            hasOrderedSlot = ordered
             maxAvailableWidthPx = safe
+            // A new slot can take effect after onLayout but before this frame is drawn.
+            updateDrawPlan()
             requestLayout()
             invalidate()
         }
@@ -111,7 +118,11 @@ class NotifGridClusterView(context: Context) : View(context) {
                 tintFilters.put(color, PorterDuffColorFilter(color, PorterDuff.Mode.SRC_IN))
             }
         }
-        if (sizeChanged) requestLayout()
+        if (sizeChanged) {
+            geometry = NotifGridLayout(config, density, icons.size)
+            updateDrawPlan()
+            requestLayout()
+        }
         invalidate()
     }
 
@@ -120,6 +131,23 @@ class NotifGridClusterView(context: Context) : View(context) {
     fun getIconCount(): Int = icons.size
 
     fun getMeasuredContentWidthPx(): Int = computeDesiredWidthPx(maxAvailableWidthPx)
+
+    // Cache only numbers, never a View callback in a layout snapshot. Recompute on padding changes.
+    private var cachedGeometry: NotifGridLayout? = null
+    private var cachedPadding = -1
+    private var cachedWidths = emptyList<Int>()
+    internal val slotWidthsPx: List<Int>
+        get() {
+            val padding = paddingLeft + paddingRight
+            if (cachedGeometry !== geometry || cachedPadding != padding) {
+                cachedGeometry = geometry
+                cachedPadding = padding
+                cachedWidths = geometry.slotWidths(padding)
+            }
+            return cachedWidths
+        }
+    internal val minimumSlotPx get() = slotWidthsPx.lastOrNull() ?: 0
+    internal val preferredSlotPx get() = slotWidthsPx.firstOrNull() ?: 0
 
     private var summaryCount = -1
     private var summaryWidth = -1
@@ -157,132 +185,23 @@ class NotifGridClusterView(context: Context) : View(context) {
         }
     }
 
-    private data class LayoutPlan(
-        val singleNormalIcon: Boolean = false,
-        val useSingleCellOverflow: Boolean = false,
-        val visibleClusterCount: Int = 0,
-        val overflowCount: Int = 0,
-        val totalWidthPx: Int = 0,
-        val clusterWidthPx: Float = 0f,
-        val clusterHeightPx: Float = 0f,
-        val miniPx: Float = 0f,
-        val cellGapPx: Float = 0f,
-        val groupGapPx: Float = 0f,
-        val pillPadPx: Float = 0f,
-        val overflowBadgeW: Float = 0f
-    )
-
-    private fun buildLayoutPlan(budgetPx: Int): LayoutPlan {
-        val count = icons.size
-        if (count == 0 || budgetPx <= 0) return LayoutPlan()
-
-        val miniPx = config.miniIconSizeDp * density
-        val cellGapPx = config.cellGapDp * density
-        val groupGapPx = config.groupGapDp * density
-        val usePill = config.mode == NotifGridMode.PILL_2X2 || config.mode == NotifGridMode.SINGLE_BADGE
-        val pillPadPx = if (usePill) 2.2f * density else 0f
-
-        // Smart hybrid mode: keep a single notification at full normal status-bar size
-        if (config.mode == NotifGridMode.SMART_HYBRID && count == 1) {
-            val normalPx = 15f * density
-            val w = ceil(normalPx).toInt()
-            return LayoutPlan(
-                singleNormalIcon = true,
-                visibleClusterCount = 1,
-                totalWidthPx = min(w, budgetPx),
-                clusterWidthPx = normalPx,
-                clusterHeightPx = normalPx,
-                miniPx = normalPx
-            )
-        }
-
-        val clusterW = miniPx * 2f + cellGapPx + pillPadPx * 2f
-        val clusterH = miniPx * 2f + cellGapPx + pillPadPx * 2f
-
-        // Single-cluster +N mode (or tight space where only 1 cluster fits!)
-        if (config.mode == NotifGridMode.SINGLE_BADGE) {
-            val w = ceil(clusterW).toInt()
-            return LayoutPlan(
-                useSingleCellOverflow = count > 4,
-                visibleClusterCount = 1,
-                overflowCount = (count - 3).coerceAtLeast(0),
-                totalWidthPx = min(w, budgetPx),
-                clusterWidthPx = clusterW,
-                clusterHeightPx = clusterH,
-                miniPx = miniPx,
-                cellGapPx = cellGapPx,
-                groupGapPx = groupGapPx,
-                pillPadPx = pillPadPx
-            )
-        }
-
-        val maxGroupsByConfig = config.maxGroups.coerceIn(1, 3)
-        val neededGroups = ((count + 3) / 4).coerceAtMost(maxGroupsByConfig)
-        val overflowBadgeW = 19f * density
-
-        // Fit as many groups as possible inside budgetPx (never overflowing into HyperIsland!)
-        var fitGroups = neededGroups
-        while (fitGroups > 1) {
-            val shown = min(count, fitGroups * 4)
-            val hasRem = count > shown
-            val reqW = fitGroups * clusterW + (fitGroups - 1) * groupGapPx +
-                if (hasRem) (groupGapPx + overflowBadgeW) else 0f
-            if (reqW <= budgetPx + 1f) break
-            fitGroups--
-        }
-
-        val shownCount = min(count, fitGroups * 4)
-        val remaining = (count - shownCount).coerceAtLeast(0)
-
-        // If even 1 group + trailing +N pill won't fit in tight width, fold +N into the 4th cell!
-        if (fitGroups == 1 && remaining > 0 && (clusterW + groupGapPx + overflowBadgeW > budgetPx)) {
-            return LayoutPlan(
-                useSingleCellOverflow = true,
-                visibleClusterCount = 1,
-                overflowCount = count - 3,
-                totalWidthPx = min(ceil(clusterW).toInt(), budgetPx),
-                clusterWidthPx = clusterW,
-                clusterHeightPx = clusterH,
-                miniPx = miniPx,
-                cellGapPx = cellGapPx,
-                groupGapPx = groupGapPx,
-                pillPadPx = pillPadPx
-            )
-        }
-
-        val totalW = fitGroups * clusterW + (fitGroups - 1) * groupGapPx +
-            if (remaining > 0) (groupGapPx + overflowBadgeW) else 0f
-
-        return LayoutPlan(
-            visibleClusterCount = fitGroups,
-            overflowCount = remaining,
-            totalWidthPx = min(ceil(totalW).toInt(), budgetPx),
-            clusterWidthPx = clusterW,
-            clusterHeightPx = clusterH,
-            miniPx = miniPx,
-            cellGapPx = cellGapPx,
-            groupGapPx = groupGapPx,
-            pillPadPx = pillPadPx,
-            overflowBadgeW = overflowBadgeW
-        )
-    }
-
     private fun computeDesiredWidthPx(budgetPx: Int): Int {
         val pad = paddingLeft + paddingRight
         val innerBudget = if (budgetPx == Int.MAX_VALUE) Int.MAX_VALUE else (budgetPx - pad).coerceAtLeast(0)
-        val plan = buildLayoutPlan(innerBudget)
+        val plan = geometry.plan(innerBudget)
         return if (plan.totalWidthPx <= 0) 0 else plan.totalWidthPx + pad
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val parentMode = MeasureSpec.getMode(widthMeasureSpec)
         val parentSize = MeasureSpec.getSize(widthMeasureSpec)
-        val budget = when (parentMode) {
-            MeasureSpec.EXACTLY, MeasureSpec.AT_MOST -> min(parentSize, maxAvailableWidthPx)
-            else -> maxAvailableWidthPx
-        }
+        // The native frame is measured for the original side. In unified mode this child
+        // is positioned directly in contents, and may have a wider slot on its new side.
+        val ordered = hasOrderedSlot && maxAvailableWidthPx != Int.MAX_VALUE
+        val budget = if (ordered || parentMode == MeasureSpec.UNSPECIFIED) maxAvailableWidthPx
+            else min(parentSize, maxAvailableWidthPx)
         val desiredW = computeDesiredWidthPx(budget)
-        val measuredW = if (parentMode == MeasureSpec.EXACTLY) parentSize else resolveSize(desiredW, widthMeasureSpec)
+        val measuredW = if (ordered) desiredW else resolveSize(desiredW, widthMeasureSpec)
         val minH = ceil((config.miniIconSizeDp * 2f + config.cellGapDp + 6f) * density).toInt() + paddingTop + paddingBottom
         val measuredH = resolveSize(minH, heightMeasureSpec)
         setMeasuredDimension(measuredW, measuredH)
@@ -290,8 +209,12 @@ class NotifGridClusterView(context: Context) : View(context) {
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
+        updateDrawPlan()
+    }
+
+    private fun updateDrawPlan() {
         val innerW = (min(width, maxAvailableWidthPx) - paddingLeft - paddingRight).coerceAtLeast(0)
-        drawPlan = buildLayoutPlan(innerW)
+        drawPlan = geometry.plan(innerW)
         val count = drawPlan.overflowCount
         badgeLabel = when {
             count <= 0 -> ""
@@ -314,68 +237,64 @@ class NotifGridClusterView(context: Context) : View(context) {
         if (plan.visibleClusterCount <= 0 || plan.totalWidthPx <= 0) return
 
         val centerY = height / 2f
-        val startX = paddingLeft.toFloat()
+        // A narrowed ordered slot is clipped from the start edge until remeasurement.
+        val startX = if (layoutDirection == LAYOUT_DIRECTION_RTL) {
+            (width - paddingRight - plan.totalWidthPx).toFloat()
+        } else paddingLeft.toFloat()
 
         // Smart hybrid single normal icon
-        if (plan.singleNormalIcon) {
-            val size = plan.miniPx
+        if (geometry.singleNormalIcon) {
+            val size = geometry.miniPx
             val left = startX
             val top = centerY - size / 2f
             drawIconItem(canvas, icons[0], left, top, size)
             return
         }
 
-        val usePill = config.mode == NotifGridMode.PILL_2X2 || config.mode == NotifGridMode.SINGLE_BADGE
+        val usePill = geometry.pillPadPx > 0f
         val pillRadius = 5f * density
         var cursorX = startX
 
         for (g in 0 until plan.visibleClusterCount) {
             val baseIdx = g * 4
+            val cluster = geometry.cluster(g)
             val isSingleCellMore = plan.useSingleCellOverflow && g == 0
-            val chunkEnd = if (isSingleCellMore) min(3, icons.size) else min(baseIdx + 4, icons.size)
-            val chunkCount = (chunkEnd - baseIdx).coerceAtLeast(0)
-            val singleRow = !isSingleCellMore && config.compactTwoIcons && chunkCount in 1..2
-
-            val actualClusterH = if (singleRow) {
-                plan.miniPx + plan.pillPadPx * 2f
-            } else {
-                plan.clusterHeightPx
-            }
-            val clusterTop = centerY - actualClusterH / 2f
+            val chunkCount = if (isSingleCellMore) 3 else cluster.cells
+            val clusterTop = centerY - cluster.heightPx / 2f
 
             if (usePill) {
-                tempRectF.set(cursorX, clusterTop, cursorX + plan.clusterWidthPx, clusterTop + actualClusterH)
+                tempRectF.set(cursorX, clusterTop, cursorX + cluster.widthPx, clusterTop + cluster.heightPx)
                 canvas.drawRoundRect(tempRectF, pillRadius, pillRadius, pillFillPaint)
                 canvas.drawRoundRect(tempRectF, pillRadius, pillRadius, pillStrokePaint)
             }
 
-            val innerLeft = cursorX + plan.pillPadPx
-            val innerTop = clusterTop + plan.pillPadPx
+            val innerLeft = cursorX + geometry.pillPadPx
+            val innerTop = clusterTop + geometry.pillPadPx
 
             for (slot in 0 until chunkCount) {
-                val col = slot % 2
-                val row = if (singleRow) 0 else (slot / 2)
-                val x = innerLeft + col * (plan.miniPx + plan.cellGapPx)
-                val y = innerTop + row * (plan.miniPx + plan.cellGapPx)
-                drawIconItem(canvas, icons[baseIdx + slot], x, y, plan.miniPx)
+                val col = slot % cluster.columns
+                val row = slot / cluster.columns
+                val x = innerLeft + col * (geometry.miniPx + geometry.cellGapPx)
+                val y = innerTop + row * (geometry.miniPx + geometry.cellGapPx)
+                drawIconItem(canvas, icons[baseIdx + slot], x, y, geometry.miniPx)
             }
 
             // 4th cell "+N" badge in single-cluster overflow mode
             if (isSingleCellMore && plan.overflowCount > 0) {
-                val x = innerLeft + (plan.miniPx + plan.cellGapPx)
-                val y = innerTop + (plan.miniPx + plan.cellGapPx)
-                val r = plan.miniPx * 0.28f
-                tempRectF.set(x, y, x + plan.miniPx, y + plan.miniPx)
+                val x = innerLeft + (geometry.miniPx + geometry.cellGapPx)
+                val y = innerTop + (geometry.miniPx + geometry.cellGapPx)
+                val r = geometry.miniPx * 0.28f
+                tempRectF.set(x, y, x + geometry.miniPx, y + geometry.miniPx)
                 canvas.drawRoundRect(tempRectF, r, r, badgeBgPaint)
                 val label = badgeLabel
-                badgeTextPaint.textSize = plan.miniPx * 0.66f
+                badgeTextPaint.textSize = geometry.miniPx * 0.66f
                 val fm = badgeMetrics
                 badgeTextPaint.getFontMetrics(fm)
-                val baseline = y + (plan.miniPx - fm.bottom - fm.top) / 2f
-                canvas.drawText(label, x + plan.miniPx / 2f, baseline, badgeTextPaint)
+                val baseline = y + (geometry.miniPx - fm.bottom - fm.top) / 2f
+                canvas.drawText(label, x + geometry.miniPx / 2f, baseline, badgeTextPaint)
             }
 
-            cursorX += plan.clusterWidthPx + plan.groupGapPx
+            cursorX += cluster.widthPx + geometry.groupGapPx
         }
 
         // Trailing "+N" pill badge when multiple clusters overflow
@@ -384,8 +303,7 @@ class NotifGridClusterView(context: Context) : View(context) {
             val top = centerY - badgeH / 2f
             val label = badgeLabel
             badgeTextPaint.textSize = 8.5f * density
-            val textW = badgeTextPaint.measureText(label)
-            val pillW = (textW + 7f * density).coerceAtLeast(16f * density).coerceAtMost(plan.overflowBadgeW + 6f * density)
+            val pillW = plan.overflowBadgeW
             tempRectF.set(cursorX, top, cursorX + pillW, top + badgeH)
             canvas.drawRoundRect(tempRectF, badgeH / 2f, badgeH / 2f, badgeBgPaint)
             val fm = badgeMetrics

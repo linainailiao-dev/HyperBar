@@ -22,7 +22,8 @@ internal class SystemUiConfigChange(
     val rebind = old == null || old.lyrics != plan.lyrics || old.notificationGrid != plan.notificationGrid ||
         old.combined != plan.combined || old.statusGrid != plan.statusGrid ||
         old.statusBarOrderNeedsIsland != plan.statusBarOrderNeedsIsland
-    val clockSeconds = previous?.showClockSeconds != next.showClockSeconds
+    val clockSeconds = old?.clockSeconds != plan.clockSeconds
+    val customClock = previous?.customClock != next.customClock
     val bar = lyrics || rebind || old?.needsClockVisibility != plan.needsClockVisibility
-    val outputs = bar || order || combined || notificationGrid || statusGrid || clockSeconds
+    val outputs = bar || order || combined || notificationGrid || statusGrid || clockSeconds || customClock
 }

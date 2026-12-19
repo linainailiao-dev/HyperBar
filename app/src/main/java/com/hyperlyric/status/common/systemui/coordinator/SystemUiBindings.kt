@@ -15,10 +15,11 @@ internal data class SystemUiBindings(
     val needsClockVisibility: Boolean,
     val statusBarOrder: Boolean = false,
     val statusBarOrderNeedsIsland: Boolean = false,
-    val clockSeconds: Boolean = false
+    val clockSeconds: Boolean = false,
+    val customClock: Boolean = false
 ) {
     val needsBar get() = lyrics || notificationGrid || combined || statusGrid || statusBarOrderNeedsIsland
-    val hasAnyActive get() = needsBar || statusBarOrder || clockSeconds
+    val hasAnyActive get() = needsBar || statusBarOrder || clockSeconds || customClock
 
     companion object {
         fun from(config: AppConfig) = SystemUiBindings(
@@ -33,7 +34,8 @@ internal data class SystemUiBindings(
             config.statusBarOrder.enabled,
             config.statusBarOrder.isActive &&
                 config.statusBarOrder.needsUnifiedLayout(config.combinedStatus.enabled, config.combinedStatus.style),
-            config.showClockSeconds
+            config.showClockSeconds && !config.customClock.enabled,
+            config.customClock.enabled
         )
     }
 }

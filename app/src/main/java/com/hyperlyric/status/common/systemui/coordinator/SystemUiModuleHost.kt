@@ -8,6 +8,7 @@ import com.hyperlyric.status.common.config.AppConfig
 import com.hyperlyric.status.common.hook.HookBridge
 import com.hyperlyric.status.common.ipc.SystemUiStatus
 import com.hyperlyric.status.common.systemui.StatusBarClockSecondsHook
+import com.hyperlyric.status.customclock.hook.CustomClockHook
 import com.hyperlyric.status.lyric.hook.HyperOsStatusBarHook
 import com.hyperlyric.status.lyric.island.LeftIslandClickAction
 import com.hyperlyric.status.lyric.media.SystemMediaTracker
@@ -35,7 +36,9 @@ internal class SystemUiModuleHost {
     var notifGridHook: HyperOsNotifGridHook? = null
     var statusGridHook: HyperOsStatusIconGridHook? = null
     var clockSecondsHook: StatusBarClockSecondsHook? = null
+    var customClockHook: CustomClockHook? = null
 
+    private var lastContext: Context? = null
     var bindings: SystemUiBindings? = null
     var appliedConfig: AppConfig? = null
     var screenInteractive: Boolean = true; private set
@@ -66,6 +69,7 @@ internal class SystemUiModuleHost {
             if (bindings?.combined == true) combinedHook?.attachToStatusBar(sb)
             if (bindings?.statusBarOrder == true) statusBarOrderHook?.attachToStatusBar(sb)
             if (bindings?.clockSeconds == true) clockSecondsHook?.attachToStatusBar(sb)
+            if (bindings?.customClock == true) customClockHook?.attachToStatusBar(sb)
             callbacks.onStatusBarAttached(sb, sbHook)
         }
         sbHook.onBarDetached = {
@@ -76,6 +80,7 @@ internal class SystemUiModuleHost {
             gridHook.onTintChanged(color)
             rightGridHook?.onTintChanged(color)
             combinedHook?.onTint(color)
+            customClockHook?.onTintChanged(color)
         }
         sbHook.onIslandChanged = { showing, rect ->
             gridHook.onIslandUpdated(showing, rect)
@@ -88,7 +93,10 @@ internal class SystemUiModuleHost {
         sbHook.onBeforeStatusBarDraw = gridHook::beforeStatusBarDraw
         sbHook.onLeftIslandClicked = callbacks::onLeftIslandClicked
         sbHook.onLyricDisplayChanged = callbacks::onLyricDisplayChanged
-        sbHook.onClockVisibilityChanged = { clock -> clockSecondsHook?.onClockVisibilityChanged(clock) }
+        sbHook.onClockVisibilityChanged = { clock ->
+            clockSecondsHook?.onClockVisibilityChanged(clock)
+            customClockHook?.onClockVisibilityChanged(clock)
+        }
 
         statusBarHook = sbHook
         notifGridHook = gridHook
@@ -103,12 +111,14 @@ internal class SystemUiModuleHost {
         statusGridHook?.setScreenInteractive(interactive)
         combinedHook?.setScreenInteractive(interactive)
         clockSecondsHook?.setScreenInteractive(interactive)
+        customClockHook?.setScreenInteractive(lastContext, interactive)
     }
 
     fun onUserPresent() {
         notifGridHook?.requestRefresh()
         statusGridHook?.requestRefresh()
         clockSecondsHook?.onUserPresent()
+        customClockHook?.onUserPresent()
     }
 
     fun syncOutputs(
@@ -119,6 +129,7 @@ internal class SystemUiModuleHost {
         onStatusChanged: () -> Unit
     ) {
         val plan = change.plan
+        lastContext = ctx.applicationContext ?: ctx
         if (change.notificationGrid) notifGridHook?.updateConfig(appConfig.notifGrid)
         if (change.statusGrid) {
             if (plan.statusGrid) statusGridHook?.activateAfterUnlock()
@@ -130,8 +141,14 @@ internal class SystemUiModuleHost {
         }
         if (change.bar) statusBarHook?.updateConfig(appConfig.lyric, plan, change.rebind)
         if (change.order) updateOrdering(loader, appConfig, change.rebind || orderNeedsSignals)
+        if (change.customClock && !plan.customClock) {
+            customClockHook?.update(ctx, loader, appConfig.customClock)
+        }
         if (change.clockSeconds) {
             (if (plan.clockSeconds) ensureClockSecondsHook() else clockSecondsHook)?.update(loader, plan.clockSeconds)
+        }
+        if (change.customClock && plan.customClock) {
+            ensureCustomClockHook().update(ctx, loader, appConfig.customClock)
         }
     }
 
@@ -141,6 +158,14 @@ internal class SystemUiModuleHost {
         ).also {
             it.setScreenInteractive(screenInteractive)
             clockSecondsHook = it
+        }
+
+    private fun ensureCustomClockHook(): CustomClockHook =
+        customClockHook ?: CustomClockHook(
+            onClockLayoutChanged = { statusBarHook?.refreshCoexistenceLayout() }
+        ).also {
+            it.setScreenInteractive(lastContext, screenInteractive)
+            customClockHook = it
         }
 
     fun retryPendingOutputs(
@@ -172,6 +197,11 @@ internal class SystemUiModuleHost {
             (clockSecondsHook == null || clockSecondsHook?.needsInstallRetry == true)
         ) {
             ensureClockSecondsHook().update(loader, true)
+        }
+        if (alreadyUpdated?.customClock != true && plan.customClock &&
+            (customClockHook == null || customClockHook?.needsInstallRetry == true)
+        ) {
+            ensureCustomClockHook().update(ctx, loader, current.customClock)
         }
     }
 
@@ -305,6 +335,9 @@ internal class SystemUiModuleHost {
         statusGridHook = null
         clockSecondsHook?.reset()
         clockSecondsHook = null
+        customClockHook?.reset()
+        customClockHook = null
+        lastContext = null
         bindings = null
         appliedConfig = null
         screenInteractive = true

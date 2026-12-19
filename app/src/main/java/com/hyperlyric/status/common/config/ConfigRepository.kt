@@ -8,6 +8,9 @@ import com.hyperlyric.status.common.ipc.SystemUiStatus
 import com.hyperlyric.status.common.systemui.SystemUiRestart
 import com.hyperlyric.status.home.theme.AppThemeConfig
 import com.hyperlyric.status.combinedstatus.model.CombinedStatusConfig
+import com.hyperlyric.status.customclock.model.CustomClockConfig
+import com.hyperlyric.status.customclock.project.ClockLivePreview
+import com.hyperlyric.status.customclock.project.ClockProjectStore
 import com.hyperlyric.status.lyric.model.LyricConfig
 import com.hyperlyric.status.lyric.model.TimedLyricTrack
 import com.hyperlyric.status.notifgrid.model.NotifGridConfig
@@ -24,6 +27,17 @@ class ConfigRepository private constructor(private val appContext: Context) {
 
     private val _configFlow = MutableStateFlow(readConfigFromDisk())
     val configFlow: StateFlow<AppConfig> = _configFlow.asStateFlow()
+
+    internal val clockProjects by lazy { ClockProjectStore(appContext) }
+
+    internal fun finishClockMigration(firstSelection: String) {
+        if (prefs.getBoolean(KEY_CLOCK_MIGRATED, false)) return
+        val current = getConfig()
+        val clock = current.customClock.copy(presetId = firstSelection, savedStyles = emptyList())
+        val next = current.copy(customClock = clock)
+        prefs.edit().putString(KEY_CONFIG, next.toJson()).putBoolean(KEY_CLOCK_MIGRATED, true).apply()
+        _configFlow.value = next
+    }
 
     init {
         if (prefs.contains(KEY_STATUS)) prefs.edit().remove(KEY_STATUS).apply()
@@ -86,6 +100,21 @@ class ConfigRepository private constructor(private val appContext: Context) {
         saveConfig(current.copy(statusBarOrder = transform(current.statusBarOrder).normalized()))
     }
 
+    fun updateCustomClock(transform: (CustomClockConfig) -> CustomClockConfig) {
+        val current = getConfig()
+        val updated = transform(current.customClock)
+        if (updated === current.customClock) return
+        saveConfig(current.copy(customClock = updated.normalized()))
+    }
+
+    /** Use the existing foreground, replace-pending queue without committing drag frames. */
+    internal fun clockPreview(id: String) = ClockLivePreview(id, { getConfig().customClock }) { clock ->
+        val current = getConfig()
+        if (current.customClock.enabled && current.customClock.presetId == id) {
+            broadcastConfigToSystemUi(current.copy(customClock = clock).toSystemUiJson())
+        }
+    }
+
     fun updateStatusBarOrderAndClockSeconds(
         orderTransform: (StatusBarOrderConfig) -> StatusBarOrderConfig,
         showClockSeconds: Boolean
@@ -118,7 +147,7 @@ class ConfigRepository private constructor(private val appContext: Context) {
             current.copy(
                 statusBarOrder = order.normalized(),
                 showClockSeconds = showClockSeconds
-            ).toJson()
+            ).toSystemUiJson()
         )
     }
 
@@ -126,7 +155,7 @@ class ConfigRepository private constructor(private val appContext: Context) {
         _configFlow.value = config
         val json = config.toJson()
         prefs.edit().putString(KEY_CONFIG, json).apply()
-        broadcastConfigToSystemUi(json)
+        broadcastConfigToSystemUi(if (config.customClock.savedStyles.isEmpty()) json else config.toSystemUiJson())
     }
 
     fun getStatus(): SystemUiStatus = _statusFlow.value
@@ -210,6 +239,7 @@ class ConfigRepository private constructor(private val appContext: Context) {
     companion object {
         private const val PREFS_NAME = "hyper_status_lyric_prefs"
         private const val KEY_CONFIG = "lyric_config_json"
+        private const val KEY_CLOCK_MIGRATED = "clock_projects_migrated"
         private const val KEY_STATUS = "systemui_status_json"
         private const val KEY_THEME = "app_theme_config_json"
         private const val KEY_AUTO_CHECK_UPDATE = "auto_check_github_update"

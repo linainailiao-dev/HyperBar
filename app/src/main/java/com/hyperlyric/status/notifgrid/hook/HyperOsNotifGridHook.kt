@@ -428,7 +428,7 @@ class HyperOsNotifGridHook(
         val gv = gridViewRef?.get() ?: return
         val ext = externalMaxWidthPx
         if (ext != null) {
-            gv.setMaxAvailableWidthPx(ext)
+            gv.setMaxAvailableWidthPx(ext, ordered = true)
             return
         }
         // The fullscreen frame is measured beside status icons, not by the left LinearLayout.
