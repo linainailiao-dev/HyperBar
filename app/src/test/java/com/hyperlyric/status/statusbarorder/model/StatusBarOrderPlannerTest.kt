@@ -13,7 +13,7 @@ class StatusBarOrderPlannerTest {
 
     @Test fun partialNotificationGroupsKeepTheSameGapToBothNeighbours() {
         val bounds = ZoneBounds(30, 250, 350, 570)
-        val contentWidths = listOf(18, 18, 39, 39, 67, 67, 88, 88)
+        val contentWidths = listOf(18, 18, 39, 39, 79, 67, 88, 88)
         for (rtl in listOf(false, true)) for ((index, width) in contentWidths.withIndex()) {
             val widths = NotifGridLayout(NotifGridConfig(), 2f, index + 1).slotWidths(8)
             val expected = 8 + width

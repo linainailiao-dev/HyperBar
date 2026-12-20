@@ -5,6 +5,7 @@ import com.hyperlyric.status.customclock.model.CompiledClockConfig
 import com.hyperlyric.status.customclock.model.CustomClockCompiler
 import com.hyperlyric.status.customclock.model.CustomClockConfig
 import com.hyperlyric.status.customclock.model.CustomClockGraph
+import com.hyperlyric.status.customclock.model.moveComponent
 
 /** Only explicit Apply may switch the selected project or turn the clock on. */
 internal fun CustomClockConfig.isLiveProject(id: String) = enabled && presetId == id
@@ -18,17 +19,13 @@ internal fun ClockProject.configAfterSave(current: CustomClockConfig, apply: Boo
 /** A pending drag overlays only the source offsets, not the wiring canvas coordinates. */
 internal fun CustomClockGraph.previewDrag(moving: ClockNode?): CustomClockGraph {
     if (moving == null) return this
-    return copy(nodes = nodes.map { node ->
-        if (node.id == moving.id && node.type.isPositionSource) {
-            node.positioned(moving.oxDp, moving.oyDp)
-        } else node
-    })
+    return moveComponent(moving.id, moving.oxDp, moving.oyDp)
 }
 
 /** Compare both real charging states. Moving a wiring card or adding an unconnected node
  * should not rebind SystemUI. The simulated charge switch is deliberately not an input. */
 private fun CustomClockGraph.output() = CustomClockCompiler.compile(this).let { normal ->
-    normal to if (usesCharging) CustomClockCompiler.compile(this, charging = true) else normal
+    normal to if (normal.usesCharging) CustomClockCompiler.compile(this, charging = true) else normal
 }
 
 /** One foreground editing session. No frame is persisted. Always restore the latest commit,
@@ -55,7 +52,7 @@ internal class ClockLivePreview(
         val next = graph.previewDrag(moving)
         if ((last?.graph ?: base.graph) == next) return
         val output = next.output()
-        if (output.first.layers.isEmpty()) {
+        if (!output.first.hasDisplayContent) {
             restore()
             return
         }

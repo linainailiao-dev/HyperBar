@@ -1,5 +1,7 @@
 package com.hyperlyric.status.notifgrid.model
 
+import com.hyperlyric.status.common.model.NotifGridMode
+
 import org.junit.Assert.assertEquals
 import org.junit.Test
 

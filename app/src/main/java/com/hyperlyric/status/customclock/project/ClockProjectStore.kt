@@ -1,49 +1,118 @@
 package com.hyperlyric.status.customclock.project
 
 import android.content.Context
+import com.hyperlyric.status.common.config.ConfigRepository
+import com.hyperlyric.status.common.ipc.IpcDiagnostics
 import com.hyperlyric.status.customclock.model.CustomClockConfig
 import com.hyperlyric.status.customclock.model.CustomClockGraph
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
-import org.json.JSONArray
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
-/** Private app data. Only the applied snapshot goes in the cross-process configuration. */
-internal class ClockProjectStore(context: Context) {
-    private val prefs = context.getSharedPreferences("clock_projects", Context.MODE_PRIVATE)
+internal interface ClockProjectDisk {
+    operator fun get(key: String): String?
+    fun commit(changes: Map<String, String?>): Boolean
+}
 
-    // Commit the first library before retiring savedStyles. If interrupted between the two
-    // commits, reuse the same IDs on retry instead of importing everything a second time.
-    suspend fun open(config: CustomClockConfig): ClockMigration = withContext(Dispatchers.IO) {
-        val index = prefs.getString("index", null)
-        if (index == null) {
-            val migration = migrateClockProjects(config, System.currentTimeMillis())
-            val editor = prefs.edit().putString("firstSelection", migration.selectedId)
-            migration.projects.forEach { editor.putString("doc:${it.id}", it.toLocalJson()) }
-            check(editor.putString("index", JSONArray(migration.projects.map { it.id }).toString()).commit())
-            migration
-        } else {
-            val ids = JSONArray(index)
-            val projects = List(ids.length()) { i ->
-                val id = ids.getString(i)
-                readClockProject(id, checkNotNull(prefs.getString("doc:$id", null)))
+private class ProjectPreferences(context: Context) : ClockProjectDisk {
+    private val prefs = context.getSharedPreferences("clock_projects", Context.MODE_PRIVATE)
+    override fun get(key: String) = prefs.getString(key, null)
+    override fun commit(changes: Map<String, String?>): Boolean {
+        val edit = prefs.edit()
+        for ((key, value) in changes) {
+            if (value == null) edit.remove(key) else edit.putString(key, value)
+        }
+        return edit.commit()
+    }
+}
+
+internal interface ClockProjectRuntime {
+    val clock: CustomClockConfig
+    val revision: String?
+    val migrated: Boolean
+    suspend fun commit(clock: CustomClockConfig, revision: String, retireLegacy: Boolean): Boolean
+    fun failure(stage: String, error: Exception)
+}
+
+internal data class ClockProjectChange(val projects: List<ClockProject>, val clock: CustomClockConfig? = null)
+internal enum class ClockDelivery { LOCAL, SENT, SEND_FAILED, CONFIG_PENDING }
+internal data class ClockProjectResult(val projects: List<ClockProject>, val delivery: ClockDelivery)
+
+/** One FIFO per application repository. Closing the editor only cancels the observer of a write. */
+internal class ClockProjectStore(
+    disk: ClockProjectDisk,
+    runtime: ClockProjectRuntime,
+    scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+) {
+    constructor(context: Context, repository: ConfigRepository) : this(
+        ProjectPreferences(context),
+        object : ClockProjectRuntime {
+            override val clock get() = repository.getConfig().customClock
+            override val revision get() = repository.clockProjectRevision
+            override val migrated get() = repository.clockProjectsMigrated
+            override suspend fun commit(clock: CustomClockConfig, revision: String, retireLegacy: Boolean) =
+                repository.commitProjectClock(clock, revision, retireLegacy)
+            override fun failure(stage: String, error: Exception) { IpcDiagnostics.record(stage, error) }
+        }
+    )
+
+    private class Request(val stage: String, val draftId: String?, var run: suspend () -> ClockProjectResult) {
+        val result = CompletableDeferred<ClockProjectResult>()
+    }
+
+    private val library = ClockProjectLibrary(disk, runtime)
+    private val queue = Channel<Request>(Channel.UNLIMITED)
+    private var lastDraft: Request? = null
+
+    init {
+        scope.launch {
+            for (request in queue) {
+                val action = synchronized(this@ClockProjectStore) {
+                    if (lastDraft === request) lastDraft = null
+                    request.run
+                }
+                try {
+                    request.result.complete(action())
+                } catch (e: Exception) {
+                    if (e !is CancellationException) runtime.failure(request.stage, e)
+                    request.result.completeExceptionally(e)
+                }
             }
-            ClockMigration(projects, prefs.getString("firstSelection", null) ?: config.presetId)
         }
     }
 
-    /** One editor transaction per user action. No re-encoding the other graphs on a draft edit. */
-    fun write(before: List<ClockProject>, after: List<ClockProject>) {
-        if (before == after) return
-        val old = before.associateBy { it.id }
-        val next = after.map { it.id }
-        val edit = prefs.edit()
-        if (next != old.keys.toList()) {
-            (old.keys - next.toSet()).forEach { edit.remove("doc:$it") }
-            edit.putString("index", JSONArray(next).toString())
+    // Only consecutive drafts for the same project can share a pending request.
+    @Synchronized
+    private fun submit(
+        stage: String, id: String? = null, action: suspend () -> ClockProjectResult
+    ): Deferred<ClockProjectResult> {
+        val pending = lastDraft
+        if (id != null && pending != null && pending.draftId == id) {
+            pending.run = action
+            return pending.result
         }
-        after.forEach { if (it != old[it.id]) edit.putString("doc:${it.id}", it.toLocalJson()) }
-        edit.apply()
+        val request = Request(stage, id, action)
+        lastDraft = request.takeIf { id != null }
+        check(queue.trySend(request).isSuccess)
+        return request.result
+    }
+
+    fun reconcileOnStartup() = submit("启动时钟对账失败") { library.open(startup = true) }
+    suspend fun open() = submit("时钟项目打开失败") { library.open() }.await()
+
+    fun write(change: (List<ClockProject>, CustomClockConfig) -> ClockProjectChange) =
+        submit("时钟项目写入失败") { library.write(change = change) }
+
+    fun draft(id: String, value: CustomClockGraph) = submit("时钟草稿写入失败", id) {
+        library.write(draft = true) { projects, _ ->
+            ClockProjectChange(projects.map { if (it.id == id) it.withDraft(value) else it })
+        }
     }
 }
 

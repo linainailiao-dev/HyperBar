@@ -9,6 +9,7 @@ import android.os.Bundle
 import android.os.ResultReceiver
 import com.hyperlyric.status.common.config.ConfigRepository
 import com.hyperlyric.status.common.ipc.IpcContract
+import com.hyperlyric.status.common.ipc.LyricRequestProtocol
 import com.hyperlyric.status.common.ipc.SystemUiStatus
 import com.hyperlyric.status.common.systemui.RestartState
 import com.hyperlyric.status.lyric.engine.LatestLyricMatcher
@@ -18,7 +19,7 @@ import com.hyperlyric.status.lyric.model.TrackMetadata
  * Cross-process bridge between com.android.systemui (Xposed hook) and this companion app.
  * Allows SystemUI to:
  * 1. Fetch current AppConfig without needing world-readable SharedPreferences
- * 2. Request bilingual synced lyrics (cached or fresh online lookup in the companion app process)
+ * 2. Request a fresh bilingual lyric match from the companion app process
  * 3. Report live hook telemetry & activation heartbeat back to the companion UI
  */
 class LyricProvider : ContentProvider() {
@@ -64,17 +65,16 @@ class LyricProvider : ContentProvider() {
                     album = extras.getString(IpcContract.KEY_ALBUM).orEmpty(),
                     durationMs = extras.getLong(IpcContract.KEY_DURATION_MS, 0L)
                 )
-                matcher.start(arg, metadata) { track, complete ->
-                    val code = if (complete) IpcContract.MATCH_COMPLETE else IpcContract.MATCH_PREVIEW
-                    receiver.send(code, Bundle().apply {
-                        if (track != null) putString(IpcContract.KEY_LYRIC_JSON, track.toJson())
-                    })
-                }
-                Bundle().apply { putBoolean(IpcContract.KEY_ACCEPTED, true) }
+                val sequence = extras.getLong(LyricRequestProtocol.KEY_SEQUENCE)
+                val sender = LyricRequestProtocol.Sender(sequence) { it.sendTo(receiver) }
+                val accepted = matcher.start(arg, metadata, sequence, sender::deliver)
+                Bundle().apply { putBoolean(IpcContract.KEY_ACCEPTED, accepted) }
             }
 
             IpcContract.METHOD_CANCEL_MATCH -> {
-                if (caller == IpcContract.SYSTEMUI_PACKAGE && arg != null) matcher.cancel(arg)
+                if (caller == IpcContract.SYSTEMUI_PACKAGE && arg != null) {
+                    matcher.cancel(arg, extras?.getLong(LyricRequestProtocol.KEY_SEQUENCE) ?: 0L)
+                }
                 Bundle()
             }
 

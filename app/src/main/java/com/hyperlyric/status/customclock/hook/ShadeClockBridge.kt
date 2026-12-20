@@ -110,12 +110,12 @@ internal class ShadeClockBridge(
 
     fun transitioningClock(): TextView? = target?.get()
 
-    fun draw(canvas: Canvas, block: (CustomClockDrawable.Transition?) -> Unit) {
+    fun draw(canvas: Canvas, block: (CustomClockDrawable.Transition?) -> Boolean): Boolean {
         val saved = canvas.save()
         try {
             canvas.scale(1f / sx, 1f / sy)
             canvas.translate(x, y)
-            block(if (progress < 1f) this else null)
+            return block(if (progress < 1f) this else null)
         } finally {
             canvas.restoreToCount(saved)
         }

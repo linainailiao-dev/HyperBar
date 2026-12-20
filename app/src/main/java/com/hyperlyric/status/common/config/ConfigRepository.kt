@@ -3,6 +3,16 @@ package com.hyperlyric.status.common.config
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import com.hyperlyric.status.common.ipc.CompanionSession
+import com.hyperlyric.status.common.ipc.IpcDiagnostics
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import com.hyperlyric.status.common.ipc.IpcContract
 import com.hyperlyric.status.common.ipc.SystemUiStatus
 import com.hyperlyric.status.common.systemui.SystemUiRestart
@@ -28,16 +38,68 @@ class ConfigRepository private constructor(private val appContext: Context) {
     private val _configFlow = MutableStateFlow(readConfigFromDisk())
     val configFlow: StateFlow<AppConfig> = _configFlow.asStateFlow()
 
-    internal val clockProjects by lazy { ClockProjectStore(appContext) }
+    private val main = Handler(Looper.getMainLooper())
+    private val delivery = ConfigDelivery(appContext, main)
+    private val session = CompanionSession()
+    private val projectWrites = Mutex()
+    private var publishingProject = false
+    private val edits = ConfigEditWindow()
+    private val flush = Runnable { flushPendingConfig() }
+    @Volatile internal var clockProjectRevision: String? = prefs.getString(KEY_CLOCK_REVISION, null)
+        private set
+    @Volatile internal var clockProjectsMigrated: Boolean = prefs.getBoolean(KEY_CLOCK_MIGRATED, false)
+        private set
+    internal val clockProjects by lazy { ClockProjectStore(appContext, this) }
 
-    internal fun finishClockMigration(firstSelection: String) {
-        if (prefs.getBoolean(KEY_CLOCK_MIGRATED, false)) return
-        val current = getConfig()
-        val clock = current.customClock.copy(presetId = firstSelection, savedStyles = emptyList())
-        val next = current.copy(customClock = clock)
-        prefs.edit().putString(KEY_CONFIG, next.toJson()).putBoolean(KEY_CLOCK_MIGRATED, true).apply()
-        _configFlow.value = next
+    /** Serialize the two stores without making UI edits wait on disk I/O. */
+    internal suspend fun commitProjectClock(
+        clock: CustomClockConfig, revision: String, retireLegacy: Boolean
+    ): Boolean = projectWrites.withLock {
+        withContext(NonCancellable + Dispatchers.Main.immediate) {
+            flushPendingConfig()
+            publishingProject = true
+            val previous = getConfig()
+            val next = previous.copy(customClock = clock.copy(
+                savedStyles = if (retireLegacy) emptyList() else previous.customClock.savedStyles
+            ))
+            val migrated = clockProjectsMigrated || retireLegacy
+            try {
+                val payload = withContext(Dispatchers.IO) {
+                    val json = next.toJson()
+                    val broadcast = if (next.customClock.savedStyles.isEmpty()) json else next.toSystemUiJson()
+                    val before = prefs.getString(KEY_CONFIG, null)
+                    try {
+                        check(writeClockSnapshot(json, revision, migrated)) { "无法写入时钟配置" }
+                    } catch (t: Throwable) {
+                        // SharedPreferences updates its in-memory map even when commit returns false.
+                        writeClockSnapshot(before, clockProjectRevision, clockProjectsMigrated)
+                        throw t
+                    }
+                    broadcast
+                }
+                clockProjectRevision = revision
+                clockProjectsMigrated = migrated
+                val latest = getConfig()
+                val merged = if (latest.customClock.enabled != previous.customClock.enabled) {
+                    next.customClock.copy(enabled = latest.customClock.enabled &&
+                        latest.customClock.presetId == next.customClock.presetId)
+                } else next.customClock
+                _configFlow.value = latest.copy(customClock = merged)
+                if (edits.pending) {
+                    publishingProject = false
+                    flushPendingConfig()
+                } else publishConfig(payload)
+            } finally {
+                publishingProject = false
+                if (edits.pending) flushPendingConfig()
+            }
+        }
     }
+
+    private fun writeClockSnapshot(json: String?, revision: String?, migrated: Boolean) = prefs.edit()
+        .putString(KEY_CONFIG, json).putString(KEY_CLOCK_REVISION, revision)
+        .putBoolean(KEY_CLOCK_MIGRATED, migrated).putLong(KEY_CLOCK_WRITE, SystemClock.elapsedRealtimeNanos())
+        .commit()
 
     init {
         if (prefs.contains(KEY_STATUS)) prefs.edit().remove(KEY_STATUS).apply()
@@ -77,41 +139,43 @@ class ConfigRepository private constructor(private val appContext: Context) {
 
     fun updateLyric(transform: (LyricConfig) -> LyricConfig) {
         val current = getConfig()
-        saveConfig(current.copy(lyric = transform(current.lyric)))
+        updateConfig(current.copy(lyric = transform(current.lyric)))
     }
 
     fun updateNotifGrid(transform: (NotifGridConfig) -> NotifGridConfig) {
         val current = getConfig()
-        saveConfig(current.copy(notifGrid = transform(current.notifGrid)))
+        updateConfig(current.copy(notifGrid = transform(current.notifGrid)))
     }
 
     fun updateStatusIconGrid(transform: (StatusIconGridConfig) -> StatusIconGridConfig) {
         val current = getConfig()
-        saveConfig(current.copy(statusIconGrid = transform(current.statusIconGrid)))
+        updateConfig(current.copy(statusIconGrid = transform(current.statusIconGrid)))
     }
 
     fun updateCombinedStatus(transform: (CombinedStatusConfig) -> CombinedStatusConfig) {
         val current = getConfig()
-        saveConfig(current.copy(combinedStatus = transform(current.combinedStatus)))
+        updateConfig(current.copy(combinedStatus = transform(current.combinedStatus)))
     }
 
     fun updateStatusBarOrder(transform: (StatusBarOrderConfig) -> StatusBarOrderConfig) {
         val current = getConfig()
-        saveConfig(current.copy(statusBarOrder = transform(current.statusBarOrder).normalized()))
+        updateConfig(current.copy(statusBarOrder = transform(current.statusBarOrder).normalized()))
     }
 
     fun updateCustomClock(transform: (CustomClockConfig) -> CustomClockConfig) {
         val current = getConfig()
         val updated = transform(current.customClock)
         if (updated === current.customClock) return
-        saveConfig(current.copy(customClock = updated.normalized()))
+        updateConfig(current.copy(customClock = updated.normalized()))
     }
 
     /** Use the existing foreground, replace-pending queue without committing drag frames. */
     internal fun clockPreview(id: String) = ClockLivePreview(id, { getConfig().customClock }) { clock ->
         val current = getConfig()
         if (current.customClock.enabled && current.customClock.presetId == id) {
-            broadcastConfigToSystemUi(current.copy(customClock = clock).toSystemUiJson())
+            flushPendingConfig()
+            val status = getStatus()
+            delivery.preview(current, clock, status.isSystemUiConnected && status.supportsClockPosition)
         }
     }
 
@@ -120,7 +184,7 @@ class ConfigRepository private constructor(private val appContext: Context) {
         showClockSeconds: Boolean
     ) {
         val current = getConfig()
-        saveConfig(
+        updateConfig(
             current.copy(
                 statusBarOrder = orderTransform(current.statusBarOrder).normalized(),
                 showClockSeconds = showClockSeconds
@@ -131,7 +195,7 @@ class ConfigRepository private constructor(private val appContext: Context) {
     fun setShowClockSeconds(enabled: Boolean) {
         val current = getConfig()
         if (current.showClockSeconds == enabled) return
-        saveConfig(current.copy(showClockSeconds = enabled))
+        updateConfig(current.copy(showClockSeconds = enabled))
     }
 
     /**
@@ -143,7 +207,8 @@ class ConfigRepository private constructor(private val appContext: Context) {
         showClockSeconds: Boolean = getConfig().showClockSeconds
     ) {
         val current = getConfig()
-        broadcastConfigToSystemUi(
+        flushPendingConfig()
+        delivery.publish(
             current.copy(
                 statusBarOrder = order.normalized(),
                 showClockSeconds = showClockSeconds
@@ -151,17 +216,47 @@ class ConfigRepository private constructor(private val appContext: Context) {
         )
     }
 
+    /** Ordinary settings updates share one write per sampling interval. Explicit saves always send. */
+    private fun updateConfig(config: AppConfig) {
+        val delay = edits.changed(getConfig(), config, SystemClock.uptimeMillis()) {
+            _configFlow.value = config
+            delivery.cancelPreview()
+        } ?: return
+        if (delay <= 0) flushPendingConfig() else main.postDelayed(flush, delay)
+    }
+
     fun saveConfig(config: AppConfig) {
         _configFlow.value = config
+        edits.force()
+        flushPendingConfig()
+    }
+
+    internal fun flushPendingConfig(): Boolean {
+        if (publishingProject || !edits.take(SystemClock.uptimeMillis())) return false
+        main.removeCallbacks(flush)
+        val config = getConfig()
         val json = config.toJson()
         prefs.edit().putString(KEY_CONFIG, json).apply()
-        broadcastConfigToSystemUi(if (config.customClock.savedStyles.isEmpty()) json else config.toSystemUiJson())
+        return publishConfig(if (config.customClock.savedStyles.isEmpty()) json else config.toSystemUiJson())
+    }
+
+    private fun publishConfig(json: String): Boolean {
+        val id = delivery.nextId()
+        val sent = delivery.publish(json, id)
+        session.sent(id, sent, IpcDiagnostics.latest)
+        _statusFlow.value = session.status
+        return sent
+    }
+
+    private inline fun onMain(crossinline action: () -> Unit) {
+        if (Looper.myLooper() === main.looper) action() else main.post { action() }
     }
 
     fun getStatus(): SystemUiStatus = _statusFlow.value
 
-    fun saveStatus(status: SystemUiStatus) {
-        _statusFlow.value = status
+    fun saveStatus(status: SystemUiStatus) = onMain {
+        session.report(status)
+        _statusFlow.value = session.status
     }
 
     internal val systemUiRestart = SystemUiRestart(sendRequest = { requestId ->
@@ -172,62 +267,51 @@ class ConfigRepository private constructor(private val appContext: Context) {
         })
     })
 
-    fun pingSystemUi() {
+    init { clockProjects.reconcileOnStartup() }
+
+    fun pingSystemUi() = onMain {
+        val id = delivery.nextId()
+        session.begin(id, System.currentTimeMillis())
+        _statusFlow.value = session.status
         val intent = Intent(IpcContract.ACTION_PING_SYSTEMUI).apply {
             setPackage(IpcContract.SYSTEMUI_PACKAGE)
+            addFlags(Intent.FLAG_RECEIVER_FOREGROUND)
+            putExtra(IpcContract.KEY_PROBE_ID, id)
         }
         try {
             appContext.sendBroadcast(intent)
-        } catch (_: Throwable) {
+            main.postDelayed({
+                session.timeout(id)
+                _statusFlow.value = session.status
+            }, 4_000L)
+        } catch (t: Throwable) {
+            session.timeout(id, IpcDiagnostics.record("SystemUI 探测失败", t))
+            _statusFlow.value = session.status
         }
     }
 
-    fun rematchCurrentTrackLyric() {
-        val intent = Intent(IpcContract.ACTION_REMATCH_LYRIC).apply {
-            setPackage(IpcContract.SYSTEMUI_PACKAGE)
-        }
-        try {
-            appContext.sendBroadcast(intent)
-        } catch (_: Throwable) {
-        }
-    }
+    fun rematchCurrentTrackLyric(): Boolean =
+        sendLyricCommand(IpcContract.ACTION_REMATCH_LYRIC, "重匹请求未发出")
 
-    fun sendTestLyricToStatusBar(songIndex: Int, track: TimedLyricTrack? = null) {
-        val intent = Intent(IpcContract.ACTION_TEST_LYRIC).apply {
-            setPackage(IpcContract.SYSTEMUI_PACKAGE)
+    fun sendTestLyricToStatusBar(songIndex: Int, track: TimedLyricTrack): Boolean =
+        sendLyricCommand(IpcContract.ACTION_TEST_LYRIC, "歌词测试未发出") {
             putExtra(IpcContract.EXTRA_SONG_INDEX, songIndex)
-            if (track != null) {
-                putExtra(IpcContract.EXTRA_TRACK_JSON, track.toJson())
-            }
+            putExtra(IpcContract.EXTRA_TRACK_JSON, track.toJson())
         }
-        try {
-            appContext.sendBroadcast(intent)
-        } catch (_: Throwable) {
-        }
-    }
 
-    fun stopTestLyricOnStatusBar() {
-        val intent = Intent(IpcContract.ACTION_STOP_TEST).apply {
-            setPackage(IpcContract.SYSTEMUI_PACKAGE)
-        }
-        try {
-            appContext.sendBroadcast(intent)
-        } catch (_: Throwable) {
-        }
-    }
+    fun stopTestLyricOnStatusBar(): Boolean =
+        sendLyricCommand(IpcContract.ACTION_STOP_TEST, "停止测试请求未发出")
 
-    private fun broadcastConfigToSystemUi(configJson: String) {
-        val intent = Intent(IpcContract.ACTION_CONFIG_CHANGED).apply {
-            setPackage(IpcContract.SYSTEMUI_PACKAGE)
-            // Keep preview and committed config broadcasts on the same low-latency foreground queue
-            // and coalesce rapid drag swaps so SystemUI never replays a stale backlog.
-            addFlags(Intent.FLAG_RECEIVER_FOREGROUND or Intent.FLAG_RECEIVER_REPLACE_PENDING)
-            putExtra(IpcContract.KEY_CONFIG_JSON, configJson)
-        }
-        try {
-            appContext.sendBroadcast(intent)
-        } catch (_: Throwable) {
-        }
+    private inline fun sendLyricCommand(
+        action: String, stage: String, extras: Intent.() -> Unit = {}
+    ): Boolean = try {
+        // Send a just-enabled lyric setting before its first test or rematch request.
+        flushPendingConfig()
+        appContext.sendBroadcast(Intent(action).setPackage(IpcContract.SYSTEMUI_PACKAGE).apply(extras))
+        true
+    } catch (t: Throwable) {
+        IpcDiagnostics.record(stage, t)
+        false
     }
 
     private fun readConfigFromDisk(): AppConfig =
@@ -240,6 +324,8 @@ class ConfigRepository private constructor(private val appContext: Context) {
         private const val PREFS_NAME = "hyper_status_lyric_prefs"
         private const val KEY_CONFIG = "lyric_config_json"
         private const val KEY_CLOCK_MIGRATED = "clock_projects_migrated"
+        private const val KEY_CLOCK_REVISION = "clock_project_revision"
+        private const val KEY_CLOCK_WRITE = "clock_write_attempt"
         private const val KEY_STATUS = "systemui_status_json"
         private const val KEY_THEME = "app_theme_config_json"
         private const val KEY_AUTO_CHECK_UPDATE = "auto_check_github_update"

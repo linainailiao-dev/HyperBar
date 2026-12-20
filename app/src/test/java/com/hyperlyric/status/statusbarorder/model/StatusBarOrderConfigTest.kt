@@ -9,6 +9,27 @@ import org.junit.Test
 class StatusBarOrderConfigTest {
 
     @Test
+    fun secondsOnlyAndReturningToOpeningStyleKeepOriginalSwitch() {
+        val initial = StatusBarOrderConfig().toggleSide(StatusBarItem.WIFI).withClockStyle(3f, -1f, 110)
+        repeat(2) { assertEquals(initial, initial.clockDraft(3f, -1f, 110)) }
+        assertTrue(initial.clockDraft(4f, -1f, 110).enabled)
+        assertEquals(initial, initial.clockDraft(3f, -1f, 110))
+        assertFalse(initial.clockDraft(0f, 0f, 100).enabled)
+        assertTrue(initial.copy(enabled = true).clockDraft(0f, 0f, 100).enabled)
+    }
+
+    @Test
+    fun labelDraftUsesOpeningSwitchAndNormalizedText() {
+        val initial = StatusBarOrderConfig(clockOffsetXDp = 1f)
+        assertTrue(initial.networkDraft("", "5G+", "").enabled)
+        assertEquals(initial, initial.networkDraft("", "  ", ""))
+        val old = initial.withNetworkLabels("", "N", "")
+        assertTrue(old.networkDraft("", "X", "").enabled)
+        assertEquals(old, old.networkDraft("", " N ", ""))
+        assertTrue(old.copy(enabled = true).networkDraft("", "", "").enabled)
+    }
+
+    @Test
     fun defaultsAreInactiveAndStayOnFastPath() {
         val cfg = StatusBarOrderConfig()
         assertFalse(cfg.enabled)

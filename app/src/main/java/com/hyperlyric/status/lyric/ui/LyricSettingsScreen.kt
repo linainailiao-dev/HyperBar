@@ -1,5 +1,6 @@
 package com.hyperlyric.status.lyric.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -35,6 +36,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -62,13 +64,16 @@ internal fun LyricSettingsScreen(
     status: SystemUiStatus,
     onUpdate: ((LyricConfig) -> LyricConfig) -> Unit,
     onRefresh: () -> Unit,
-    onRematch: () -> Unit,
-    onStartTest: (Int, TimedLyricTrack) -> Unit,
-    onStopTest: () -> Unit,
+    onRematch: () -> Boolean,
+    onStartTest: (Int, TimedLyricTrack) -> Boolean,
+    onStopTest: () -> Boolean,
     isTestingRealStatusBar: Boolean,
     onTestingChanged: (Boolean) -> Unit,
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
+    fun failed(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+
     // Interactive in-app preview state
     var previewSongIndex by remember { mutableIntStateOf(0) }
     var previewLineIndex by remember { mutableIntStateOf(0) }
@@ -164,14 +169,13 @@ internal fun LyricSettingsScreen(
                     lyricEnabled = config.enabled,
                     isTestingRealStatusBar = isTestingRealStatusBar,
                     onRefresh = onRefresh,
-                    onRematchLyric = onRematch,
+                    onRematchLyric = { if (!onRematch()) failed("重匹歌词请求未能发出") },
                     onToggleRealTest = {
                         if (isTestingRealStatusBar) {
-                            onStopTest()
-                            onTestingChanged(false)
+                            if (onStopTest()) onTestingChanged(false) else failed("停止测试请求未能发出")
                         } else {
-                            onStartTest(previewSongIndex, activeTrack)
-                            onTestingChanged(true)
+                            if (onStartTest(previewSongIndex, activeTrack)) onTestingChanged(true)
+                            else failed("歌词测试未能发出")
                         }
                     }
                 )
@@ -191,8 +195,8 @@ internal fun LyricSettingsScreen(
                     onSelectSong = { idx ->
                         previewSongIndex = idx
                         previewLineIndex = 0
-                        if (isTestingRealStatusBar) {
-                            onStartTest(idx, DemoTracks.tracks[idx])
+                        if (isTestingRealStatusBar && !onStartTest(idx, DemoTracks.tracks[idx])) {
+                            failed("未能切换状态栏测试歌曲")
                         }
                     },
                     onSelectWallpaper = { previewWallpaper = it },

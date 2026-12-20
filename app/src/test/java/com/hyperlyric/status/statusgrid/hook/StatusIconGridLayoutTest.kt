@@ -1,6 +1,6 @@
 package com.hyperlyric.status.statusgrid.hook
 
-import com.hyperlyric.status.notifgrid.model.NotifGridMode
+import com.hyperlyric.status.common.model.NotifGridMode
 import com.hyperlyric.status.statusgrid.model.StatusIconGridConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -10,6 +10,25 @@ import org.junit.Test
 class StatusIconGridLayoutTest {
 
     private val density = 3f // 1dp = 3px
+
+    @Test
+    fun renderingFlagsComeFromTheFittedPlan() {
+        for (mode in NotifGridMode.entries) for (scale in listOf(1f, 2.625f, 3f)) {
+            val config = StatusIconGridConfig(mode = mode, compactTwoIcons = true)
+            for (count in listOf(1, 2, 3, 4, 5, 8, 9)) {
+                val plan = computeStatusIconGridPlan(count, config, Int.MAX_VALUE, scale)
+                assertEquals(mode == NotifGridMode.PILL_2X2, plan.drawPill)
+                assertEquals(count == 2, plan.compactRow)
+                assertEquals(if (count == 1 && mode == NotifGridMode.SMART_HYBRID) 15.5f * scale else 0f,
+                    plan.fullIconSizePx, 0f)
+                assertEquals(0, computeStatusIconGridPlan(count, config, 1, scale).clusters)
+                if (count > 4 && mode == NotifGridMode.SINGLE_BADGE) {
+                    assertTrue(plan.useSingleCellOverflow)
+                    assertEquals("+${count - 3}", plan.overflowText)
+                }
+            }
+        }
+    }
 
     @Test
     fun islandBudgetHandlesHiddenNonOverlappingLtrAndRtl() {

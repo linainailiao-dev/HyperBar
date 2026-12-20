@@ -21,6 +21,8 @@ import com.hyperlyric.status.combinedstatus.model.StatusSnapshot
 import com.hyperlyric.status.combinedstatus.renderer.CombinedStatusDrawable
 import com.hyperlyric.status.combinedstatus.renderer.DuoChargeSweep
 import com.hyperlyric.status.common.hook.HookBridge
+import com.hyperlyric.status.common.systemui.IOS26_PART_VIEW_TAG
+import com.hyperlyric.status.common.systemui.Ios26SplitParts
 import com.hyperlyric.status.common.systemui.StatusBarTextTint
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -30,10 +32,12 @@ internal class BatteryHost(
     private val battery: ViewGroup,
     private val scene: BarScene,
     private val slots: NetworkSlots,
-    private val owner: CombinedStatusHook
+    private val owner: CombinedStatusHook,
+    private var orderVisible: Boolean
 ) : ViewTreeObserver.OnPreDrawListener, View.OnAttachStateChangeListener {
     private val drawable = CombinedStatusDrawable()
     private val textTint = StatusBarTextTint()
+    private val tintCache = BatteryTintCache(::foreground)
     private val clipped = mutableMapOf<View, IconMask>()
     private var snapshot: StatusSnapshot? = null
     private var overlayAdded = false
@@ -83,6 +87,7 @@ internal class BatteryHost(
     private var measuredDirty = true
     private var tintDirty = false
     private var clockSuppressed = false
+    private var requestedSeconds = false
     private var selfVisible = false
     private var alphaPositive = false
     private var lastNativeDirty = false
@@ -97,7 +102,8 @@ internal class BatteryHost(
     private var anchorEndX = 0
     private var anchorTopY = 0
     private var anchorBottomY = 0
-    private var activeFit = CombinedIslandFit(owner.config)
+    private val islandLayout = CombinedIslandLayout(owner.config)
+    private val activeFit get() = islandLayout.fit
     private var measuredShowNetwork = true
     private var measuredNetSlotWidth = -1f
     private var renderedSplit = false
@@ -115,11 +121,8 @@ internal class BatteryHost(
     }
     private val settleRecoveryRunnable = Runnable {
         if (!battery.isAttachedToWindow || !owner.config.enabled) return@Runnable
-        val inBatteryIsland = islandField.flag()
         if (!battery.isShown) {
-            if (battery.visibility != View.VISIBLE && !inBatteryIsland && !owner.islandShowing && masked) {
-                restore()
-            }
+            reconcileHiddenResources()
             return@Runnable
         }
         val enabled = scene.enabled(battery, owner.config, isToAod())
@@ -312,12 +315,11 @@ internal class BatteryHost(
     private fun startInsetPx(config: CombinedStatusConfig, density: Float): Int =
         if (config.isDuo) (1.5f * density).roundToInt() else 0
 
-    private fun computeFit(config: CombinedStatusConfig, heightLimitPx: Int, paddingPx: Int): CombinedIslandFit {
-        if (owner.suppressIslandAvoidance || !config.avoidIsland || !owner.islandShowing || !isIslandScene()) {
-            return CombinedIslandFit(effectiveConfig = config)
-        }
-        if (!refreshAnchor()) return CombinedIslandFit(effectiveConfig = config)
+    private fun updateFit(config: CombinedStatusConfig): Boolean {
         val density = battery.resources.displayMetrics.density
+        if (owner.suppressIslandAvoidance || !config.avoidIsland || !owner.islandShowing ||
+            !isIslandScene() || !refreshAnchor()
+        ) return islandLayout.update(config, Int.MAX_VALUE, density)
         val isRtl = battery.layoutDirection == View.LAYOUT_DIRECTION_RTL
         val rect = owner.islandRect
         val availablePx = computeRightAvailableWidthPx(
@@ -332,21 +334,16 @@ internal class BatteryHost(
             isRtl = isRtl,
             density = density
         )
-        // Spend spare width on the inset before ever shrinking the square for the island.
-        if (config.isDuo && availablePx - heightLimitPx - paddingPx in 0 until startInsetPx(config, density)) {
-            return CombinedIslandFit(effectiveConfig = config, maxWidthPx = availablePx)
-        }
         val netSlotW = if (config.style == CombinedStyle.IOS26) {
             CombinedStatusDrawable.ios26NetworkSlotWidth(config.active, owner.radio)
         } else {
             null
         }
-        return resolveCombinedIslandFit(
+        return islandLayout.update(
             config = config,
             availableWidthPx = availablePx,
-            heightLimitPx = heightLimitPx,
-            paddingPx = paddingPx,
             density = density,
+            startInsetPx = startInsetPx(config, density),
             baseShowNetwork = config.showsNetworkSlot(owner.radio.wifi != null),
             networkSlotWidthOverride = netSlotW
         )
@@ -358,10 +355,33 @@ internal class BatteryHost(
         if (battery.isAttachedToWindow) scheduleIslandLayout()
     }
 
+    fun onOrderVisibilityChanged(visible: Boolean) {
+        if (disposed || orderVisible == visible) return
+        orderVisible = visible
+        syncPhoneClock()
+        updateSeconds()
+        if (visible && battery.isShown) battery.invalidate()
+    }
+
+    fun needsClockUpdate(): Boolean = orderVisible && !activeFit.hidden &&
+        renderedTime != owner.times.textFor(activeFit.effectiveConfig)
+
+    // Unlike the phone clock handoff, ticks are useful only while the window is actually visible.
+    fun needsSeconds(): Boolean = !disposed && owner.config.showSeconds && owner.isInteractive &&
+        activeFit.needsSeconds(orderVisible) && !toAod && measuredForMerge && snapshot != null &&
+        height > 0 && battery.width > 0 && battery.height > 0 && battery.windowVisibility == View.VISIBLE &&
+        battery.isShown && hasVisibleAlpha()
+
+    private fun updateSeconds() {
+        val needed = needsSeconds()
+        if (needed == requestedSeconds && (!needed || owner.times.second != null)) return
+        requestedSeconds = needed
+        owner.syncSeconds()
+    }
+
     private fun scheduleIslandLayout() {
         if (islandLayoutPending || !battery.isAttachedToWindow) return
-        islandLayoutPending = true
-        battery.post(requestIslandLayout)
+        islandLayoutPending = battery.post(requestIslandLayout)
     }
 
     private fun scheduleSettleRecovery() {
@@ -373,18 +393,11 @@ internal class BatteryHost(
     fun onIslandUpdated() {
         val config = owner.config
         if (!config.enabled || !isIslandScene()) return
-        val density = battery.resources.displayMetrics.density
-        val desired = (config.active.heightDp * density).roundToInt()
-        val padding = battery.paddingLeft + battery.paddingRight
-        val nextFit = computeFit(config, desired, padding)
-        val fitChanged = nextFit != activeFit
-        activeFit = nextFit
+        val fitChanged = updateFit(config)
+        if (fitChanged) updateSeconds()
         if (!owner.islandShowing) {
             relayoutAttempts = 0
-            if (!battery.isShown && battery.visibility != View.VISIBLE && !islandField.flag() && masked) {
-                restore()
-                return
-            }
+            if (!battery.isShown && reconcileHiddenResources()) return
             if (scene.location == BarLocation.PHONE) syncPhoneClock()
             if (fitChanged || !overlayAdded || !masked ||
                 shouldRequestRecoveryLayout(
@@ -439,18 +452,18 @@ internal class BatteryHost(
             if (scene.location == BarLocation.PHONE) syncPhoneClock()
             return
         }
-        if (isIslandScene()) {
-            val density = battery.resources.displayMetrics.density
-            val desired = (owner.config.active.heightDp * density).roundToInt()
-            val padding = battery.paddingLeft + battery.paddingRight
-            activeFit = computeFit(owner.config, desired, padding)
-        }
+        if (isIslandScene()) updateFit(owner.config)
         if (scene.location == BarLocation.PHONE) syncPhoneClock()
         scheduleIslandLayout()
         scheduleSettleRecovery()
     }
 
     fun afterMeasure(widthSpec: Int, heightSpec: Int) {
+        // A parent-initiated measure can satisfy a pending island update before its post runs.
+        if (islandLayoutPending) {
+            battery.removeCallbacks(requestIslandLayout)
+            islandLayoutPending = false
+        }
         measuredForMerge = false
         val config = owner.config
         measuredDirty = true
@@ -460,15 +473,16 @@ internal class BatteryHost(
         if (!lastAllowed) {
             // The original onMeasure has already restored the native dimensions.
             restore()
-            activeFit = CombinedIslandFit(effectiveConfig = config)
+            islandLayout.update(config, Int.MAX_VALUE, battery.resources.displayMetrics.density)
             return
         }
         val density = battery.resources.displayMetrics.density
         val desired = (config.active.heightDp * density).roundToInt()
         val padding = battery.paddingLeft + battery.paddingRight
-        val limit = minOf(desired, View.resolveSize(desired, heightSpec))
-        val fit = computeFit(config, limit, padding)
-        activeFit = fit
+        islandLayout.measure(desired, View.resolveSize(desired, heightSpec), padding)
+        updateFit(config)
+        val limit = islandLayout.heightLimitPx
+        val fit = activeFit
         if (fit.hidden) {
             height = 0
             val measuredHeight = View.resolveSize(maxOf(battery.measuredHeight, limit), heightSpec)
@@ -533,14 +547,23 @@ internal class BatteryHost(
                 return true
             }
             val state = snapshot ?: return true
-            val currentTint = foreground()
+            updateSeconds()
+            val time = owner.times.textFor(activeFit.effectiveConfig)
+            battery.getLocationOnScreen(screenLoc)
+            val currentTint = tintCache.sample(
+                nativeDirty || tintDirty || !overlayAdded, screenLoc[0], screenLoc[1],
+                battery.width, battery.height, battery.alpha, owner.tint
+            )
             val wantSplit = isSplitIos26Active(activeFit.effectiveConfig)
             val resourcesChanged = tintDirty || renderedConfig !== owner.config || renderedFit != activeFit ||
-                renderedTint != currentTint || renderedTime != owner.time || motionDirty ||
+                renderedTint != currentTint || renderedTime != time || motionDirty ||
                 renderedSplit != wantSplit || state.radio !== owner.radio
             tintDirty = false
             val returning = enterAfterIsland && !islandField.flag() && battery.alpha > 0f
-            if (nativeDirty || resourcesChanged || !overlayAdded || returning) render(state, currentTint, returning)
+            if (nativeDirty || resourcesChanged || !overlayAdded || returning) {
+                render(state, currentTint, returning, time)
+                if (phone) syncPhoneClock(true, state.battery)
+            }
             if ((state.charging && activeFit.effectiveConfig.isDuo) || sweep != null) syncSweep(now, state)
             syncMasksIfNeeded(audit)
         } catch (error: Throwable) {
@@ -549,20 +572,28 @@ internal class BatteryHost(
         return true
     }
 
-    private fun handleHiddenBattery(phone: Boolean) {
-        // A hidden battery itself must not leave its visible sibling network views masked,
-        // EXCEPT while HyperOS 4's transient Charging Super Island hides MiuiBatteryMeterView
-        // with View.INVISIBLE (`mIsAddBatteryIsland == true`), where releasing `slots` would
-        // flash HyperOS's default signal/Wi-Fi icons during the charging island.
-        if (wasShown && battery.visibility != View.VISIBLE) {
-            val preserve = shouldPreserveMasksWhileHidden(
-                batteryVisibility = battery.visibility,
-                isAddBatteryIsland = islandField.flag(),
-                islandShowing = owner.islandShowing,
-                activeFitHidden = activeFit.hidden
-            )
-            if (preserve) clearOverlayAndSplits() else restore()
+    // An ancestor may hide first. Check ownership on every hidden frame, including the
+    // transition from a temporarily INVISIBLE charging island to a permanently GONE battery.
+    private fun reconcileHiddenResources(): Boolean {
+        val visibility = battery.visibility
+        val hasOverlay = overlayAdded || signalPartView != null || networkPartView != null
+        val action = hiddenBatteryAction(
+            visibility, masked, hasOverlay,
+            isAddBatteryIsland = visibility == View.INVISIBLE && (masked || hasOverlay) && islandField.flag(),
+            islandShowing = owner.islandShowing,
+            activeFitHidden = activeFit.hidden
+        )
+        when (action) {
+            HiddenBatteryAction.RESTORE -> restore()
+            HiddenBatteryAction.CLEAR_OVERLAY -> clearOverlayAndSplits()
+            HiddenBatteryAction.NONE -> Unit
         }
+        return action == HiddenBatteryAction.RESTORE
+    }
+
+    private fun handleHiddenBattery(phone: Boolean) {
+        reconcileHiddenResources()
+        if (requestedSeconds) updateSeconds()
         if (phone && (wasShown || measuredDirty || selfVisible != (battery.visibility == View.VISIBLE) ||
                 alphaPositive != (battery.alpha > 0f) || lastNativeDirty != battery.isDirty)
         ) {
@@ -602,14 +633,7 @@ internal class BatteryHost(
         if (owner.config.avoidIsland && isIslandScene() &&
             (owner.islandShowing || activeFit.isTrimmedFrom(owner.config))
         ) {
-            val density = battery.resources.displayMetrics.density
-            val desired = (owner.config.active.heightDp * density).roundToInt()
-            val padding = battery.paddingLeft + battery.paddingRight
-            val refreshedFit = computeFit(owner.config, desired, padding)
-            if (refreshedFit != activeFit) {
-                activeFit = refreshedFit
-                scheduleIslandLayout()
-            }
+            if (updateFit(owner.config)) scheduleIslandLayout()
         }
         if (shouldRequestRecoveryLayout(
                 enabled = true,
@@ -627,7 +651,6 @@ internal class BatteryHost(
             return false
         }
         val level = if (measuredForMerge) level() else -1
-        if (phone) syncPhoneClock(true, level)
         if (level !in 0..100 || battery.height <= 0 || (!activeFit.hidden && (battery.width <= 0 || height <= 0))) {
             restore()
             return false
@@ -646,12 +669,16 @@ internal class BatteryHost(
     private fun renderHiddenByIsland(phone: Boolean, audit: Boolean) {
         clearOverlayAndSplits()
         renderedFit = activeFit
-        if (phone) owner.report("已合并 · 超级岛避让暂隐")
+        if (phone) {
+            if (clockSuppressed) syncPhoneClock(true, -1)
+            owner.report("已合并 · 超级岛避让暂隐")
+        }
         syncMasksIfNeeded(audit)
     }
 
     private fun clearOverlayAndSplits() {
         stopSweep()
+        if (requestedSeconds) updateSeconds()
         if (overlayAdded) {
             overlayAdded = false
             battery.overlay.remove(drawable)
@@ -674,7 +701,7 @@ internal class BatteryHost(
         }
     }
 
-    private fun render(previous: StatusSnapshot, tint: Int, returning: Boolean) {
+    private fun render(previous: StatusSnapshot, tint: Int, returning: Boolean, time: String) {
         val state = if (previous.radio === owner.radio) previous else previous.copy(radio = owner.radio)
         snapshot = state
         val fit = activeFit
@@ -687,7 +714,7 @@ internal class BatteryHost(
             enterCharge = returning && config.isDuo && state.charging && owner.isInteractive && !toAod)
         renderedConfig = owner.config
         renderedFit = fit
-        renderedTime = owner.time
+        renderedTime = time
         renderedTint = tint
         motionDirty = false
         val split = isSplitIos26Active(config)
@@ -766,10 +793,11 @@ internal class BatteryHost(
             isPhoneLocation = true,
             sceneEnabled = enabled,
             showTime = owner.config.showTime,
-            hasClockText = owner.time.isNotEmpty(),
+            hasClockText = overlayAdded && drawable.drawsTime,
             measuredForMerge = measuredForMerge,
             hasValidLevel = level in 0..100,
-            hasLayout = overlayAdded || (battery.width > 0 && battery.height > 0),
+            hasLayout = height > 0 && battery.width > 0 && battery.height > 0,
+            orderVisible = orderVisible,
             batterySelfVisible = battery.visibility == View.VISIBLE,
             batteryAlpha = battery.alpha,
             hiddenByIsland = enabled && owner.config.showTime &&
@@ -832,6 +860,7 @@ internal class BatteryHost(
         stopSweep()
         updateMotion(null)
         snapshot = null
+        if (requestedSeconds) updateSeconds()
         renderedFit = null
         renderedTint = 0
         renderedSplit = false
@@ -855,7 +884,6 @@ internal class BatteryHost(
         clipped.values.forEach { it.restore() }
         clipped.clear()
         slots.restore()
-        owner.onSlotsRestored()
     }
 
     private fun isSplitIos26Active(cfg: CombinedStatusConfig): Boolean =
@@ -1051,18 +1079,8 @@ internal class BatteryHost(
 
     companion object {
         internal const val MAX_RECOVERY_LAYOUTS = 4
-        internal const val IOS26_PART_VIEW_TAG = "hyperbar_ios26_split_part"
     }
 }
-
-internal data class Ios26SplitParts(
-    val signalView: View?,
-    val networkView: View?,
-    val isWifi: Boolean,
-    val batteryView: ViewGroup,
-    val batteryWidthPx: Int,
-    val gapPx: Int
-)
 
 private class Ios26PartView(context: Context, mask: Int) : View(context) {
     val partDrawable = CombinedStatusDrawable().apply {
@@ -1070,7 +1088,7 @@ private class Ios26PartView(context: Context, mask: Int) : View(context) {
     }
 
     init {
-        tag = BatteryHost.IOS26_PART_VIEW_TAG
+        tag = IOS26_PART_VIEW_TAG
         isClickable = false
         isFocusable = false
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -1115,6 +1133,23 @@ internal fun shouldPreserveMasksWhileHidden(
     isAddBatteryIsland &&
     (islandShowing || activeFitHidden)
 
+internal enum class HiddenBatteryAction { NONE, CLEAR_OVERLAY, RESTORE }
+
+internal fun hiddenBatteryAction(
+    batteryVisibility: Int,
+    masked: Boolean,
+    hasOverlay: Boolean,
+    isAddBatteryIsland: Boolean,
+    islandShowing: Boolean,
+    activeFitHidden: Boolean
+): HiddenBatteryAction = when {
+    batteryVisibility == View.VISIBLE || (!masked && !hasOverlay) -> HiddenBatteryAction.NONE
+    !shouldPreserveMasksWhileHidden(batteryVisibility, isAddBatteryIsland, islandShowing, activeFitHidden) ->
+        HiddenBatteryAction.RESTORE
+    hasOverlay -> HiddenBatteryAction.CLEAR_OVERLAY
+    else -> HiddenBatteryAction.NONE
+}
+
 /**
  * Detects stale post-island/post-charging layout state (e.g. battery returned from INVISIBLE or
  * activeFit.hidden with width == 0, draw height == 0, or measuredForMerge == false) so BatteryHost
@@ -1151,7 +1186,8 @@ internal fun shouldSuppressPhoneClock(
     hasLayout: Boolean,
     batterySelfVisible: Boolean,
     batteryAlpha: Float,
-    hiddenByIsland: Boolean
+    hiddenByIsland: Boolean,
+    orderVisible: Boolean = true
 ): Boolean = isPhoneLocation &&
     sceneEnabled &&
     showTime &&
@@ -1159,6 +1195,7 @@ internal fun shouldSuppressPhoneClock(
     measuredForMerge &&
     hasValidLevel &&
     hasLayout &&
+    orderVisible &&
     batterySelfVisible &&
     batteryAlpha > 0f &&
     !hiddenByIsland

@@ -52,6 +52,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
@@ -89,6 +90,8 @@ private data class DragWireState(
     val currentWorldDp: Offset,
     val snappedTarget: PortLocation? = null
 )
+
+private data class NodeDrag(val id: String, val motion: ClockDrag, val snap: ClockSnap = ClockSnap())
 
 private fun categoryHeaderColor(cat: ClockNodeCategory): Color = when (cat) {
     ClockNodeCategory.SOURCE -> Color(0xFF0F766E)
@@ -132,12 +135,12 @@ internal fun CustomClockBlueprintCanvas(
     modifier: Modifier = Modifier
 ) {
     val dens = LocalDensity.current.density
-    val nodesById = remember(graph.nodes) { graph.nodes.associateBy { it.id } }
+    val nodesById = graph.index.nodes
     val wirePath = remember { Path() }
     var dragWire by remember { mutableStateOf<DragWireState?>(null) }
-    var draggingNodeId by remember { mutableStateOf<String?>(null) }
-    var nodeDrag by remember { mutableStateOf<ClockDrag?>(null) }
-    var alignment by remember { mutableStateOf(ClockSnap()) }
+    val nodeDrag = remember { ClockDragSession<NodeDrag>() }
+    val draggingNodeId = nodeDrag.current?.id
+    val alignment = nodeDrag.current?.snap ?: ClockSnap()
     val draggingDeltaDp = Offset(alignment.dx, alignment.dy)
     val currentOnInteracting by rememberUpdatedState(onInteracting)
 
@@ -199,6 +202,7 @@ internal fun CustomClockBlueprintCanvas(
                             if (pressedCount >= 2) {
                                 multi = true
                                 dragWire = null
+                                nodeDrag.finish(released = false)
                             }
                             if (multi) {
                                 // A second finger cancels wiring, including when it starts on another card.
@@ -353,28 +357,25 @@ internal fun CustomClockBlueprintCanvas(
                         onStartNodeDrag = {
                             onSelectEdge(null)
                             onSelectNode(node.id)
-                            draggingNodeId = node.id
-                            alignment = ClockSnap()
                             val bounds = graph.nodes.map { item ->
                                 ClockBox(item.id, item.x, item.y, item.x + BLUEPRINT_NODE_WIDTH_DP,
                                     item.y + (heights[item.id] ?: CustomClockCompiler.estimatedHeightDp(item)))
                             }
-                            nodeDrag = ClockDrag(bounds.first { it.id == node.id }, bounds,
+                            val motion = ClockDrag(bounds.first { it.id == node.id }, bounds,
                                 if (snapEnabled) 4f / scale else 0f)
+                            nodeDrag.current = NodeDrag(node.id, motion)
                         },
                         onMoveNodeDrag = { dxDp, dyDp ->
-                            if (draggingNodeId == node.id) {
-                                nodeDrag?.let { alignment = it.move(dxDp, dyDp) }
+                            val active = nodeDrag.current
+                            if (active?.id == node.id) {
+                                nodeDrag.current = active.copy(snap = active.motion.move(dxDp, dyDp))
                             }
                         },
-                        onEndNodeDrag = {
-                            if (draggingNodeId == node.id) {
-                                val committed = Offset(alignment.dx, alignment.dy)
-                                draggingNodeId = null
-                                nodeDrag = null
-                                alignment = ClockSnap()
-                                if (committed != Offset.Zero) {
-                                    currentOnMoveNode(node.id, committed.x, committed.y)
+                        onEndNodeDrag = { released ->
+                            if (nodeDrag.current?.id == node.id) {
+                                val committed = nodeDrag.finish(released)?.snap
+                                if (committed != null && (committed.dx != 0f || committed.dy != 0f)) {
+                                    currentOnMoveNode(node.id, committed.dx, committed.dy)
                                 }
                             }
                         },
@@ -520,7 +521,7 @@ private fun BlueprintNodeCard(
     onSelect: () -> Unit,
     onStartNodeDrag: () -> Unit,
     onMoveNodeDrag: (Float, Float) -> Unit,
-    onEndNodeDrag: () -> Unit,
+    onEndNodeDrag: (released: Boolean) -> Unit,
     onDelete: () -> Unit,
     onToggleCharging: (Boolean) -> Unit,
     onNudge: (Float, Float) -> Unit
@@ -562,64 +563,47 @@ private fun BlueprintNodeCard(
                 .padding(horizontal = PORT_MARGIN_DP.dp)
                 .width(BLUEPRINT_NODE_WIDTH_DP.dp)
                 .onSizeChanged { onHeight(it.height / dens) }
-                .pointerInput(node.id) {
+                .pointerInput(node.id, dens) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         if (down.isConsumed || currentDragWire != null) return@awaitEachGesture
                         val touchSlop = viewConfiguration.touchSlop
                         val dragSlop = touchSlop * 0.55f
                         var dragStarted = false
-                        var hadMultiTouch = false
                         var totalPan = Offset.Zero
-                        var innerConsumed = false
-
+                        var released = false
                         try {
                             while (true) {
                                 val event = awaitPointerEvent()
-                                val pressed = event.changes.filter { it.pressed }
-                                if (currentDragWire != null || event.changes.any { it.isConsumed }) break
-                                if (pressed.size >= 2) {
-                                    hadMultiTouch = true
-                                    // Yield immediately to canvas 2-finger pinch-zoom without consuming.
-                                    break
-                                }
-                                if (pressed.isEmpty()) {
-                                    innerConsumed = event.changes.any { it.isConsumed }
-                                    if (!dragStarted && !hadMultiTouch && !innerConsumed) {
-                                        currentOnSelect()
-                                        event.changes.forEach { it.consume() }
-                                    }
-                                    break
-                                }
-                                val change = pressed.first()
-                                if (!dragStarted) {
-                                    if (change.isConsumed) {
-                                        innerConsumed = true
-                                        break
-                                    }
-                                    val delta = change.positionChange()
-                                    if (delta != Offset.Zero) {
-                                        totalPan += delta
-                                        val screenDist = totalPan.getDistance() * currentScale.coerceAtLeast(0.05f)
-                                        if (screenDist > dragSlop) {
-                                            dragStarted = true
-                                            currentOnStartDrag()
-                                            val d = dens.coerceAtLeast(1f)
-                                            currentOnMoveDrag(totalPan.x / d, totalPan.y / d)
-                                            change.consume()
-                                        }
-                                    }
-                                } else {
-                                    val delta = change.positionChange()
-                                    if (delta != Offset.Zero) {
-                                        val d = dens.coerceAtLeast(1f)
-                                        currentOnMoveDrag(delta.x / d, delta.y / d)
-                                    }
+                                // A pinch, a substituted pointer or a consumed change cancels the card.
+                                val change = event.changes.singleOrNull() ?: break
+                                if (change.id != down.id || change.isConsumed || currentDragWire != null) break
+                                if (change.changedToUp()) {
+                                    released = true
+                                    if (!dragStarted) currentOnSelect()
                                     change.consume()
+                                    break
                                 }
+                                if (!change.pressed) break
+                                val delta = change.positionChange()
+                                val movement = if (dragStarted) delta else {
+                                    totalPan += delta
+                                    if (totalPan.getDistance() * currentScale.coerceAtLeast(0.05f) <= dragSlop) {
+                                        if (awaitPointerEvent(PointerEventPass.Final).changes.any { it.isConsumed }) break
+                                        continue
+                                    }
+                                    dragStarted = true
+                                    currentOnStartDrag()
+                                    totalPan
+                                }
+                                if (movement != Offset.Zero) {
+                                    val d = dens.coerceAtLeast(1f)
+                                    currentOnMoveDrag(movement.x / d, movement.y / d)
+                                }
+                                change.consume()
                             }
                         } finally {
-                            if (dragStarted) currentOnEndDrag()
+                            if (dragStarted) currentOnEndDrag(released)
                         }
                     }
                 }
@@ -786,16 +770,30 @@ private fun NodeCompactSummary(
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         when (node.type) {
+            ClockNodeType.TIME, ClockNodeType.DATE, ClockNodeType.COUNTDOWN, ClockNodeType.TEXT, ClockNodeType.WEEKDAY,
             ClockNodeType.CPU_TEMP, ClockNodeType.BATTERY_TEMP, ClockNodeType.CPU_USAGE, ClockNodeType.GPU_USAGE,
-            ClockNodeType.TIME, ClockNodeType.DATE, ClockNodeType.WEEKDAY, ClockNodeType.TEXT, ClockNodeType.COUNTDOWN -> {
+            ClockNodeType.POWER, ClockNodeType.MEMORY_AVAILABLE, ClockNodeType.MEMORY_USAGE,
+            ClockNodeType.CPU_FREQ, ClockNodeType.GPU_FREQ, ClockNodeType.REFRESH_RATE,
+            ClockNodeType.LUNAR, ClockNodeType.SOLAR_TERM, ClockNodeType.FESTIVAL,
+            ClockNodeType.PROGRESS, ClockNodeType.SPARKLINE -> {
                 val desc = when (node.type) {
                     ClockNodeType.TEXT -> "\"${node.text}\""
                     ClockNodeType.COUNTDOWN -> "${node.countdown.title} · ${node.countdown.style.label}"
                     ClockNodeType.WEEKDAY -> "${node.format} · ${node.locale.label}"
+                    ClockNodeType.LUNAR -> "农历月日"
+                    ClockNodeType.SOLAR_TERM, ClockNodeType.FESTIVAL -> if (node.format == "today") "仅当天" else "当天或倒数"
+                    ClockNodeType.PROGRESS, ClockNodeType.SPARKLINE ->
+                        "${node.chart.metric.label} · ${node.chart.widthDp}×${node.chart.heightDp}dp"
                     else -> node.type.metric?.let { it.format(it.example, node.format) + " · 示例" } ?: node.format
                 }
                 Text(
-                    text = "$desc  ·  ${node.sizeDp}dp  ${node.weight}",
+                    text = buildString {
+                        if (node.locked) append("已锁定 · ")
+                        if (node.groupId.isNotEmpty()) append("已编组 · ")
+                        if (node.visibility != com.hyperlyric.status.customclock.model.ClockVisibility.ALWAYS) append("${node.visibility.label} · ")
+                        append(desc)
+                        if (node.type != ClockNodeType.PROGRESS && node.type != ClockNodeType.SPARKLINE) append(" · ${node.sizeDp}dp  ${node.weight}")
+                    },
                     color = Color(0xFFE4ECFF),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 9.5.sp,
@@ -825,7 +823,7 @@ private fun NodeCompactSummary(
                                 .clip(RoundedCornerShape(5.dp))
                                 .background(Color.White.copy(alpha = 0.08f))
                                 .border(0.8.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(5.dp))
-                                .clickable { onNudge(delta.x, delta.y) },
+                                .clickable(enabled = !node.locked) { onNudge(delta.x, delta.y) },
                             contentAlignment = Alignment.Center
                         ) {
                             Text(sym, color = Color(0xFFE8F0FF), fontSize = 10.5.sp, fontWeight = FontWeight.Bold)

@@ -15,6 +15,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.util.SparseArray
 import android.view.View
+import com.hyperlyric.status.common.systemui.NotificationGridSlot
 import com.hyperlyric.status.notifgrid.model.NotifGridConfig
 import com.hyperlyric.status.notifgrid.model.NotifGridLayout
 import kotlin.math.ceil
@@ -26,7 +27,7 @@ import kotlin.math.roundToInt
  * Renders real StatusBarIconView drawables cleanly inside com.android.systemui's
  * @id/notification_icon_area without fighting MIUI Folme animations or IconState layouts.
  */
-class NotifGridClusterView(context: Context) : View(context) {
+class NotifGridClusterView(context: Context) : View(context), NotificationGridSlot {
 
     data class IconItem(
         val drawable: Drawable,
@@ -65,6 +66,26 @@ class NotifGridClusterView(context: Context) : View(context) {
     private var lastRenderedGroupCount: Int = 0
     private var lastRenderedWidthPx: Int = 0
 
+    // applyIconStates and the ordering hook can both run inside the parent layout.
+    // Coalesce their changes and measure with the final slot after that traversal.
+    private var layoutPosted = false
+    private val deferredLayout = Runnable {
+        layoutPosted = false
+        if (isAttachedToWindow) requestLayout()
+    }
+
+    private fun requestGridLayout() {
+        if (layoutPosted) return
+        if (isInLayout) layoutPosted = post(deferredLayout)
+        if (!layoutPosted) requestLayout()
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(deferredLayout)
+        layoutPosted = false
+        super.onDetachedFromWindow()
+    }
+
     init {
         isClickable = false
         isFocusable = false
@@ -76,7 +97,7 @@ class NotifGridClusterView(context: Context) : View(context) {
         config = newConfig
         geometry = NotifGridLayout(config, density, icons.size)
         updateDrawPlan()
-        requestLayout()
+        requestGridLayout()
         invalidate()
     }
 
@@ -94,7 +115,7 @@ class NotifGridClusterView(context: Context) : View(context) {
             maxAvailableWidthPx = safe
             // A new slot can take effect after onLayout but before this frame is drawn.
             updateDrawPlan()
-            requestLayout()
+            requestGridLayout()
             invalidate()
         }
     }
@@ -121,7 +142,7 @@ class NotifGridClusterView(context: Context) : View(context) {
         if (sizeChanged) {
             geometry = NotifGridLayout(config, density, icons.size)
             updateDrawPlan()
-            requestLayout()
+            requestGridLayout()
         }
         invalidate()
     }
@@ -136,7 +157,7 @@ class NotifGridClusterView(context: Context) : View(context) {
     private var cachedGeometry: NotifGridLayout? = null
     private var cachedPadding = -1
     private var cachedWidths = emptyList<Int>()
-    internal val slotWidthsPx: List<Int>
+    override val slotWidthsPx: List<Int>
         get() {
             val padding = paddingLeft + paddingRight
             if (cachedGeometry !== geometry || cachedPadding != padding) {
@@ -146,8 +167,6 @@ class NotifGridClusterView(context: Context) : View(context) {
             }
             return cachedWidths
         }
-    internal val minimumSlotPx get() = slotWidthsPx.lastOrNull() ?: 0
-    internal val preferredSlotPx get() = slotWidthsPx.firstOrNull() ?: 0
 
     private var summaryCount = -1
     private var summaryWidth = -1
@@ -242,15 +261,6 @@ class NotifGridClusterView(context: Context) : View(context) {
             (width - paddingRight - plan.totalWidthPx).toFloat()
         } else paddingLeft.toFloat()
 
-        // Smart hybrid single normal icon
-        if (geometry.singleNormalIcon) {
-            val size = geometry.miniPx
-            val left = startX
-            val top = centerY - size / 2f
-            drawIconItem(canvas, icons[0], left, top, size)
-            return
-        }
-
         val usePill = geometry.pillPadPx > 0f
         val pillRadius = 5f * density
         var cursorX = startX
@@ -268,30 +278,32 @@ class NotifGridClusterView(context: Context) : View(context) {
                 canvas.drawRoundRect(tempRectF, pillRadius, pillRadius, pillStrokePaint)
             }
 
+            val iconPx = cluster.iconPx
+            val step = iconPx + geometry.cellGapPx
             val innerLeft = cursorX + geometry.pillPadPx
             val innerTop = clusterTop + geometry.pillPadPx
 
             for (slot in 0 until chunkCount) {
                 val col = slot % cluster.columns
                 val row = slot / cluster.columns
-                val x = innerLeft + col * (geometry.miniPx + geometry.cellGapPx)
-                val y = innerTop + row * (geometry.miniPx + geometry.cellGapPx)
-                drawIconItem(canvas, icons[baseIdx + slot], x, y, geometry.miniPx)
+                val x = innerLeft + col * step
+                val y = innerTop + row * step
+                drawIconItem(canvas, icons[baseIdx + slot], x, y, iconPx)
             }
 
             // 4th cell "+N" badge in single-cluster overflow mode
             if (isSingleCellMore && plan.overflowCount > 0) {
-                val x = innerLeft + (geometry.miniPx + geometry.cellGapPx)
-                val y = innerTop + (geometry.miniPx + geometry.cellGapPx)
-                val r = geometry.miniPx * 0.28f
-                tempRectF.set(x, y, x + geometry.miniPx, y + geometry.miniPx)
+                val x = innerLeft + step
+                val y = innerTop + step
+                val r = iconPx * 0.28f
+                tempRectF.set(x, y, x + iconPx, y + iconPx)
                 canvas.drawRoundRect(tempRectF, r, r, badgeBgPaint)
                 val label = badgeLabel
-                badgeTextPaint.textSize = geometry.miniPx * 0.66f
+                badgeTextPaint.textSize = iconPx * 0.66f
                 val fm = badgeMetrics
                 badgeTextPaint.getFontMetrics(fm)
-                val baseline = y + (geometry.miniPx - fm.bottom - fm.top) / 2f
-                canvas.drawText(label, x + geometry.miniPx / 2f, baseline, badgeTextPaint)
+                val baseline = y + (iconPx - fm.bottom - fm.top) / 2f
+                canvas.drawText(label, x + iconPx / 2f, baseline, badgeTextPaint)
             }
 
             cursorX += cluster.widthPx + geometry.groupGapPx

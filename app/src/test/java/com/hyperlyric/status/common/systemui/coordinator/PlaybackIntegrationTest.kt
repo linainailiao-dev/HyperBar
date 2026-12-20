@@ -12,8 +12,10 @@ import com.hyperlyric.status.notifgrid.model.NotifGridConfig
 import com.hyperlyric.status.statusbarorder.model.StatusBarItem
 import com.hyperlyric.status.statusbarorder.model.StatusBarOrderConfig
 import com.hyperlyric.status.common.config.AppConfig
+import com.hyperlyric.status.lyric.engine.LrcParser
 import com.hyperlyric.status.lyric.hook.HyperOsStatusBarHook
 import com.hyperlyric.status.lyric.media.SystemMediaTracker
+import com.hyperlyric.status.lyric.model.AnimationMode
 import com.hyperlyric.status.lyric.model.LyricConfig
 import com.hyperlyric.status.lyric.model.TimedLyricTrack
 import com.hyperlyric.status.lyric.model.TrackMetadata
@@ -21,6 +23,10 @@ import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 /** Drive the actual configuration entry point, media listener and display intent without a ROM. */
 class PlaybackIntegrationTest {
@@ -41,6 +47,7 @@ class PlaybackIntegrationTest {
         "statusBarHook" -> runtime.modules.statusBarHook
         "notifGridHook" -> runtime.modules.notifGridHook
         "appliedConfig" -> runtime.modules.appliedConfig
+        "liveFallback" -> runtime.liveFallback
         else -> field(runtime, name).get(runtime)
     }
     private fun call(name: String, vararg args: Any?) {
@@ -60,9 +67,19 @@ class PlaybackIntegrationTest {
     }
     private fun wantsVisible() = field(bar, "lyricWantsVisible").getBoolean(bar)
     private fun track() = value("activeTimedTrack") as TimedLyricTrack?
+    private fun notifyLine(key: String, text: String) =
+        runtime.onLiveFallbackLyric("player", text, fromNotification = true, notificationKey = key)
+
+    private fun expireExternal() {
+        runtime.external = requireNotNull(runtime.external).copy(receivedAt = -ExternalLyric.TIMEOUT_MS)
+        (value("expireExternal") as Runnable).run()
+    }
 
     @Before fun start() {
         runtime.resetForTest()
+        // Most tests drive the media path synchronously. Dedicated tests below use the real worker
+        // or hold the main-thread delivery to exercise races deterministically.
+        runtime.embeddedLyrics = EmbeddedLyricLoader(postToMain = { it.run() }, executorOverride = Executor { it.run() })
         runtime.appContext = ContextWrapper(null)
         runtime.hostClassLoader = loader
         runtime.modules.statusBarHook = bar
@@ -107,12 +124,107 @@ class PlaybackIntegrationTest {
         assertEquals(LiveSource.CAR, (value("liveFallback") as LiveLyric).source)
     }
 
+    @Test fun sameTitleNewMediaIdKeepsRecordingKeyForSubsequentCarLines() {
+        receive(complete, "", itemId = "a")
+        receive(complete, "", itemId = "b")
+        receive(complete.copy(title = "new lyric"), "", itemId = "b")
+        assertEquals(complete, tracker.getCurrentTrack())
+        assertEquals(complete.stableKey, runtime.activeTrackKey)
+        assertEquals("new lyric", runtime.displayedMain)
+    }
+
     @Test fun correctedLyricsReplaceTheOriginalAndDifferentSongClearsThem() {
         receive(initial)
         receive(complete, lrc.replace("two", "fixed"))
         assertEquals("fixed", track()?.lines?.get(1)?.main)
         receive(complete.copy(artist = "Someone else"), "")
         assertNull(track())
+    }
+
+    @Test fun parserRunsOffTheCallbackThreadAndOnlyLatestCorrectionCanReachTheBar() {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val main = LinkedBlockingQueue<Runnable>()
+        val caller = Thread.currentThread()
+        val parserThreads = mutableListOf<Thread>()
+        runtime.embeddedLyrics = EmbeddedLyricLoader(postToMain = { main.add(it) }) { song, raw ->
+            parserThreads.add(Thread.currentThread())
+            entered.countDown()
+            release.await(10, TimeUnit.SECONDS)
+            LrcParser.parseCombined(song.stableKey, song.title, song.artist, EMBEDDED_LYRIC_SOURCE, raw)
+        }
+        val longLrc = (1..300).joinToString(System.lineSeparator()) { "[${it / 60}:${it % 60}.00]line $it" }
+        try {
+            receive(complete, longLrc)
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            repeat(20) { receive(complete, longLrc.replace("line 300", "revision $it")) }
+            assertNull(track())
+        } finally {
+            release.countDown()
+        }
+        val latest = requireNotNull(main.poll(10, TimeUnit.SECONDS))
+        assertEquals(2, parserThreads.size)
+        assertTrue(parserThreads.none { it === caller })
+        assertNull(track())
+        latest.run()
+        assertEquals("revision 19", track()?.lines?.last()?.main)
+    }
+
+    @Test fun postedEmbeddedResultsAreFencedAcrossCorrectionTrackAndSamePackageSessionChanges() {
+        val main = ArrayDeque<Runnable>()
+        runtime.embeddedLyrics = EmbeddedLyricLoader({ main.addLast(it) }, Executor { it.run() })
+        receive(complete)
+        receive(complete, lrc.replace("one", "corrected"))
+        main.removeFirst().run()
+        assertNull(track())
+        main.removeFirst().run()
+        assertEquals("corrected", track()?.lines?.first()?.main)
+
+        receive(complete, lrc)
+        receive(complete.copy(title = "Other"), "")
+        receive(complete, "")
+        main.removeFirst().run()
+        assertNull(track())
+
+        receive(complete, lrc)
+        runtime.handleSessionSwitched(complete.packageName)
+        runtime.handleTrackChanged(complete)
+        main.removeFirst().run()
+        assertNull(track())
+    }
+
+    @Test fun lateMetadataRekeysPendingEmbeddedResultWithoutParsingTheSameTextTwice() {
+        val main = ArrayDeque<Runnable>()
+        runtime.embeddedLyrics = EmbeddedLyricLoader({ main.addLast(it) }, Executor { it.run() })
+        receive(initial)
+        receive(complete)
+        main.single().run()
+        assertEquals(complete.stableKey, track()?.trackKey)
+        assertEquals(complete.artist, track()?.artist)
+        assertEquals(3, track()?.lines?.size)
+    }
+
+    @Test fun higherPriorityTrackSkipsAllNewParsingAndRejectsAlreadyPostedResult() {
+        val main = ArrayDeque<Runnable>()
+        var submitted = 0
+        runtime.embeddedLyrics = EmbeddedLyricLoader({ main.addLast(it) }, Executor { submitted++; it.run() })
+        receive(complete)
+        main.removeFirst().run()
+        val online = requireNotNull(track()).copy(source = "online")
+        receive(complete, lrc.replace("one", "in flight"))
+        runtime.config = base.copy(enableOnlineLookup = true)
+        runtime.applyTimedTrack(online)
+        main.removeFirst().run()
+        assertSame(online, track())
+        submitted = 0
+        receive(complete, lrc.replace("one", "ignored"))
+        assertEquals(0, submitted)
+        runtime.config = base
+        val selected = online.copy(userRematched = true)
+        runtime.applyTimedTrack(selected)
+        receive(complete, lrc.replace("one", "also ignored"))
+        assertEquals(0, submitted)
+        assertSame(selected, track())
     }
 
     @Test fun lateMetadataDoesNotDiscardAnExplicitSelection() {
@@ -145,6 +257,87 @@ class PlaybackIntegrationTest {
             assertTrue(wantsVisible())
             assertEquals("other", value("displayedMain"))
         }
+    }
+
+    @Test fun onlyTheAcceptedNotificationKeyCanWithdrawItsLine() {
+        notifyLine("a", "first")
+        runtime.clearNotificationLyric("player", "unrelated")
+        assertEquals("first", runtime.displayedMain)
+        notifyLine("b", "second")
+        runtime.clearNotificationLyric("player", "a")
+        runtime.clearNotificationLyric("other", "b")
+        assertEquals("second", runtime.displayedMain)
+        assertTrue(wantsVisible())
+        runtime.clearNotificationLyric("player", "b")
+        assertNull(runtime.liveFallback)
+        assertFalse(wantsVisible())
+    }
+
+    @Test fun newerCarLineSurvivesExternalTakeoverAndNotificationRemoval() {
+        receive(complete, "")
+        runtime.onLiveFallbackLyric("player", "old", false)
+        runtime.applyExternalLyric("overlay", "", 2_000L)
+        runtime.onLiveFallbackLyric("player", "new", false)
+        notifyLine("a", "notification")
+        runtime.clearNotificationLyric("player", "a")
+        assertEquals("overlay", runtime.displayedMain)
+        expireExternal()
+        assertEquals("new", runtime.displayedMain)
+        assertEquals(LiveSource.CAR.label, runtime.activeSourceLabel)
+    }
+
+    @Test fun lateNotificationDoesNotTakeOverPausedSessionAndIsReadyOnResume() {
+        notifyLine("a", "playing")
+        playing(false)
+        notifyLine("a", "late")
+        assertEquals("playing", runtime.displayedMain)
+        runtime.pauseHideRunnable.run()
+        notifyLine("a", "latest")
+        assertFalse(wantsVisible())
+        playing(true)
+        assertEquals("latest", runtime.displayedMain)
+        assertTrue(wantsVisible())
+    }
+
+    @Test fun independentNotificationsResumeAfterOverlayButNeverCrossSessionBoundaries() {
+        tracker.stop()
+        assertFalse(runtime.sessionActive)
+        notifyLine("a", "independent")
+        assertTrue(wantsVisible())
+        runtime.applyExternalLyric("overlay", "", 2_000L)
+        notifyLine("a", "updated")
+        expireExternal()
+        assertEquals("updated", runtime.displayedMain)
+        runtime.handleSessionSwitched("next")
+        playing(true)
+        notifyLine("a", "stale")
+        assertFalse(wantsVisible())
+        assertNull(runtime.liveFallback)
+    }
+
+    @Test fun externalLineSurvivesStyleChangesAndTimedTrackRestoresAtCurrentOffset() {
+        receive(complete)
+        val loaded = requireNotNull(track())
+        configure(base.copy(lyricOffsetMs = 1_000))
+        runtime.ticker.refresh(shouldTick = true, immediate = true)
+        assertEquals("one", runtime.displayedMain)
+        runtime.applyExternalLyric("overlay", "translation", 2_000L)
+        configure(base.copy(animationMode = AnimationMode.VERTICAL_INFINITE, mainTextSizeSp = 12f, lyricOffsetMs = 2_100))
+        runtime.javaClass.getDeclaredMethod("restoreLyricsOnBarAttach", HyperOsStatusBarHook::class.java).apply {
+            isAccessible = true
+        }.invoke(runtime, bar)
+        assertFalse(runtime.ticker.running)
+        assertEquals("overlay", runtime.displayedMain)
+        assertEquals("translation", runtime.displayedSub)
+        assertEquals(EXTERNAL_LABEL, runtime.activeSourceLabel)
+        assertEquals(-1, runtime.currentTimedLineIndex)
+        assertSame(loaded, track())
+        expireExternal()
+        assertSame(loaded, track())
+        assertTrue(runtime.ticker.running)
+        assertEquals(1, runtime.currentTimedLineIndex)
+        assertEquals("two", runtime.displayedMain)
+        assertEquals(loaded.source, runtime.activeSourceLabel)
     }
 
     @Test fun removingBothLiveSourcesNeverClearsATimedTrackOrLeaksTheOverlay() {
@@ -209,6 +402,54 @@ class PlaybackIntegrationTest {
         } finally {
             f.set(HookBridge, prev)
         }
+    }
+
+    @Test fun missingNetworkCallbacksCannotRevokeTheInstalledBatteryLayout() {
+        var installs = 0
+        withHookBackend({ method ->
+            val accepted = method?.declaringClass == FakeOrderCore::class.java
+            if (accepted) installs++
+            accepted
+        }) {
+            val cfg = AppConfig(
+                lyric = base,
+                combinedStatus = CombinedStatusConfig(enabled = true, style = CombinedStyle.IOS26),
+                statusBarOrder = StatusBarOrderConfig(enabled = true, networkLabel5ga = "5GA+")
+                    .toggleSide(StatusBarItem.WIFI)
+            )
+            runtime.applyNewConfig(cfg)
+            val order = checkNotNull(runtime.modules.statusBarOrderHook)
+            val combined = checkNotNull(runtime.modules.combinedHook)
+            field(order, "batteryContainerCls").set(order, FakeOrderCore::class.java)
+            repeat(5) {
+                runtime.applyNewConfig(cfg)
+                assertTrue(order.isUnifiedInstalled)
+                assertTrue(order.needsInstallRetry)
+                assertTrue(combined.ios26SplitEnabled)
+                assertTrue(combined.suppressIslandAvoidance)
+                assertEquals(1, installs)
+            }
+            field(order, "iconContainerCls").set(order, FakeOrderCore::class.java)
+            runtime.applyNewConfig(cfg)
+            assertFalse(order.needsInstallRetry)
+            assertEquals(2, installs)
+            assertTrue(combined.ios26SplitEnabled && combined.suppressIslandAvoidance)
+        }
+    }
+
+    @Test fun missingNotificationRefreshCallbackKeepsNativeIconsAndReportsDegradationOnce() {
+        var changes = 0
+        val grid = HyperOsNotifGridHook(loader) { changes++ }
+        grid.updateConfig(NotifGridConfig(enabled = true))
+        repeat(20) { grid.retryInstallation() }
+        assertFalse(grid.hooked)
+        assertFalse(grid.attached)
+        assertFalse(grid.isGridActiveAndVisible())
+        assertEquals(0, grid.getRenderedWidthPx())
+        assertTrue(grid.debugInfo.contains("保留系统图标"))
+        assertEquals(1, changes)
+        grid.updateConfig(NotifGridConfig(enabled = false))
+        assertTrue(grid.debugInfo.contains("已关闭"))
     }
 
     @Test fun appearanceUpdateAndOrderFailureNeverReenableTakeoverAndUnrelatedEditRetries() {

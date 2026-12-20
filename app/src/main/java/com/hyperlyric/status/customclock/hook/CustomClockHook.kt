@@ -39,10 +39,14 @@ internal class CustomClockHook(
         val originalLpWidth: Int,
         val originalMinWidth: Int,
         val originalMaxWidth: Int,
+        val originalMinEms: Int,
+        val originalMaxEms: Int,
         val originalWillNotDraw: Boolean,
         val drawable: CustomClockDrawable,
         val attachListener: View.OnAttachStateChangeListener
-    )
+    ) {
+        var replacing = false
+    }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val hooks = HookBridge.Hooks()
@@ -50,15 +54,23 @@ internal class CustomClockHook(
     private val shadeClocks = WeakHashMap<TextView, ShadeClockBridge>()
     private var bigTimeId = 0
     private val tickRunnable = Runnable { refreshVisibleClocks() }
+    private val discovery = ClockHostDiscovery()
+    private val rediscover = Runnable {
+        if (config.enabled && screenInteractive) discovery.discover {
+            discoverAttachedClocks()
+            refreshVisibleClocks(applyAll = true)
+        }
+    }
 
     private var config: CustomClockConfig = CustomClockConfig()
     private var compiled: CompiledClockConfig = CompiledClockConfig(ClockAnchor.LEFT, 72f, 1f, emptyList())
-    private var installed = false
+    private val installed get() = discovery.installed
     private var screenInteractive = true
     private var isCharging = false
     private var lastTintColor: Int? = null
     private var tickScheduled = false
     private val monitor = ClockMonitor(::onClockReadings)
+    private var monitorContext: Context? = null
 
     private var clockClass: Class<*>? = null
     private var updateTimeMethod: Method? = null
@@ -71,7 +83,9 @@ internal class CustomClockHook(
     private var keyguardClockId = 0
 
     internal val hooked: Boolean get() = installed
-    internal val needsInstallRetry: Boolean get() = config.enabled && !installed
+    internal val attached: Boolean get() = config.enabled && installed && compiled.hasDisplayContent &&
+        tracked.any { (view, entry) -> entry.replacing && view.isAttachedToWindow }
+    internal val needsInstallRetry: Boolean get() = config.enabled && (!installed || discovery.needsScan)
 
     private inline fun runOnMain(crossinline block: () -> Unit) {
         if (Looper.myLooper() === Looper.getMainLooper()) block() else mainHandler.post { block() }
@@ -80,26 +94,22 @@ internal class CustomClockHook(
     fun update(context: Context, loader: ClassLoader, next: CustomClockConfig) {
         val appCtx = context.applicationContext ?: context
         runOnMain {
-            val prevEnabled = config.enabled
             config = next
             compiled = CustomClockCompiler.compile(next.graph, isCharging)
             if (!next.enabled) {
                 cancelTick()
-                monitor.stop()
+                mainHandler.removeCallbacks(rediscover)
+                stopMonitor()
                 releaseShadeClocks()
                 hooks.clear()
-                installed = false
+                discovery.reset()
                 restoreAllClocks()
                 return@runOnMain
             }
-            if (!installed) {
-                installed = hooks.installChecked { installHooks(loader) }
-                if (!installed) return@runOnMain
-            }
+            if (!discovery.ensureInstalled { hooks.installChecked { installHooks(loader) } }) return@runOnMain
             syncMonitor(appCtx)
-            if (!prevEnabled) discoverAttachedClocks()
-            applyConfigToTracked()
-            refreshVisibleClocks()
+            discovery.discover(::discoverAttachedClocks)
+            refreshVisibleClocks(applyAll = true)
         }
     }
 
@@ -108,8 +118,7 @@ internal class CustomClockHook(
             if (!config.enabled || !installed || !bar.isAttachedToWindow) return@runOnMain
             val cls = clockClass ?: return@runOnMain
             scanViewTree(bar, cls)
-            applyConfigToTracked()
-            refreshVisibleClocks()
+            refreshVisibleClocks(applyAll = true)
         }
     }
 
@@ -133,11 +142,11 @@ internal class CustomClockHook(
             if (!config.enabled || !installed) return@runOnMain
             if (interactive) {
                 (appCtx ?: tracked.keys.firstOrNull()?.context)?.let { syncMonitor(it) }
-                applyConfigToTracked()
-                refreshVisibleClocks()
+                discovery.discover(::discoverAttachedClocks)
+                refreshVisibleClocks(applyAll = true)
             } else {
                 cancelTick()
-                monitor.stop()
+                stopMonitor()
             }
         }
     }
@@ -152,27 +161,23 @@ internal class CustomClockHook(
         if (!installed || !config.enabled || !screenInteractive || !isTargetClock(view)) return
         if (view.visibility != View.VISIBLE || !view.isShown) return
         val now = nowProvider()
-        val old = tracked[view]
-        if (old == null) {
-            track(view)
-            onClockLayoutChanged()
-        } else if (applyEntryLayout(view, old, now)) {
-            onClockLayoutChanged()
-        }
+        val entry = tracked[view] ?: track(view)
+        if (applyEntryLayout(view, entry, now)) onClockLayoutChanged()
         view.invalidate()
         if (!tickScheduled) scheduleNextTick(now)
     }
 
     internal fun reset() {
         cancelTick()
-        monitor.stop()
+        mainHandler.removeCallbacks(rediscover)
+        stopMonitor()
         releaseShadeClocks()
         bigTimeId = 0
-        tracked.clear()
         hooks.clear()
+        discovery.reset()
+        restoreAllClocks()
         config = CustomClockConfig()
         compiled = CompiledClockConfig(ClockAnchor.LEFT, 72f, 1f, emptyList())
-        installed = false
         screenInteractive = true
         isCharging = false
         lastTintColor = null
@@ -200,7 +205,7 @@ internal class CustomClockHook(
         val okDraw = HookBridge.hookBeforeSkip(onDrawOwner, "onDraw", Canvas::class.java) { thisObj, args ->
             if (!config.enabled || !cls.isInstance(thisObj)) return@hookBeforeSkip false
             val view = thisObj as? TextView ?: return@hookBeforeSkip false
-            if (!view.isAttachedToWindow || isDemoMode(view) || compiled.layers.isEmpty()) {
+            if (!view.isAttachedToWindow || isDemoMode(view) || !compiled.hasDisplayContent) {
                 return@hookBeforeSkip false
             }
             val canvas = args.firstOrNull() as? Canvas ?: return@hookBeforeSkip false
@@ -216,7 +221,6 @@ internal class CustomClockHook(
                     isDemoMode(phone)) return@hookBeforeSkip false
                 bridge.draw(canvas) { transition -> drawBlueprint(phone, source, canvas, transition) }
             }
-            true
         }
         if (!okDraw) return false
 
@@ -260,9 +264,9 @@ internal class CustomClockHook(
     }
 
     private fun phoneClockForHeader(header: TextView): TextView? {
-        if (!screenInteractive || !config.enabled || compiled.layers.isEmpty()) return null
-        for (clock in tracked.keys) {
-            if (clock.id == clockId && clockId > 0 && clock.isAttachedToWindow &&
+        if (!screenInteractive || !config.enabled || !compiled.hasDisplayContent) return null
+        for ((clock, entry) in tracked) {
+            if (entry.replacing && clock.id == clockId && clockId > 0 && clock.isAttachedToWindow &&
                 clock.display?.displayId == header.display?.displayId && clock.visibility != View.GONE
             ) return clock
         }
@@ -277,11 +281,14 @@ internal class CustomClockHook(
     private fun drawBlueprint(
         view: TextView, entry: TrackedClock, canvas: Canvas,
         transition: CustomClockDrawable.Transition? = null
-    ) {
+    ): Boolean {
+        if (!entry.replacing) return false
         entry.drawable.systemTintColor = resolveTint(view)
-        entry.drawable.drawInto(
+        val drawn = entry.drawable.drawInto(
             canvas, 0f, 0f, view.width.toFloat(), view.height.toFloat(), nowProvider(), transition
         )
+        if (!drawn && restoreEntry(view, entry)) onClockLayoutChanged()
+        return drawn
     }
 
     private fun discoverAttachedClocks() {
@@ -290,7 +297,7 @@ internal class CustomClockHook(
             for (root in WindowInspector.getGlobalWindowViews()) {
                 scanViewTree(root, cls)
             }
-        }
+        }.onFailure { discovery.invalidateHost() }
     }
 
     private fun scanViewTree(view: View, cls: Class<*>) {
@@ -309,10 +316,6 @@ internal class CustomClockHook(
         tracked[view]?.let { return it }
         val lpW = view.layoutParams?.width ?: ViewGroup.LayoutParams.WRAP_CONTENT
         val drawable = CustomClockDrawable().apply {
-            density = view.resources.displayMetrics.density
-            systemTintColor = resolveTint(view)
-            config = compiled
-            readings = monitor.readings
             nowMsProvider = nowProvider
         }
         val weak = WeakReference(view)
@@ -325,7 +328,8 @@ internal class CustomClockHook(
                 val target = weak.get() ?: return
                 val existing = tracked.remove(target) ?: return
                 target.removeOnAttachStateChangeListener(existing.attachListener)
-                if (config.enabled && installed) scheduleNextTick(nowProvider())
+                restoreEntry(target, existing)
+                onHostInvalidated()
             }
         }
         view.addOnAttachStateChangeListener(listener)
@@ -333,38 +337,35 @@ internal class CustomClockHook(
             originalLpWidth = lpW,
             originalMinWidth = view.minWidth,
             originalMaxWidth = view.maxWidth,
+            originalMinEms = view.minEms,
+            originalMaxEms = view.maxEms,
             originalWillNotDraw = view.willNotDraw(),
             drawable = drawable,
             attachListener = listener
         )
-        view.setWillNotDraw(false)
         tracked[view] = entry
-        applyEntryLayout(view, entry)
         return entry
     }
 
-    private fun applyConfigToTracked() {
-        var layoutChanged = false
-        for ((view, entry) in tracked.entries.toList()) {
-            if (!view.isAttachedToWindow) {
-                tracked.remove(view)
-                view.removeOnAttachStateChangeListener(entry.attachListener)
-                continue
-            }
-            entry.drawable.config = compiled
-            entry.drawable.readings = monitor.readings
-            entry.drawable.density = view.resources.displayMetrics.density
-            entry.drawable.systemTintColor = resolveTint(view)
-            if (applyEntryLayout(view, entry)) layoutChanged = true
-            view.invalidate()
-        }
-        if (layoutChanged) onClockLayoutChanged()
+    private fun onHostInvalidated() {
+        if (!config.enabled || !installed) return
+        discovery.invalidateHost()
+        mainHandler.removeCallbacks(rediscover)
+        if (screenInteractive) mainHandler.post(rediscover)
     }
 
-    private fun applyEntryLayout(view: TextView, entry: TrackedClock, nowMs: Long = nowProvider()): Boolean {
-        if (compiled.layers.isEmpty()) return false
-        val desiredW = entry.drawable.desiredWidthPx(view.resources.displayMetrics.density, nowMs)
-        var changed = false
+    private fun applyEntryLayout(view: TextView, entry: TrackedClock, nowMs: Long): Boolean {
+        val drawable = entry.drawable
+        drawable.config = compiled
+        drawable.readings = monitor.readings
+        drawable.density = view.resources.displayMetrics.density
+        drawable.systemTintColor = resolveTint(view)
+        val desiredW = drawable.replacementWidthPx(nowMs) ?: return restoreEntry(view, entry)
+        var changed = !entry.replacing
+        if (!entry.replacing) {
+            view.setWillNotDraw(false)
+            entry.replacing = true
+        }
         if (view.minWidth != desiredW) {
             view.minWidth = desiredW
             changed = true
@@ -383,9 +384,9 @@ internal class CustomClockHook(
         return changed
     }
 
-    private fun refreshVisibleClocks() {
+    private fun refreshVisibleClocks(applyAll: Boolean = false) {
         cancelTick()
-        if (!config.enabled || !installed || !screenInteractive) return
+        if (!config.enabled || !installed || (!applyAll && !screenInteractive)) return
         val nowMs = nowProvider()
         var anyVisible = false
         var layoutChanged = false
@@ -393,26 +394,25 @@ internal class CustomClockHook(
             if (!view.isAttachedToWindow) {
                 tracked.remove(view)
                 view.removeOnAttachStateChangeListener(entry.attachListener)
+                restoreEntry(view, entry)
+                onHostInvalidated()
                 continue
             }
-            if (view.visibility == View.VISIBLE && view.windowVisibility == View.VISIBLE && view.isShown) {
-                entry.drawable.systemTintColor = resolveTint(view)
+            val visible = view.visibility == View.VISIBLE && view.windowVisibility == View.VISIBLE && view.isShown
+            if (applyAll || visible) {
                 if (applyEntryLayout(view, entry, nowMs)) layoutChanged = true
                 view.invalidate()
-                anyVisible = true
             }
+            if (visible) anyVisible = true
         }
         if (layoutChanged) onClockLayoutChanged()
         if (anyVisible) scheduleNextTick(nowMs)
     }
 
     private fun scheduleNextTick(nowMs: Long) {
-        if (!config.enabled || !installed || !screenInteractive || compiled.layers.isEmpty()) return
-        val delay = if (compiled.hasSeconds) {
-            1000L - Math.floorMod(nowMs, 1000L)
-        } else {
-            60_000L - Math.floorMod(nowMs, 60_000L)
-        }
+        val period = compiled.tickPeriodMs
+        if (!config.enabled || !installed || !screenInteractive || period == 0L) return
+        val delay = period - Math.floorMod(nowMs, period)
         if (tickScheduled) mainHandler.removeCallbacks(tickRunnable)
         tickScheduled = mainHandler.postDelayed(tickRunnable, delay.coerceAtLeast(16L))
     }
@@ -422,22 +422,35 @@ internal class CustomClockHook(
         tickScheduled = false
     }
 
-    private fun syncMonitor(context: Context) {
-        if (!screenInteractive) return
-        monitor.sync(context, compiled.metrics, config.graph.usesCharging)
-        updateCharging(monitor.readings.charging)
+    private fun stopMonitor() {
+        monitorContext = null
+        monitor.stop()
     }
 
-    private fun updateCharging(charging: Boolean) {
-        if (isCharging == charging) return
+    private fun syncMonitor(context: Context) {
+        if (!screenInteractive) return
+        val app = context.applicationContext ?: context
+        monitorContext = app
+        subscribe(app)
+        // A sticky battery broadcast can change the initial graph and its subscriptions.
+        if (updateCharging(monitor.readings.charging)) subscribe(app)
+    }
+
+    private fun subscribe(context: Context) {
+        monitor.sync(context, compiled.metrics, compiled.usesCharging && compiled.hasDisplayContent, compiled.historyMetrics)
+    }
+
+    private fun updateCharging(charging: Boolean): Boolean {
+        if (isCharging == charging) return false
         isCharging = charging
         compiled = CustomClockCompiler.compile(config.graph, charging)
+        return true
     }
 
     private fun onClockReadings(readings: ClockReadings) {
         if (!config.enabled || !installed || !screenInteractive) return
-        updateCharging(readings.charging)
-        applyConfigToTracked()
+        if (updateCharging(readings.charging)) monitorContext?.let(::subscribe)
+        refreshVisibleClocks(applyAll = true)
     }
 
     private fun resolveTint(view: TextView): Int {
@@ -472,26 +485,32 @@ internal class CustomClockHook(
         idsResolved = clockId != 0 || keyguardClockId != 0
     }
 
+    private fun restoreEntry(view: TextView, entry: TrackedClock): Boolean {
+        if (!entry.replacing) return false
+        entry.replacing = false
+        if (entry.originalMinEms >= 0) view.minEms = entry.originalMinEms else view.minWidth = entry.originalMinWidth
+        if (entry.originalMaxEms >= 0) view.maxEms = entry.originalMaxEms else view.maxWidth = entry.originalMaxWidth
+        view.setWillNotDraw(entry.originalWillNotDraw)
+        val lp = view.layoutParams
+        if (lp != null && lp.width != entry.originalLpWidth) {
+            lp.width = entry.originalLpWidth
+            view.layoutParams = lp
+        }
+        view.requestLayout()
+        view.invalidate()
+        return true
+    }
+
     private fun restoreAllClocks() {
         val entries = tracked.entries.toList()
         tracked.clear()
         var restored = false
         for ((view, entry) in entries) {
             view.removeOnAttachStateChangeListener(entry.attachListener)
-            view.minWidth = entry.originalMinWidth
-            view.maxWidth = entry.originalMaxWidth
-            view.setWillNotDraw(entry.originalWillNotDraw)
-            val lp = view.layoutParams
-            if (lp != null && lp.width != entry.originalLpWidth) {
-                lp.width = entry.originalLpWidth
-                view.layoutParams = lp
+            if (restoreEntry(view, entry)) {
+                if (view.isAttachedToWindow) runCatching { updateTimeMethod?.invoke(view) }
+                restored = true
             }
-            if (view.isAttachedToWindow) {
-                runCatching { updateTimeMethod?.invoke(view) }
-                view.requestLayout()
-                view.invalidate()
-            }
-            restored = true
         }
         if (restored) onClockLayoutChanged()
     }

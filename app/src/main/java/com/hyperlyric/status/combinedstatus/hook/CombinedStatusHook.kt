@@ -7,27 +7,47 @@ import android.view.ViewGroup
 import android.view.inspector.WindowInspector
 import com.hyperlyric.status.combinedstatus.data.RadioMonitor
 import com.hyperlyric.status.combinedstatus.data.CapsuleClock
+import com.hyperlyric.status.combinedstatus.data.CapsuleTimes
 import com.hyperlyric.status.combinedstatus.model.CombinedStatusConfig
 import com.hyperlyric.status.combinedstatus.model.CombinedStyle
 import com.hyperlyric.status.combinedstatus.model.RadioState
 import com.hyperlyric.status.common.hook.HookBridge
-import com.hyperlyric.status.statusbarorder.model.NetworkLabelMapping
+import com.hyperlyric.status.common.systemui.DarkAreaResolver
+import com.hyperlyric.status.common.systemui.Ios26SplitParts
+import com.hyperlyric.status.common.model.NetworkLabelMapping
 import java.util.WeakHashMap
+
+/** Notify the left clock only when the first replacement appears or the last one leaves. */
+internal class PhoneClockHosts<T>(private val changed: (Boolean) -> Unit) {
+    private val hosts = mutableSetOf<T>()
+
+    fun update(host: T, visible: Boolean) {
+        val wasVisible = hosts.isNotEmpty()
+        if (visible) hosts.add(host) else hosts.remove(host)
+        if (wasVisible != hosts.isNotEmpty()) changed(!wasVisible)
+    }
+
+    fun clear() {
+        if (hosts.isEmpty()) return
+        hosts.clear()
+        changed(false)
+    }
+}
 
 /** Main-thread only. No global View hooks. Unsupported layouts keep their original icons. */
 internal class CombinedStatusHook(
     private val changed: () -> Unit,
-    private val onPhoneClockChanged: (Boolean) -> Unit
+    onPhoneClockChanged: (Boolean) -> Unit
 ) {
-    private val phoneClocks = mutableSetOf<BatteryHost>()
+    private val phoneClocks = PhoneClockHosts<BatteryHost>(onPhoneClockChanged)
 
     fun setPhoneClock(host: BatteryHost, visible: Boolean) {
-        val wasVisible = phoneClocks.isNotEmpty()
-        if (visible) phoneClocks.add(host) else phoneClocks.remove(host)
-        if (wasVisible != phoneClocks.isNotEmpty()) onPhoneClockChanged(!wasVisible)
+        phoneClocks.update(host, visible)
     }
 
     private val bindings = mutableMapOf<ViewGroup, BatteryHost>()
+    // Order may install its clip before the first successful battery measure.
+    private val orderHidden = WeakHashMap<ViewGroup, Boolean>()
     private val seen = WeakHashMap<ViewGroup, Boolean>()
     private val rejected = WeakHashMap<ViewGroup, Boolean>()
     private val setMeasured by lazy {
@@ -35,7 +55,8 @@ internal class CombinedStatusHook(
     }
     private var isInAreasMethod: java.lang.reflect.Method? = null
     private var clock: CapsuleClock? = null
-    val time: String get() = clock?.text.orEmpty()
+    private val emptyTimes = CapsuleTimes()
+    val times get() = clock?.times ?: emptyTimes
     private var monitor: RadioMonitor? = null
     private var installed = false
     internal val needsInstallRetry get() = config.enabled && !installed
@@ -95,8 +116,9 @@ internal class CombinedStatusHook(
         val cls = HookBridge.findClassOrNull("com.android.systemui.statusbar.views.MiuiBatteryMeterView", loader) ?: return
         val method = HookBridge.findMethodOrNull(cls, "onMeasure", Integer.TYPE, Integer.TYPE) ?: return
         if (method.declaringClass != cls || setMeasured == null) return
-        isInAreasMethod = HookBridge.findClassOrNull("com.android.systemui.plugins.DarkIconDispatcher", loader)
-            ?.let { HookBridge.findMethodOrNull(it, "isInAreas", Collection::class.java, View::class.java) }
+        isInAreasMethod = DarkAreaResolver.find(
+            HookBridge.findClassOrNull("com.android.systemui.plugins.DarkIconDispatcher", loader), "isInAreas"
+        )
         installed = HookBridge.hookAfter(cls, "onMeasure", Integer.TYPE, Integer.TYPE) { target, args ->
             val view = target as? ViewGroup ?: return@hookAfter
             if (!config.enabled || !view.isAttachedToWindow || rejected.containsKey(view)) return@hookAfter
@@ -115,7 +137,9 @@ internal class CombinedStatusHook(
             runCatching { WindowInspector.getGlobalWindowViews().forEach { discover(it, cls) } }
             hookBatteryTintUpdates(cls)
             hookBatteryLifecycleUpdates(cls)
-            clock = CapsuleClock(context) { invalidateVisible() }
+            clock = CapsuleClock(context, needsSeconds = {
+                screenInteractive && config.showSeconds && bindings.values.any { it.needsSeconds() }
+            }) { invalidateVisible(clockChanged = true) }
             monitor = RadioMonitor(context) { next ->
                 rawRadio = next
                 publishMappedRadio()
@@ -212,7 +236,10 @@ internal class CombinedStatusHook(
 
     fun isInDarkAreas(areas: Collection<*>, view: View): Boolean {
         val m = isInAreasMethod ?: return true
-        return runCatching { (m.invoke(null, areas, view) as? Boolean) ?: true }.getOrDefault(true)
+        return runCatching {
+            val compatible = if (areas is ArrayList<*> || m.parameterTypes[0].isInstance(areas)) areas else ArrayList(areas)
+            (m.invoke(null, compatible, view) as? Boolean) ?: true
+        }.getOrDefault(true)
     }
 
     fun attachToStatusBar(bar: ViewGroup) {
@@ -230,21 +257,25 @@ internal class CombinedStatusHook(
         if (parent.javaClass.simpleName != "MiuiStatusBatteryContainer") return null
         val scene = BarScene.resolve(battery) ?: return null
         if (!scene.location.canBind(config, HookBridge.getBooleanField(battery, "mToAod"))) return null
-        val slots = NetworkSlots.from(parent, ::onNativeNetworkLabel) ?: return null
-        return BatteryHost(battery, scene, slots, this).also { bindings[battery] = it }
+        val slots = NetworkSlots.from(parent, ::syncNativeNetworkLabels) ?: return null
+        return BatteryHost(battery, scene, slots, this, orderVisible = battery !in orderHidden)
+            .also { bindings[battery] = it }
     }
 
-    private fun onNativeNetworkLabel(subId: Int, label: String?) {
-        if (!config.enabled) return
-        monitor?.updateNativeLabel(subId, label)
+    fun onOrderVisibilityChanged(view: View, visible: Boolean) {
+        if (view !is ViewGroup) return
+        if (visible) {
+            if (orderHidden.remove(view) == null) return
+        } else if (orderHidden.put(view, true) != null) return
+        bindings[view]?.onOrderVisibilityChanged(visible)
     }
 
-    fun onSlotsRestored() {
-        if (!config.enabled) return
-        syncNativeNetworkLabels()
+    fun syncSeconds() {
+        clock?.syncSeconds()
     }
 
     internal fun syncNativeNetworkLabels() {
+        if (!config.enabled) return
         val activeMonitor = monitor ?: return
         val labels = HashMap<Int, String>()
         bindings.values.toList().forEach { it.collectNativeNetworkLabels(labels) }
@@ -282,6 +313,7 @@ internal class CombinedStatusHook(
     fun setScreenInteractive(interactive: Boolean) {
         if (screenInteractive == interactive) return
         screenInteractive = interactive
+        syncSeconds()
         if (installed && (interactive || config.active.onAod)) requestKnownLayouts()
         syncMonitor()
         invalidateVisible()
@@ -296,9 +328,10 @@ internal class CombinedStatusHook(
         }
     }
 
-    private fun invalidateVisible() {
+    private fun invalidateVisible(clockChanged: Boolean = false) {
         if (!config.enabled || (!screenInteractive && !config.active.onAod)) return
         for ((view, host) in bindings) {
+            if (clockChanged && !host.needsClockUpdate()) continue
             if ((screenInteractive && view.isShown && view.windowVisibility == View.VISIBLE) ||
                 (config.active.onAod && host.isToAod())
             ) {
@@ -322,7 +355,7 @@ internal class CombinedStatusHook(
             }
         }
         syncMonitor()
-        clock?.setActive(next.enabled && next.showTime, next.enabled && next.showSeconds)
+        clock?.setActive(installed && next.enabled && next.showTime)
         if (!next.enabled || !installed) {
             rawRadio = RadioState()
             radio = RadioState()

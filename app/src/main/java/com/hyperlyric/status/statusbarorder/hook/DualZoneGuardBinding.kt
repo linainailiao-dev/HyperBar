@@ -1,10 +1,13 @@
 package com.hyperlyric.status.statusbarorder.hook
 
 import android.animation.ValueAnimator
+import android.os.Debug
 import android.os.SystemClock
+import android.os.Trace
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
+import com.hyperlyric.status.common.systemui.NotificationGridSlot
 import com.hyperlyric.status.statusbarorder.model.IslandSlotMotion
 import com.hyperlyric.status.statusbarorder.model.LayoutPieceOutput
 import com.hyperlyric.status.statusbarorder.model.PhoneIconLayout
@@ -26,12 +29,15 @@ internal class DualZoneGuardBinding(
     private val isLayingOut: () -> Boolean,
     private val correctPosition: (View, ViewGroup, Int) -> Boolean,
     private val onRebind: (ViewGroup) -> Unit,
+    private val onRelease: (ViewGroup) -> Unit,
     private val onRelayout: (ViewGroup) -> Unit
-) : ViewTreeObserver.OnGlobalLayoutListener, ViewTreeObserver.OnPreDrawListener {
+) : ViewTreeObserver.OnGlobalLayoutListener, ViewTreeObserver.OnPreDrawListener, View.OnAttachStateChangeListener {
     private class GuardedView(
         var ref: WeakReference<View>? = null,
+        var piece: Piece? = null,
         var expectedVis: Int = View.GONE,
         var expectedWidth: Int = 0,
+        var expectedGridWidths: List<Int>? = null,
         var expectedLeft: Int = NO_EXPECTED_LEFT,
         var expectedTop: Int = NO_EXPECTED_TOP
     )
@@ -39,6 +45,16 @@ internal class DualZoneGuardBinding(
     private val barRef = WeakReference(bar)
     private val contentsRef = WeakReference(contents)
     private val vtoRef = WeakReference(contents.viewTreeObserver)
+    val frame = OrderLayoutFrame()
+    private val traceName = "Order/${System.identityHashCode(bar)}"
+
+    fun invalidate(reason: Int) {
+        if (!disposed) frame.invalidate(reason)
+    }
+
+    override fun onViewAttachedToWindow(v: View) = Unit
+    override fun onViewDetachedFromWindow(v: View) = dispose()
+
     private class Piece {
         val slot = IslandSlotMotion.Slot()
         var active = false
@@ -116,8 +132,10 @@ internal class DualZoneGuardBinding(
     init {
         val tree = vtoRef.get()?.takeIf { it.isAlive }
         if (tree != null) {
+            bar.addOnAttachStateChangeListener(this)
             tree.addOnGlobalLayoutListener(this)
             tree.addOnPreDrawListener(this)
+            invalidate(OrderLayoutFrame.STRUCTURE)
         } else {
             disposed = true
         }
@@ -125,6 +143,9 @@ internal class DualZoneGuardBinding(
 
     fun isAliveFor(contents: ViewGroup): Boolean =
         !disposed && contentsRef.get() === contents && vtoRef.get()?.isAlive == true
+
+    fun isAttached(): Boolean = !disposed && contentsRef.get()?.isAttachedToWindow == true &&
+        vtoRef.get()?.isAlive == true
 
     fun beginGuard() {
         guardCount = 0
@@ -135,6 +156,7 @@ internal class DualZoneGuardBinding(
         expectedLeft: Int = NO_EXPECTED_LEFT,
         expectedTop: Int = NO_EXPECTED_TOP
     ) {
+        frame.visited(1)
         if (!view.isAttachedToWindow) return
         for (i in 0 until guardCount) {
             val entry = guarded[i]
@@ -151,8 +173,10 @@ internal class DualZoneGuardBinding(
             GuardedView().also { guarded.add(it) }
         }
         if (entry.ref?.get() !== view) entry.ref = WeakReference(view)
+        entry.piece = pieces[view]
         entry.expectedVis = view.visibility
         entry.expectedWidth = view.width
+        entry.expectedGridWidths = (view as? NotificationGridSlot)?.slotWidthsPx
         entry.expectedLeft = expectedLeft
         entry.expectedTop = expectedTop
         guardCount++
@@ -161,6 +185,8 @@ internal class DualZoneGuardBinding(
     fun endGuard() {
         for (i in guardCount until guarded.size) {
             guarded[i].ref = null
+            guarded[i].piece = null
+            guarded[i].expectedGridWidths = null
         }
     }
 
@@ -174,26 +200,33 @@ internal class DualZoneGuardBinding(
         return if (sum.isFinite()) kotlin.math.round(sum).toInt() else 0
     }
 
-    private fun hasDrift(contents: ViewGroup): Boolean {
+    private fun driftReason(contents: ViewGroup): Int {
         val dxLeft = left.hostCorrection(restLeft, hostTranslation(leftHost, contents))
         val dxRight = right.hostCorrection(restRight, hostTranslation(rightHost, contents))
         for (i in 0 until guardCount) {
             val entry = guarded[i]
-            val view = entry.ref?.get() ?: continue
-            if (!view.isAttachedToWindow) return true
-            if (view.visibility != entry.expectedVis || view.width != entry.expectedWidth) return true
-            val piece = pieces[view]
+            frame.visited(1)
+            val view = entry.ref?.get() ?: return OrderLayoutFrame.STRUCTURE
+            if (!view.isAttachedToWindow) return OrderLayoutFrame.STRUCTURE
+            if (view.visibility != entry.expectedVis) return OrderLayoutFrame.VISIBILITY
+            if (view.width != entry.expectedWidth) return OrderLayoutFrame.GEOMETRY
+            // Two stacked mini icons need less space than one normal icon. The old slot
+            // can keep view.width unchanged even when the new grid no longer fits it.
+            if (entry.expectedGridWidths != null && view is NotificationGridSlot &&
+                entry.expectedGridWidths != view.slotWidthsPx
+            ) return OrderLayoutFrame.GEOMETRY
+            val piece = entry.piece
             if (piece != null) piece.opacity(view, piece.slot.opacity)
             if (entry.expectedLeft != NO_EXPECTED_LEFT) {
                 val slot = piece?.slot
                 val x = if (slot == null) entry.expectedLeft else slot.x + if (slot.leftZone) dxLeft else dxRight
-                if (!correctPosition(view, contents, x)) return true
+                if (!correctPosition(view, contents, x)) return OrderLayoutFrame.STRUCTURE
             }
             if (entry.expectedTop != NO_EXPECTED_TOP && view.top != entry.expectedTop) {
-                return true
+                return OrderLayoutFrame.GEOMETRY
             }
         }
-        return false
+        return 0
     }
 
     override fun onGlobalLayout() {
@@ -204,11 +237,12 @@ internal class DualZoneGuardBinding(
             dispose()
             return
         }
-        if (vtoRef.get()?.isAlive != true) {
+        if (!contents.isAttachedToWindow || vtoRef.get()?.isAlive != true) {
             dispose()
             onRebind(bar)
+            return
         }
-        onRelayout(bar)
+        invalidate(OrderLayoutFrame.GEOMETRY)
     }
 
     override fun onPreDraw(): Boolean {
@@ -219,25 +253,45 @@ internal class DualZoneGuardBinding(
             dispose()
             return true
         }
-        if (vtoRef.get()?.isAlive != true) {
+        if (!contents.isAttachedToWindow || vtoRef.get()?.isAlive != true) {
             dispose()
             onRebind(bar)
-            onRelayout(bar)
             return true
         }
         if (!bar.isShown || isLayingOut() || contents.width <= 0 || contents.height <= 0) return true
+        frame.begin(contents.drawingTime)
+        val tracing = Trace.isEnabled()
+        val before = if (tracing) allocationCounter() else -1L
         advance(contents)
-        if (hasDrift(contents)) {
+        if (frame.consume() != 0 || driftReason(contents) != 0) {
             onRelayout(bar)
             // A fresh plan must also draw its current frame, not its final targets.
-            hasDrift(contents)
+            val followUp = driftReason(contents)
+            if (followUp != 0) {
+                invalidate(followUp)
+                contents.postInvalidateOnAnimation()
+            }
+        }
+        if (tracing) {
+            frame.allocated(before, allocationCounter())
+            Trace.setCounter("$traceName/plans", frame.plans.toLong())
+            Trace.setCounter("$traceName/views", frame.viewsVisited.toLong())
+            // ART exposes a process-wide byte counter. Sample only while tracing.
+            Trace.setCounter("$traceName/processBytes", frame.allocatedBytes)
         }
         return true
     }
 
+    private fun allocationCounter(): Long =
+        Debug.getRuntimeStat("art.gc.bytes-allocated")?.toLongOrNull() ?: -1L
+
     fun dispose() {
         if (disposed) return
         disposed = true
+        barRef.get()?.let { bar ->
+            bar.removeOnAttachStateChangeListener(this)
+            onRelease(bar)
+        }
         val original = vtoRef.get()?.takeIf { it.isAlive }
         val tree = original ?: contentsRef.get()?.viewTreeObserver?.takeIf { it.isAlive }
         if (tree != null) {

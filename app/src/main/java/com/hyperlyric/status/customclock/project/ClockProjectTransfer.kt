@@ -27,6 +27,9 @@ internal object ClockProjectTransfer {
             projects.forEachIndexed { index, project ->
                 require(ids.add(project.id))
                 project.validate()
+                // In-memory callers can supply arbitrary graphs. Reject any silent repair.
+                require(project.graph.sanitized() == project.graph)
+                project.draft?.let { require(it.sanitized() == it) }
                 if (index != 0) append(',')
                 append(project.toJson())
                 if (length > MAX_BYTES) throw TooLarge()
@@ -64,6 +67,8 @@ internal object ClockProjectTransfer {
                 )
                 require(ids.add(project.id))
                 project.validate()
+                // fromJsonObject already sanitized each graph. Comparing the raw input against
+                // this exact typed result rejects every dropped node, edge or normalized value.
                 fields += verifyFields(obj, project.toJson())
                 project
             }
@@ -110,14 +115,13 @@ internal object ClockProjectTransfer {
         require(nodes.count { it.type == ClockNodeType.OUTPUT } == 1)
         for (node in nodes) {
             require(node.id.validId())
+            require(node.groupId.isEmpty() || node.groupId.validId())
             require(node.x in -100_000f..100_000f && node.y in -100_000f..100_000f)
             require(node.text.length <= 256 && node.format.length <= 128)
             require(node.countdown.customName.length <= 12)
             node.countdown.customDate?.let { require(it.year in 1900..2100) }
             require(color.matches(node.colorHex) && color.matches(node.colorHex2) && color.matches(node.chargeHex))
         }
-        // Includes duplicate node IDs, invalid sockets, occupied single inputs and duplicate edges.
-        require(sanitized() == this)
         // Include unreachable components and both branches of charging colors. Do not compile first.
         val outgoing = edges.groupBy(ClockEdge::fromId)
         val incoming = edges.groupingBy(ClockEdge::toId).eachCount().toMutableMap()

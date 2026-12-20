@@ -4,6 +4,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CombinedStatusConfigTest {
+    @Test fun colorAndProfileResetUseTheSameDefaultsForEachRingStyle() {
+        fun check(style: CombinedStyle, ring: RingStyle, charging: Int, low: Int) {
+            val config = CombinedStatusConfig(style = style, ringStyle = ring)
+                .edit(style, ring) { it.copy(chargingColor = 0, lowColor = 0, saverColor = 0) }
+            val defaults = StyleSettings.defaultsFor(style, ring)
+            assertEquals(charging, defaults.chargingColor)
+            assertEquals(low, defaults.lowColor)
+            assertEquals(defaults, config.reset(style, ring).active)
+        }
+        check(CombinedStyle.RING, RingStyle.APPLE_DUO, 0xFF56DF83.toInt(), 0xFFFF4541.toInt())
+        check(CombinedStyle.RING, RingStyle.CLASSIC, 0xFF18C981.toInt(), 0xFFFF4B55.toInt())
+        check(CombinedStyle.IOS26, RingStyle.APPLE_DUO, 0xFF34C759.toInt(), 0xFFFF3B30.toInt())
+    }
+
     @Test fun secondsAndBatteryPlacementFollowCapsuleTime() {
         val capsule = CombinedStyle.CAPSULE
         val clock = CombinedStatusConfig(style = capsule).edit(capsule) { it.copy(seconds = true) }

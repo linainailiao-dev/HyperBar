@@ -11,6 +11,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import com.hyperlyric.status.common.hook.HookBridge
+import com.hyperlyric.status.common.systemui.NOTIF_GRID_VIEW_TAG
 import com.hyperlyric.status.common.systemui.NativeNotificationMask
 import com.hyperlyric.status.common.systemui.PhoneNotificationArea
 import com.hyperlyric.status.notifgrid.model.NotifGridConfig
@@ -53,6 +54,7 @@ class HyperOsNotifGridHook(
     private var notifAreaRef: WeakReference<ViewGroup>? = null
     private var notifContainerRef: WeakReference<ViewGroup>? = null
     private var gridViewRef: WeakReference<NotifGridClusterView>? = null
+    private var observedChildCount = -1
 
     // Reparenting can keep both the bar and the strip alive and transitionAlpha at zero.
     // Wait until removeView/addView has completed; requestRefresh coalesces both events.
@@ -94,12 +96,20 @@ class HyperOsNotifGridHook(
      */
     private val hooks = HookBridge.Hooks()
 
-    /** A failed ROM lookup may be retried without applying settings or refreshing views again. */
+    /** Keep the weak bar reference so a later successful install can take over immediately. */
     internal fun retryInstallation() {
         runOnMain {
-            if (config.enabled && !hooked) hooks.installChecked {
+            if (!config.enabled || hooked) return@runOnMain
+            hooked = hooks.installChecked {
                 activateAfterUnlock()
                 hooked
+            }
+            if (hooked) {
+                requestRefresh()
+            } else {
+                cancelPendingRefreshes()
+                releaseBinding()
+                updateDebugSummary("通知刷新回调不可用，保留系统图标")
             }
         }
     }
@@ -141,6 +151,10 @@ class HyperOsNotifGridHook(
             try {
                 if (!config.enabled || !statusBar.isAttachedToWindow) return@runOnMain
                 if (statusBarRef?.get() !== statusBar) statusBarRef = WeakReference(statusBar)
+                if (!hooked) {
+                    releaseBinding()
+                    return@runOnMain
+                }
                 val binding = PhoneNotificationArea.resolve(statusBar)
                 val notifArea = binding?.area
                 val notifContainer = binding?.icons
@@ -194,6 +208,7 @@ class HyperOsNotifGridHook(
                 refreshIconsFromContainer()
                 HookBridge.log("Attached NotifGridClusterView to ${notifArea.resources.getResourceEntryName(notifArea.id)}")
             } catch (t: Throwable) {
+                releaseBinding()
                 HookBridge.logError("HyperOsNotifGridHook.attachToStatusBar", t)
             }
         }
@@ -218,6 +233,7 @@ class HyperOsNotifGridHook(
             applyNativeMask(it, showingGrid = false)
         }
         nativeMask = NativeNotificationMask()
+        observedChildCount = -1
         gridViewRef = null
         notifContainerRef = null
         notifAreaRef = null
@@ -240,7 +256,7 @@ class HyperOsNotifGridHook(
 
     /** One main-loop pass after the parent returns, the screen wakes, or keyguard goes away. */
     fun requestRefresh() {
-        if (config.enabled && screenInteractive && !restorePosted && statusBarRef?.get() != null) {
+        if (config.enabled && hooked && screenInteractive && !restorePosted && statusBarRef?.get() != null) {
             restorePosted = mainHandler.post(restoreRunnable)
         }
     }
@@ -251,10 +267,10 @@ class HyperOsNotifGridHook(
         restorePosted = false
     }
 
-    // Use the bar's existing pre-draw callback. No icon collection, reflection, invalidation
-    // or scheduled frames in the steady state, even while the keyguard animates View.alpha.
+    // Only re-read icons on a structural change missed by applyIconStates. The native
+    // child count includes blocked icons, so never compare it with the drawn count.
     fun beforeStatusBarDraw() {
-        if (!config.enabled || !attached) return
+        if (!config.enabled || !attached || !screenInteractive) return
         val grid = gridViewRef?.get()
         val container = notifContainerRef?.get()
         val area = notifAreaRef?.get()
@@ -268,6 +284,7 @@ class HyperOsNotifGridHook(
             requestRefresh()
             return
         }
+        if (container.childCount != observedChildCount) refreshIconsFromContainer()
         if (grid.visibility == View.VISIBLE && container.transitionAlpha != 0f) {
             applyNativeMask(container, showingGrid = true)
         }
@@ -275,7 +292,7 @@ class HyperOsNotifGridHook(
 
     private fun applyNativeMask(container: ViewGroup, showingGrid: Boolean) {
         val current = container.transitionAlpha
-        val target = nativeMask.resolveTransitionAlpha(current, showingGrid)
+        val target = nativeMask.resolveTransitionAlpha(current, showingGrid && hooked && attached && config.enabled)
         if (current != target) {
             container.transitionAlpha = target
             val area = notifAreaRef?.get()
@@ -297,6 +314,7 @@ class HyperOsNotifGridHook(
                 return@runOnMain
             }
             retryInstallation()
+            if (!hooked) return@runOnMain
             if (enabling && notifContainerRef?.get()?.isAttachedToWindow != true) requestRefresh()
             val gv = gridViewRef?.get()
             gv?.applyConfig(newConfig)
@@ -312,7 +330,7 @@ class HyperOsNotifGridHook(
             if (color == lastTintColor) return@runOnMain
             lastTintColor = color
             gridViewRef?.get()?.setTintColor(color)
-            if (config.enabled && screenInteractive) {
+            if (config.enabled && hooked && screenInteractive) {
                 // Allow StatusBarIconView drawables to finish their own dark/light tint pass first
                 mainHandler.removeCallbacks(delayedRefreshRunnable)
                 mainHandler.postDelayed(delayedRefreshRunnable, 60L)
@@ -330,7 +348,7 @@ class HyperOsNotifGridHook(
     }
 
     fun isGridActiveAndVisible(): Boolean {
-        if (!config.enabled) return false
+        if (!config.enabled || !hooked || !attached) return false
         val gv = gridViewRef?.get() ?: return false
         return gv.visibility == View.VISIBLE && gv.getIconCount() > 0
     }
@@ -367,8 +385,9 @@ class HyperOsNotifGridHook(
         val previous = gv.iconSnapshot
         var changed: ArrayList<NotifGridClusterView.IconItem>? = null
         var count = 0
+        val childCount = container.childCount
 
-        for (i in 0 until container.childCount) {
+        for (i in 0 until childCount) {
             val child = container.getChildAt(i) ?: continue
             if (child.visibility == View.GONE) continue
             if (iconStates != null && !iconStates.containsKey(child)) continue
@@ -396,6 +415,12 @@ class HyperOsNotifGridHook(
             count++
         }
 
+        // A removal can run before the surviving child has its final visibility or
+        // IconState. Reconcile once outside layout, without polling an empty strip.
+        if (count == 0 && childCount > 0 && (previous.isNotEmpty() || childCount != observedChildCount)) {
+            requestRefresh()
+        }
+        observedChildCount = childCount
         if (count == 0) {
             if (gv.visibility != View.GONE) gv.visibility = View.GONE
             gv.setIcons(emptyList())
@@ -510,8 +535,4 @@ class HyperOsNotifGridHook(
 
     private fun getObjectFieldOrNull(obj: Any?, fieldName: String): Any? =
         HookBridge.getObjectFieldOrNull(obj, fieldName)
-
-    companion object {
-        internal const val NOTIF_GRID_VIEW_TAG = "hyper_status_notif_2x2_grid_view"
-    }
 }

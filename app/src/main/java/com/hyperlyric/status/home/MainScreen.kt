@@ -196,6 +196,7 @@ fun MainScreen(configRepository: ConfigRepository, onDarkCanvasChanged: (Boolean
         DetailPage.STATUS_BAR_ORDER -> StatusBarOrderScreen(
             config = config.statusBarOrder,
             showClockSeconds = config.showClockSeconds,
+            customClockEnabled = config.customClock.enabled,
             combinedEnabled = config.combinedStatus.enabled,
             combinedStyle = config.combinedStatus.style,
             connected = status.connected,

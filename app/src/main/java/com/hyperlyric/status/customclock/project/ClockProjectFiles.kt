@@ -32,10 +32,12 @@ internal class ClockProjectShareProvider : FileProvider()
 internal class ClockProjectFiles(
     private val pick: () -> Unit,
     private val clipboard: () -> Unit,
+    private val copy: (ClockProject) -> Unit,
     private val send: (List<ClockProject>, Boolean) -> Unit
 ) {
     fun open() = pick()
     fun paste() = clipboard()
+    fun copyJson(project: ClockProject) = copy(project)
     fun export(projects: List<ClockProject>) = send(projects, false)
     fun share(projects: List<ClockProject>) = send(projects, true)
 }
@@ -128,6 +130,18 @@ internal fun rememberClockProjectFiles(onImported: (List<ClockProject>) -> Unit)
                         ClockProjectTransfer.decode(text.toString())
                     }
                     imported(projects)
+                }
+            },
+            copy = { project ->
+                task("无法复制，请检查项目格式或改用文件导出") {
+                    val text = withContext(Dispatchers.IO) {
+                        ClockProjectTransfer.encode(listOf(project.copy(draft = null)))
+                    }
+                    // Keep Binder clipboard traffic small even for a large imported graph.
+                    if (text.length > 200_000) return@task notice("项目过大，请使用文件导出")
+                    val clipboard = checkNotNull(app.getSystemService(ClipboardManager::class.java))
+                    clipboard.setPrimaryClip(ClipData.newPlainText("HyperBar 时钟项目", text))
+                    notice("已复制已保存版本，可从剪贴板导入")
                 }
             },
             send = { projects, share ->

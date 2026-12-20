@@ -76,7 +76,8 @@ internal fun ActivationStatusCard(
                     )
                     Column {
                         Text(
-                            text = if (active) "已激活并注入 SystemUI (PID: ${status.systemUiPid})" else "未检测到 SystemUI Hook 心跳",
+                            text = if (active) "已激活并注入 SystemUI (PID: ${status.systemUiPid})"
+                                else status.probeMessage.ifEmpty { "未检测到 SystemUI Hook 心跳" },
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                             color = MaterialTheme.colorScheme.onSurface
                         )
@@ -85,8 +86,9 @@ internal fun ActivationStatusCard(
                                 "双语歌词关闭"
                             } else if (active) {
                                 "当前源：${status.activeSource}" +
-                                    (if (status.currentTrackTitle.isNotBlank()) " · ${status.currentTrackTitle}" else "") +
-                                    (if (status.calibrationOffsetMs != 0L) " · 自动校准 ${status.calibrationOffsetMs}ms" else "")
+                                    (if (status.currentTrackTitle.isNotBlank()) " · ${status.currentTrackTitle}" else "")
+                            } else if (status.probeMessage.isNotEmpty()) {
+                                "可点右侧按钮重新检测"
                             } else if (selfHooked) {
                                 "模块已激活，请确认作用域勾选了「系统界面 (com.android.systemui)」并重启设备"
                             } else {
@@ -108,7 +110,7 @@ internal fun ActivationStatusCard(
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     HookBadge("状态栏挂载", status.statusBarBound)
-                    HookBadge("MiuiClock", status.clockHooked)
+                    if (lyricEnabled) HookBadge("时钟显隐", status.clockHooked)
                     HookBadge("明暗反色", status.darkHooked)
                     HookBadge("超级岛监听", status.islandHooked)
                     HookBadge("通知歌词", status.notifHooked)

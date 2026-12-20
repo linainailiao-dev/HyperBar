@@ -4,6 +4,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.unit.IntSize
 import com.hyperlyric.status.customclock.model.CharTintTarget
+import com.hyperlyric.status.customclock.model.ClockChart
+import com.hyperlyric.status.customclock.model.ClockMetric
+import com.hyperlyric.status.customclock.model.ClockWarning
+import com.hyperlyric.status.customclock.model.defaultThreshold
+import com.hyperlyric.status.customclock.model.isTemperature
+import com.hyperlyric.status.customclock.model.isChart
 import com.hyperlyric.status.customclock.model.ClockNode
 import com.hyperlyric.status.customclock.model.ClockNodeType
 import com.hyperlyric.status.customclock.model.CustomClockCompiler
@@ -95,14 +101,32 @@ private fun newClockCard(type: ClockNodeType, graph: CustomClockGraph): ClockNod
             oxDp = if (CustomClockCompiler.compile(graph).layers.isEmpty()) 0f else 56f, colorHex = "#FF754F"
         )
         ClockNodeType.TEXT -> ClockNode(id = id, type = type, text = "·", sizeDp = 10f, weight = 750, oxDp = 24f, colorHex = "#FFB020")
-        ClockNodeType.CPU_TEMP, ClockNodeType.BATTERY_TEMP, ClockNodeType.CPU_USAGE, ClockNodeType.GPU_USAGE -> {
-            val index = graph.nodes.count { it.type.metric != null }
-            val start = if (graph.nodes.any { it.type.isPositionSource && it.type.metric == null }) 52f else 0f
+        ClockNodeType.LUNAR, ClockNodeType.SOLAR_TERM, ClockNodeType.FESTIVAL -> {
+            val index = graph.nodes.count { it.type == ClockNodeType.LUNAR ||
+                it.type == ClockNodeType.SOLAR_TERM || it.type == ClockNodeType.FESTIVAL }
+            ClockNode(id, type, format = "next", sizeDp = 8f, weight = 600,
+                oxDp = if (graph.nodes.none { it.type.isPositionSource }) 0f else (50f + (index / 2) * 54f).coerceAtMost(120f),
+                oyDp = if (index % 2 == 0) -5f else 5f, colorHex = "#FFE09B")
+        }
+        ClockNodeType.CPU_TEMP, ClockNodeType.BATTERY_TEMP, ClockNodeType.CPU_USAGE, ClockNodeType.GPU_USAGE,
+        ClockNodeType.POWER, ClockNodeType.MEMORY_AVAILABLE, ClockNodeType.MEMORY_USAGE,
+        ClockNodeType.CPU_FREQ, ClockNodeType.GPU_FREQ, ClockNodeType.REFRESH_RATE,
+        ClockNodeType.PROGRESS, ClockNodeType.SPARKLINE -> {
+            val index = graph.nodes.count { it.metric != null }
+            val start = if (graph.nodes.any { it.type.isPositionSource && it.metric == null }) 52f else 0f
+            val metric = type.metric
+            val temp = metric?.isTemperature == true
+            val chart = if (type == ClockNodeType.PROGRESS) {
+                ClockChart.forMetric(ClockMetric.MEMORY_USAGE).copy(heightDp = 5f)
+            } else ClockChart.DEFAULT
             ClockNode(
-                id = id, type = type, format = "label", sizeDp = 8f, weight = 650,
+                id = id, type = type, format = if (type.metric != null && type.metric != ClockMetric.POWER) "label" else "value",
+                sizeDp = 8f, weight = 650,
                 oxDp = (start + (index / 2) * 46f).coerceAtMost(120f),
                 oyDp = if (index % 2 == 0) -5f else 5f,
-                colorHex = if (type == ClockNodeType.CPU_TEMP || type == ClockNodeType.BATTERY_TEMP) "#FFB020" else "#7AF0C5"
+                colorHex = if (temp) "#FFB020" else "#7AF0C5",
+                warning = if (metric != null && temp) ClockWarning(metric.defaultThreshold) else null,
+                chart = if (type.isChart) chart else ClockChart.DEFAULT
             )
         }
         ClockNodeType.COLOR -> ClockNode(id = id, type = type, colorHex = "#FF5B6E")

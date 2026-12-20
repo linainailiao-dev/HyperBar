@@ -25,7 +25,7 @@ class ClockMetricTest {
     }
 
     @Test fun uniqueMetricKeysAndFormatsSurviveCompilation() {
-        assertEquals(4, nodes.size)
+        assertEquals(ClockMetric.entries.size, nodes.size)
         for (node in nodes) {
             assertTrue(node.type.isPositionSource)
             assertEquals(node.type, ClockNodeType.fromKey(node.type.key))
@@ -38,7 +38,11 @@ class ClockMetricTest {
             assertEquals(-4.25f, layer.oyDp, 0f)
             layer.nodeId to CustomClockFormatter.formatLayer(layer, cal, readings)
         }
-        assertEquals(mapOf("cpuTemp" to "52℃", "batteryTemp" to "34℃", "cpuUsage" to "20%", "gpuUsage" to "0%"), values)
+        assertEquals(mapOf(
+            "cpuTemp" to "52℃", "batteryTemp" to "34℃", "cpuUsage" to "20%", "gpuUsage" to "0%",
+            "power" to "--W", "memoryAvailable" to "--GiB", "memoryUsage" to "--%",
+            "cpuFreq" to "--MHz", "gpuFreq" to "--MHz", "refreshRate" to "--Hz"
+        ), values)
     }
 
     @Test fun missingDataNeverUsesAnExampleOrAFakeZero() {

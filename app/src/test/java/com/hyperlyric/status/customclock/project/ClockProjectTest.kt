@@ -40,7 +40,8 @@ class ClockProjectTest {
     }
 
     @Test fun anUnchangedSavedStyleDoesNotGetDuplicated() {
-        val cfg = CustomClockConfig(graph = basic).saveStyle("样式", 400)
+        val saved = SavedClockStyle("saved_400", "样式", basic, 400L)
+        val cfg = CustomClockConfig(presetId = saved.id, graph = basic, savedStyles = listOf(saved))
         val result = migrateClockProjects(cfg, 500)
         assertEquals(7, result.projects.size)
         assertEquals(cfg.presetId, result.selectedId)
@@ -54,7 +55,8 @@ class ClockProjectTest {
     }
 
     @Test fun legacyBackupCanBeReadButNeverSentToSystemUi() {
-        val app = AppConfig(customClock = CustomClockConfig(graph = basic).saveStyle("本地作品", 42))
+        val saved = SavedClockStyle("saved_42", "本地作品", basic, 42L)
+        val app = AppConfig(customClock = CustomClockConfig(presetId = saved.id, graph = basic, savedStyles = listOf(saved)))
         assertEquals(app.customClock, AppConfig.fromJson(app.toJson()).customClock)
         val wire = app.toSystemUiJson()
         assertFalse(JSONObject(wire).getJSONObject("customClock").has("savedStyles"))

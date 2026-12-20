@@ -1,6 +1,7 @@
 package com.hyperlyric.status.statusbarorder.model
 
 import com.hyperlyric.status.combinedstatus.model.CombinedStyle
+import com.hyperlyric.status.common.model.NetworkLabelMapping
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.math.roundToInt
@@ -8,26 +9,6 @@ import kotlin.math.roundToInt
 enum class BarSide {
     LEFT,
     RIGHT
-}
-
-data class NetworkLabelMapping(
-    val label5ga: String = "",
-    val label5g: String = "",
-    val label4g: String = ""
-) {
-    val isEmpty: Boolean
-        get() = label5ga.isEmpty() && label5g.isEmpty() && label4g.isEmpty()
-
-    fun map(raw: String?): String {
-        val source = raw?.trim().orEmpty()
-        if (isEmpty || source.isEmpty()) return source
-        return when (StatusBarOrderConfig.normalizeNetworkLabelKey(source)) {
-            "5GA" -> label5ga.ifEmpty { source }
-            "5G", "5G+" -> label5g.ifEmpty { source }
-            "4G", "4G+" -> label4g.ifEmpty { source }
-            else -> source
-        }
-    }
 }
 
 enum class StatusBarItem(
@@ -280,6 +261,17 @@ data class StatusBarOrderConfig(
         clockSizeScale = normalizeClockSizeScale(sizeScale)
     )
 
+    // Derive each live preview from the opening snapshot. Seconds are independent of ordering.
+    internal fun clockDraft(xDp: Float, yDp: Float, sizeScale: Int): StatusBarOrderConfig {
+        val draft = withClockStyle(xDp, yDp, sizeScale)
+        return if (!enabled && draft != this && draft.hasClockCustomization) draft.copy(enabled = true) else draft
+    }
+
+    internal fun networkDraft(ga: String, g: String, lte: String): StatusBarOrderConfig {
+        val draft = withNetworkLabels(ga, g, lte)
+        return if (!enabled && draft != this && draft.hasNetworkLabelMapping) draft.copy(enabled = true) else draft
+    }
+
     fun moveItemTo(item: StatusBarItem, targetSide: BarSide, targetIndex: Int): StatusBarOrderConfig {
         val nextLeft = leftOrder.filterTo(ArrayList(leftOrder.size + 1)) { it != item }
         val nextRight = rightOrder.filterTo(ArrayList(rightOrder.size + 1)) { it != item }
@@ -339,9 +331,6 @@ data class StatusBarOrderConfig(
 
         fun normalizeNetworkLabelMapping(raw: String): String =
             raw.trim().take(NETWORK_LABEL_MAX_LENGTH)
-
-        fun normalizeNetworkLabelKey(raw: String): String =
-            raw.trim().uppercase().replace("-", "").replace(" ", "")
 
         fun normalizeClockOffsetDp(raw: Float, min: Float, max: Float): Float {
             if (!raw.isFinite()) return 0f

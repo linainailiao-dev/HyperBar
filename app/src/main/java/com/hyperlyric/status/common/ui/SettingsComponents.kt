@@ -23,6 +23,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -119,6 +120,8 @@ internal fun SectionCard(
     }
 }
 
+internal val LocalFinishSettingsEdit = staticCompositionLocalOf<() -> Unit> { {} }
+
 @Composable
 internal fun ConfigSliderRow(
     label: String,
@@ -139,6 +142,7 @@ internal fun ConfigSliderRow(
         Slider(
             value = value.coerceIn(valueRange.start, valueRange.endInclusive),
             onValueChange = onValueChange,
+            onValueChangeFinished = LocalFinishSettingsEdit.current,
             valueRange = valueRange,
             colors = SliderDefaults.colors(
                 thumbColor = MaterialTheme.colorScheme.primary,

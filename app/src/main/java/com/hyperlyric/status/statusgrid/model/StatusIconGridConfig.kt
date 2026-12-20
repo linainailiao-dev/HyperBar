@@ -1,6 +1,6 @@
 package com.hyperlyric.status.statusgrid.model
 
-import com.hyperlyric.status.notifgrid.model.NotifGridMode
+import com.hyperlyric.status.common.model.NotifGridMode
 import org.json.JSONObject
 
 /** Feature gate keeping the right-side 4-in-1 status icon implementation in place while hidden from UI/runtime. */

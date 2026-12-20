@@ -13,11 +13,14 @@ internal data class ClockCardSection(val title: String, val types: List<ClockNod
 private val cardSections = mapOf(
     ClockCardTab.BASIC to listOf(
         ClockCardSection("时间与日期", listOf(TIME, DATE, WEEKDAY, COUNTDOWN)),
+        ClockCardSection("农历与节日", listOf(LUNAR, SOLAR_TERM, FESTIVAL)),
         ClockCardSection("自定义内容", listOf(TEXT))
     ),
     ClockCardTab.MONITOR to listOf(
         ClockCardSection("温度监测", listOf(CPU_TEMP, BATTERY_TEMP)),
-        ClockCardSection("性能监测", listOf(CPU_USAGE, GPU_USAGE))
+        ClockCardSection("电池与内存", listOf(POWER, MEMORY_AVAILABLE, MEMORY_USAGE)),
+        ClockCardSection("性能监测", listOf(CPU_USAGE, GPU_USAGE, CPU_FREQ, GPU_FREQ, REFRESH_RATE)),
+        ClockCardSection("图表", listOf(PROGRESS, SPARKLINE))
     ),
     ClockCardTab.COLOR to listOf(
         ClockCardSection("基础颜色", listOf(COLOR, GRADIENT)),

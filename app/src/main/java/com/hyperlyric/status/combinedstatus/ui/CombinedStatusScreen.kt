@@ -31,7 +31,7 @@ import androidx.compose.ui.unit.dp
 import com.hyperlyric.status.combinedstatus.model.*
 import com.hyperlyric.status.combinedstatus.renderer.CombinedStatusDrawable
 import com.hyperlyric.status.common.ui.*
-import com.hyperlyric.status.statusbarorder.model.NetworkLabelMapping
+import com.hyperlyric.status.common.model.NetworkLabelMapping
 import kotlin.math.roundToInt
 
 private typealias Update = ((CombinedStatusConfig) -> CombinedStatusConfig) -> Unit
@@ -128,7 +128,7 @@ internal fun CombinedStatusScreen(
                         onFocusScene = focusScene
                     )
                 }
-                item(key = "color-" + profileKey) { StatusColors(style, settings, edit) }
+                item(key = "color-" + profileKey) { StatusColors(style, ring, settings, edit) }
                 item {
                     SectionCard("显示位置", "关闭后保留原图标") {
                         ConfigSwitchRow("自动避让超级岛", "超级岛展开时自动精简或暂隐，避免重叠", config.avoidIsland) { value ->
@@ -397,8 +397,8 @@ private fun PartTuning(
 }
 
 @Composable
-private fun StatusColors(style: CombinedStyle, c: StyleSettings, update: EditStyle) {
-    val defaults = remember(style) { StyleSettings.defaultsFor(style) }
+private fun StatusColors(style: CombinedStyle, ring: RingStyle, c: StyleSettings, update: EditStyle) {
+    val defaults = remember(style, ring) { StyleSettings.defaultsFor(style, ring) }
     SectionCard("状态颜色", "平时跟随系统") {
         ConfigSwitchRow(
             "按电池状态变色",

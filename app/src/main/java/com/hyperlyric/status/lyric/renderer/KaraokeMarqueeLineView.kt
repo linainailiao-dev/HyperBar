@@ -14,8 +14,10 @@ import android.util.TypedValue
 import android.view.Choreographer
 import android.view.View
 import androidx.core.graphics.ColorUtils
+import com.hyperlyric.status.lyric.animation.GlyphAdvances
 import com.hyperlyric.status.lyric.animation.GlyphMotionRenderer
 import com.hyperlyric.status.lyric.model.AnimationMode
+import java.text.Bidi
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.exp
@@ -49,6 +51,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
 
     private var text: String = ""
     private var textWidthPx: Float = 0f
+    private var bidi: Bidi? = null
 
     private var motionMode = AnimationMode.NONE
     private var glyphs: GlyphMotionRenderer? = null
@@ -58,7 +61,6 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
     fun setMotionMode(mode: AnimationMode) {
         if (motionMode == mode) return
         motionMode = mode
-        glyphsDirty = true
         waveProgress = 1f
         recomputeColors(litColorBase)
         invalidateShaderCache()
@@ -96,6 +98,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
     private var cachedShaderLit = 0
     private var cachedShaderUnlit = 0
     private var cachedKaraokeShader: LinearGradient? = null
+    private var cachedRtlShader: LinearGradient? = null
 
     // Scroll / marquee state
     private var infiniteMarquee: Boolean = true
@@ -111,28 +114,21 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
     private var targetScrollOffsetPx: Float = 0f
     private var lastExactSungPx: Float = 0f
     private var pendingLayoutAfterTextChange: Boolean = false
-    private var scrollElapsedMs: Float = 0f
-    private var isAnimatingScroll: Boolean = false
-    private var lastFrameNanos: Long = 0L
+    private val timeline = MarqueeTimeline()
     private var pausedForOutgoing: Boolean = false
     private var screenInteractive: Boolean = true
 
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            if (!isAnimatingScroll || !canAnimate()) {
-                isAnimatingScroll = false
+            if (!timeline.running || !canAnimate()) {
+                timeline.pause(frameTimeNanos)
                 return
             }
-            if (lastFrameNanos == 0L) {
-                lastFrameNanos = frameTimeNanos
-            }
-            val dtSec = ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
-            lastFrameNanos = frameTimeNanos
-            scrollElapsedMs += dtSec * 1000f
+            val dtSec = timeline.advance(frameTimeNanos)
 
             val boxW = (width - paddingLeft - paddingRight).toFloat()
             if (boxW <= 0f || textWidthPx <= 0f) {
-                isAnimatingScroll = false
+                timeline.pause(frameTimeNanos)
                 return
             }
 
@@ -140,7 +136,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
             if (!isOverflow && !forceLoop) {
                 scrollOffsetPx = 0f
                 targetScrollOffsetPx = 0f
-                isAnimatingScroll = false
+                timeline.pause(frameTimeNanos)
                 invalidate()
                 return
             }
@@ -159,7 +155,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
                     val diff = targetScrollOffsetPx - scrollOffsetPx
                     if (abs(diff) <= 0.35f) {
                         scrollOffsetPx = targetScrollOffsetPx
-                        isAnimatingScroll = false
+                        timeline.pause(frameTimeNanos)
                         invalidate()
                     } else {
                         val blend = 1f - exp(-28f * dtSec)
@@ -171,31 +167,24 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
 
                 // 3. Untimed fallback (Car/Notification lyric) or syncScroll disabled
                 infiniteMarquee -> {
-                    val delayMs = 800f
-                    if (scrollElapsedMs > delayMs) {
+                    if (dtSec > 0f) {
                         val cycleDist = textWidthPx + marqueeGapPx
                         scrollOffsetPx = (scrollOffsetPx + scrollSpeedPxPerSec * dtSec) % cycleDist
+                        invalidate()
                     }
-                    invalidate()
                     Choreographer.getInstance().postFrameCallback(this)
                 }
 
                 else -> {
                     val overflow = (textWidthPx - boxW + 4f * density).coerceAtLeast(0f)
-                    val delayMs = 800f
                     val scrollTimeMs = max(1400f, min((lineDurationMs - 1100L).toFloat(), overflow / density * 26f))
-                    if (scrollElapsedMs > delayMs) {
-                        val t = ((scrollElapsedMs - delayMs) / scrollTimeMs).coerceIn(0f, 1f)
+                    val t = ((timeline.elapsedMs - MarqueeTimeline.HOLD_MS) / scrollTimeMs).coerceIn(0f, 1f)
+                    if (t > 0f) {
                         scrollOffsetPx = overflow * t
                         invalidate()
-                        if (t < 1f) {
-                            Choreographer.getInstance().postFrameCallback(this)
-                        } else {
-                            isAnimatingScroll = false
-                        }
-                    } else {
-                        Choreographer.getInstance().postFrameCallback(this)
                     }
+                    if (t < 1f) Choreographer.getInstance().postFrameCallback(this)
+                    else timeline.pause(frameTimeNanos)
                 }
             }
         }
@@ -236,11 +225,13 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         if (lineOpacity != clampedOpacity) {
             lineOpacity = clampedOpacity
             recomputeColors(litColorBase)
-            changed = true
+            invalidateShaderCache()
+            invalidate()
         }
         if (changed) {
             glyphsDirty = true
             textWidthPx = if (text.isEmpty()) 0f else textPaint.measureText(text)
+            updateScrollMode()
             invalidateShaderCache()
             requestLayout()
             invalidate()
@@ -311,6 +302,9 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         lineDurationMs = durationMs.coerceAtLeast(1000L)
         if (textChanged) {
             glyphsDirty = true
+            bidi = if (newText.isNotEmpty() && Bidi.requiresBidi(newText.toCharArray(), 0, newText.length)) {
+                Bidi(newText, Bidi.DIRECTION_DEFAULT_LEFT_TO_RIGHT)
+            } else null
             textWidthPx = if (newText.isEmpty()) 0f else textPaint.measureText(newText)
             pendingLayoutAfterTextChange = true
             invalidateShaderCache()
@@ -321,25 +315,19 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
             targetScrollOffsetPx = 0f
             lastExactSungPx = 0f
             lastRedrawPx = Float.NaN
-            scrollElapsedMs = 0f
+            stopScrollLoop()
+            timeline.reset()
             lineProgress = 0f
-            lastFrameNanos = 0L
-            restartScrollMode()
+            updateScrollMode()
         }
         invalidate()
     }
 
-    /**
-     * Updates playback progress for this line.
-     * - When [charProgress] >= 0f (KRC/YRC word-by-word timings), measures the EXACT glyph pixel X
-     *   using TextPaint.measureText() so both karaoke highlight and horizontal scroll lock to the
-     *   exact sung syllable pixel rather than uniform character/duration ratio!
-     * - When [charProgress] < 0f (plain LRC / translation line), uses normalized [progress] ratio.
-     */
+    /** Word timing is a fractional UTF-16 offset. Interpolate only between shaped grapheme edges. */
     fun setLineProgress(progress: Float, isTimed: Boolean, charProgress: Float = -1f) {
         val clampedRatio = progress.coerceIn(0f, 1f)
         val exactSungPx = if (charProgress >= 0f && text.isNotEmpty() && textWidthPx > 0f) {
-            measureExactCharX(charProgress)
+            if (charProgress >= text.length) textWidthPx else shapedGlyphs().advances.distanceAt(charProgress)
         } else {
             textWidthPx * clampedRatio
         }
@@ -366,12 +354,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         if (syncScrollToLyric && isTimed && !forceLoop && !pendingLayoutAfterTextChange) {
             val boxW = (width - paddingLeft - paddingRight).toFloat()
             if (boxW > 0f && textWidthPx > boxW + 2f * density) {
-                val overflow = (textWidthPx - boxW + 4f * density).coerceAtLeast(0f)
-                // Anchor sung glyph at ~38% of visible box so ~62% of upcoming text stays readable ahead
-                // and fast/long lines never crowd into the right edge fade zone.
-                val anchorX = boxW * 0.38f
-                val newTarget = (exactSungPx - anchorX).coerceIn(0f, overflow)
-                targetScrollOffsetPx = newTarget
+                targetScrollOffsetPx = syncedTarget(boxW)
                 if (abs(targetScrollOffsetPx - scrollOffsetPx) > 0.35f) {
                     ensureScrollLoopRunning()
                 }
@@ -387,16 +370,22 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         }
     }
 
-    private fun measureExactCharX(charProgress: Float): Float {
-        val len = text.length
-        if (len == 0) return 0f
-        val clamped = charProgress.coerceIn(0f, len.toFloat())
-        val whole = clamped.toInt().coerceIn(0, len)
-        val frac = (clamped - whole).coerceIn(0f, 1f)
-        val x0 = if (whole == 0) 0f else textPaint.measureText(text, 0, whole)
-        if (whole >= len || frac <= 0.001f) return x0
-        val x1 = textPaint.measureText(text, 0, whole + 1)
-        return x0 + (x1 - x0) * frac
+    private fun shapedGlyphs(): GlyphMotionRenderer {
+        val renderer = glyphs ?: GlyphMotionRenderer().also { glyphs = it }
+        if (glyphsDirty) {
+            renderer.reset(text, textPaint, bidi)
+            glyphsDirty = false
+        }
+        return renderer
+    }
+
+    private fun syncedTarget(boxW: Float): Float {
+        val overflow = (textWidthPx - boxW + 4f * density).coerceAtLeast(0f)
+        // Keep 62% of the viewport ahead in the active reading direction.
+        val run = if (bidi == null) null else shapedGlyphs().advances.runAt(lastExactSungPx)
+        val x = run?.visualX(lastExactSungPx) ?: lastExactSungPx
+        val anchorX = boxW * if (run?.rtl == true) 0.62f else 0.38f
+        return (x - anchorX).coerceIn(0f, overflow)
     }
 
     fun copyStateFrom(other: KaraokeMarqueeLineView) {
@@ -419,6 +408,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         this.lineProgress = other.lineProgress
         this.scrollSpeedPxPerSec = other.scrollSpeedPxPerSec
         this.text = other.text
+        this.bidi = other.bidi
         this.textWidthPx = other.textWidthPx
         this.scrollOffsetPx = other.scrollOffsetPx
         this.targetScrollOffsetPx = other.targetScrollOffsetPx
@@ -442,26 +432,32 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
     }
 
     private fun stopScrollLoop() {
-        if (isAnimatingScroll) {
-            isAnimatingScroll = false
-            Choreographer.getInstance().removeFrameCallback(frameCallback)
-        }
+        if (!timeline.running) return
+        timeline.pause(System.nanoTime())
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
     }
 
     private fun ensureScrollLoopRunning() {
-        if (isAnimatingScroll || !canAnimate()) return
-        lastFrameNanos = 0L
-        isAnimatingScroll = true
-        Choreographer.getInstance().postFrameCallback(frameCallback)
+        if (timeline.running || !canAnimate()) return
+        val withHold = !forceLoop && !(syncScrollToLyric && hasTimedProgress)
+        val delay = timeline.start(System.nanoTime(), withHold) ?: return
+        Choreographer.getInstance().postFrameCallbackDelayed(frameCallback, delay)
     }
 
     private fun restartScrollMode() {
         stopScrollLoop()
-        if (!canAnimate()) return
+        updateScrollMode()
+    }
+
+    private fun updateScrollMode() {
         val boxW = (width - paddingLeft - paddingRight).toFloat()
-        if (boxW <= 0f || textWidthPx <= 0f) return
+        if (!canAnimate() || boxW <= 0f || textWidthPx <= 0f) {
+            stopScrollLoop()
+            return
+        }
         val isOverflow = textWidthPx > boxW + 2f * density
         if (!isOverflow && !forceLoop) {
+            stopScrollLoop()
             scrollOffsetPx = 0f
             targetScrollOffsetPx = 0f
             return
@@ -470,9 +466,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         if (forceLoop) {
             ensureScrollLoopRunning()
         } else if (syncScrollToLyric && hasTimedProgress) {
-            val overflow = (textWidthPx - boxW + 4f * density).coerceAtLeast(0f)
-            val anchorX = boxW * 0.38f
-            targetScrollOffsetPx = (lastExactSungPx - anchorX).coerceIn(0f, overflow)
+            targetScrollOffsetPx = syncedTarget(boxW)
             if (abs(targetScrollOffsetPx - scrollOffsetPx) > 0.35f) {
                 ensureScrollLoopRunning()
             }
@@ -498,10 +492,9 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
             pendingLayoutAfterTextChange = false
             val boxW = (width - paddingLeft - paddingRight).toFloat()
             if (syncScrollToLyric && hasTimedProgress && !forceLoop && boxW > 0f && textWidthPx > boxW + 2f * density) {
-                val overflow = (textWidthPx - boxW + 4f * density).coerceAtLeast(0f)
-                val target = (lastExactSungPx - boxW * 0.38f).coerceIn(0f, overflow)
+                val target = syncedTarget(boxW)
                 targetScrollOffsetPx = target
-                if (scrollElapsedMs < 180f) {
+                if (timeline.elapsedMs < 180f) {
                     scrollOffsetPx = target
                 } else if (abs(targetScrollOffsetPx - scrollOffsetPx) > 0.35f) {
                     ensureScrollLoopRunning()
@@ -516,7 +509,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
             cachedMaskWidth = -1
             cachedMaskMode = FadeMaskMode.NONE
         }
-        restartScrollMode()
+        updateScrollMode()
     }
 
     override fun onAttachedToWindow() {
@@ -577,7 +570,7 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         }
     }
 
-    private fun prepareTextPaint() {
+    private fun prepareTextPaint(run: GlyphAdvances.Run? = null) {
         shaderOrigin = 0f
         if (!karaokeEnabled || textWidthPx <= 0f) {
             textPaint.shader = null
@@ -586,27 +579,31 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
         }
         val p = karaokeProgress.coerceIn(0f, 1f)
         when {
-            p <= UNLIT_EDGE -> {
+            p <= UNLIT_EDGE || (run != null && lastExactSungPx <= run.start) -> {
                 textPaint.shader = null
                 textPaint.color = unlitColor
             }
-            p >= LIT_EDGE -> {
+            p >= LIT_EDGE || (run != null && lastExactSungPx >= run.end) -> {
                 textPaint.shader = null
                 textPaint.color = litColor
             }
             else -> {
-                var shader = cachedKaraokeShader
-                if (shader == null || cachedShaderLit != litColor || cachedShaderUnlit != unlitColor) {
-                    shader = LinearGradient(0f, 0f, 3f * density, 0f, litColor, unlitColor, Shader.TileMode.CLAMP)
-                    cachedKaraokeShader = shader
+                if (cachedShaderLit != litColor || cachedShaderUnlit != unlitColor) {
+                    cachedKaraokeShader = null
+                    cachedRtlShader = null
                     cachedShaderLit = litColor
                     cachedShaderUnlit = unlitColor
                 }
-                // Keep the native shader immutable. Translate the canvas and compensate the text
-                // origin (including glyph pivots), instead of invalidating Shader's native instance.
-                shaderOrigin = p * textWidthPx
+                // Keep shaders immutable. Translate the canvas and compensate the text origin.
+                shaderOrigin = run?.visualX(lastExactSungPx) ?: p * textWidthPx
                 textPaint.color = litColor
-                textPaint.shader = shader
+                textPaint.shader = if (run?.rtl == true) {
+                    cachedRtlShader ?: LinearGradient(0f, 0f, -3f * density, 0f, litColor, unlitColor, Shader.TileMode.CLAMP)
+                        .also { cachedRtlShader = it }
+                } else {
+                    cachedKaraokeShader ?: LinearGradient(0f, 0f, 3f * density, 0f, litColor, unlitColor, Shader.TileMode.CLAMP)
+                        .also { cachedKaraokeShader = it }
+                }
             }
         }
     }
@@ -618,18 +615,37 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
     }
 
     private fun drawCopy(canvas: Canvas, start: Float, baseline: Float) {
+        val partial = karaokeEnabled && karaokeProgress > UNLIT_EDGE && karaokeProgress < LIT_EDGE
+        val runs = if (bidi != null && partial) shapedGlyphs().advances.visualRuns else null
+        if (runs == null || runs.size <= 1) {
+            prepareTextPaint(runs?.firstOrNull())
+            drawShapedCopy(canvas, start, baseline)
+            return
+        }
+        // Mixed directions can have disjoint lit regions. Clip the complete shaped line to
+        // visible runs, giving only the active run a gradient in its own reading direction.
+        val em = textPaint.textSize
+        for (i in runs.indices) {
+            val run = runs[i]
+            val left = start + run.left - if (i == 0) em else 0f
+            val right = start + run.right + if (i == runs.lastIndex) em else 0f
+            if (right <= 0f || left >= width) continue
+            canvas.save()
+            canvas.clipRect(left, -em, right, height + em)
+            prepareTextPaint(run)
+            drawShapedCopy(canvas, start, baseline)
+            canvas.restore()
+        }
+    }
+
+    private fun drawShapedCopy(canvas: Canvas, start: Float, baseline: Float) {
         canvas.save()
         canvas.translate(start + shaderOrigin, 0f)
         val flipping = motionMode == AnimationMode.WAVE_3D && (waveProgress < 1f || pausedForOutgoing)
         val lifting = motionMode.movesGlyphs && hasTimedProgress && !pausedForOutgoing &&
             lastExactSungPx > 0f && lastExactSungPx < textWidthPx
         if (flipping || lifting) {
-            val renderer = glyphs ?: GlyphMotionRenderer().also { glyphs = it }
-            if (glyphsDirty) {
-                renderer.reset(text, textPaint)
-                glyphsDirty = false
-            }
-            renderer.draw(canvas, text, textPaint, baseline, motionMode,
+            shapedGlyphs().draw(canvas, text, textPaint, baseline, motionMode,
                 if (lifting) lastExactSungPx else 0f, waveProgress, pausedForOutgoing, -start, width - start, shaderOrigin)
         } else {
             canvas.drawText(text, -shaderOrigin, baseline, textPaint)
@@ -659,8 +675,6 @@ class KaraokeMarqueeLineView(context: Context) : View(context) {
             }
             else -> FadeMaskMode.NONE
         }
-
-        prepareTextPaint()
 
         val fm = metrics
         textPaint.getFontMetrics(fm)

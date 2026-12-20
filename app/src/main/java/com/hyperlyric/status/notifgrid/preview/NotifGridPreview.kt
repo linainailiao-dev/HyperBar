@@ -29,6 +29,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -89,12 +90,18 @@ internal fun NotifGridPreviewCard(
     // partial groups, padding and badge placement.
     val geometry = NotifGridLayout(grid, 1f, items.size)
     val plan = geometry.plan(Int.MAX_VALUE)
+    val density = LocalDensity.current.density
+    // In the island sample, leave the width of one full group to the right of the cutout.
+    val rightBudget = if (islandShowing && statusGrid.avoidIsland && statusSampleCount > 0) {
+        computeStatusIconGridPlan(4, statusGrid, Int.MAX_VALUE, density).totalWidthPx
+    } else Int.MAX_VALUE
+    val right = computeStatusIconGridPlan(statusSampleCount, statusGrid, rightBudget, density)
     val activeCount = if (focusStatusIcons) statusSampleCount else items.size
     val activeEnabled = if (focusStatusIcons) statusGrid.enabled else grid.enabled
     val nativeWidthDp = if (activeCount == 0) 0 else activeCount * 15 + (activeCount - 1) * 5
     val gridWidthDp = when {
         !activeEnabled -> nativeWidthDp
-        focusStatusIcons -> computeStatusIconGridPlan(activeCount, statusGrid, Int.MAX_VALUE, 1f).totalWidthPx
+        focusStatusIcons -> (right.totalWidthPx / density).roundToInt()
         else -> plan.totalWidthPx
     }
     val savedPct = if (nativeWidthDp > 0 && activeEnabled) {
@@ -232,6 +239,7 @@ internal fun NotifGridPreviewCard(
                     count = statusSampleCount,
                     config = statusGrid,
                     islandShowing = islandShowing,
+                    plan = right,
                     fgColor = fgColor,
                     pillBg = pillBg,
                     pillBorder = pillBorder
@@ -339,19 +347,6 @@ private fun ComposeNotifGridStrip(
     pillBg: Color,
     pillBorder: Color
 ) {
-    if (geometry.singleNormalIcon) {
-        Box(
-            modifier = Modifier
-                .size(geometry.miniPx.dp)
-                .clip(RoundedCornerShape(4.dp))
-                .background(items[0].color),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(items[0].label, color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Bold)
-        }
-        return
-    }
-
     val cellGap = geometry.cellGapPx.dp
     val boxMod = if (geometry.pillPadPx > 0f) {
         Modifier
@@ -376,7 +371,7 @@ private fun ComposeNotifGridStrip(
                             val more = plan.useSingleCellOverflow && slot == 3
                             MiniCell(
                                 if (more) null else items[4 * g + slot], if (more) label else null,
-                                geometry.miniPx.dp, fgColor, pillBg
+                                cluster.iconPx.dp, fgColor, pillBg
                             )
                         }
                     }
@@ -438,12 +433,13 @@ private fun MiniCell(
                     .background(item.color),
                 contentAlignment = Alignment.Center
             ) {
+                val normal = size == NotifGridLayout.NORMAL_ICON_DP.dp
                 Text(
                     text = item.label,
                     color = Color.White,
-                    fontSize = 5.5.sp,
+                    fontSize = if (normal) 8.sp else 5.5.sp,
                     fontWeight = FontWeight.Bold,
-                    lineHeight = 6.sp
+                    lineHeight = if (normal) 9.sp else 6.sp
                 )
             }
         }

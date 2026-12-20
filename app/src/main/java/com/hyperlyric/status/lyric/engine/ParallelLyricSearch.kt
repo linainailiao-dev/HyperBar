@@ -1,6 +1,7 @@
 package com.hyperlyric.status.lyric.engine
 
 import com.hyperlyric.status.lyric.model.TimedLyricTrack
+import java.util.concurrent.Executor
 import java.util.concurrent.ExecutorCompletionService
 import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
@@ -20,9 +21,10 @@ internal object ParallelLyricSearch {
         preview: (TimedLyricTrack) -> Unit,
         cancelRemaining: () -> Unit,
         fallback: (() -> TimedLyricTrack?)? = null,
-        primarySource: (() -> TimedLyricTrack?)? = null
+        primarySource: (() -> TimedLyricTrack?)? = null,
+        executor: Executor = Dispatchers.IO.asExecutor()
     ): TimedLyricTrack? {
-        val results = ExecutorCompletionService<TimedLyricTrack?>(Dispatchers.IO.asExecutor())
+        val results = ExecutorCompletionService<TimedLyricTrack?>(executor)
         var remaining = 0
         var primary: Future<TimedLyricTrack?>? = null
         fun submit(source: () -> TimedLyricTrack?) {
@@ -34,6 +36,8 @@ internal object ParallelLyricSearch {
         var backup = fallback
         val backupAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(FALLBACK_DELAY_MS)
         var provisional: TimedLyricTrack? = null
+        // One result per submitted source, at most two peers and the optional backup.
+        val earlyWords = mutableListOf<TimedLyricTrack>()
         var reference: TimedLyricTrack? = null
         var waitUntil = 0L
         try {
@@ -61,6 +65,7 @@ internal object ParallelLyricSearch {
                 val words = track.lines.any { it.hasWordTimings }
                 if (primary != null) {
                     // Never align two foreign timelines while the player's own master is pending.
+                    if (words) earlyWords.add(track)
                     // Only the first usable hit starts the deadline, even if another source follows.
                     if (provisional == null) {
                         provisional = track
@@ -81,16 +86,17 @@ internal object ParallelLyricSearch {
                 }
                 if (words) return track // native YRC/KRC, or the original unranked race
                 if (official) {
-                    val early = provisional
-                    if (early != null && early.trackKey == track.trackKey && early.lines.any { it.hasWordTimings }) {
-                        return LyricMatcher.alignWordTrackToReference(early, track) ?: track
+                    for (early in earlyWords) {
+                        if (early.trackKey != track.trackKey) continue
+                        LyricMatcher.alignWordTrackToReference(early, track)?.let { return it }
                     }
+                    earlyWords.clear()
                     provisional = null
                 } else if (primarySource != null) {
                     // Official source already failed before the first usable result.
                     return track
                 }
-                if (remaining == 0 && !official) return track
+                if (remaining == 0) return track
                 reference = track
                 waitUntil = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(WORD_UPGRADE_MS)
                 preview(track)

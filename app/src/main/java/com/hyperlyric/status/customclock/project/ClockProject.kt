@@ -27,7 +27,7 @@ internal data class ClockProject(
         copy(graph = value.sanitized(), updatedAtMs = now, draft = null)
 
     fun applied(): CustomClockConfig? {
-        if (CustomClockCompiler.compile(graph).layers.isEmpty()) return null
+        if (!CustomClockCompiler.compile(graph).hasDisplayContent) return null
         return CustomClockConfig(enabled = true, presetId = id, graph = graph)
     }
 

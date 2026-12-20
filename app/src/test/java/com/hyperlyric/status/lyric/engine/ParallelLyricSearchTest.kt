@@ -6,6 +6,7 @@ import com.hyperlyric.status.lyric.model.TimedLyricTrack
 import com.hyperlyric.status.lyric.model.TrackMetadata
 import com.hyperlyric.status.lyric.model.WordTiming
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -177,6 +178,29 @@ class ParallelLyricSearchTest {
         )
         assertEquals(listOf(reference, official), previews)
         assertEquals(2_200L, requireNotNull(result).lines.first().words.single().startMs)
+    }
+
+    @Test fun uniqueCompatibleWordTrackWinsInEveryCompletionOrder() {
+        val official = shiftedReference(900L)
+        val primary = { official }
+        val mismatch = words.copy(lines = words.lines.map { it.copy(main = "其他版本歌词") })
+        val expected = requireNotNull(LyricMatcher.alignWordTrackToReference(words, official))
+        for (order in listOf("012", "021", "102", "120", "201", "210")) {
+            fun race(candidate: TimedLyricTrack): TimedLyricTrack? {
+                val queued = mutableListOf<Runnable>()
+                return ParallelLyricSearch.find(
+                    sources = listOf(primary, { candidate }, { mismatch }),
+                    primarySource = primary, preview = {}, cancelRemaining = {},
+                    executor = Executor { task ->
+                        queued.add(task)
+                        if (queued.size == 3) order.forEach { queued[it.digitToInt()].run() }
+                    }
+                )
+            }
+            assertEquals(order, expected, race(words))
+            assertEquals(order, official, race(mismatch.copy(source = "YRC")))
+            assertEquals(order, official, race(words.copy(trackKey = "other")))
+        }
     }
 
     @Test fun incompatibleEarlyWordsFallBackToTheOfficialLines() {

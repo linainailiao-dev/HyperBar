@@ -3,10 +3,52 @@ package com.hyperlyric.status.common.systemui.coordinator
 import android.content.Context
 import android.os.Handler
 import com.hyperlyric.status.common.ipc.AsyncLyricClient
+import com.hyperlyric.status.lyric.engine.LrcParser
 import com.hyperlyric.status.lyric.engine.LyricRequestEpoch
 import com.hyperlyric.status.lyric.model.LyricConfig
 import com.hyperlyric.status.lyric.model.TimedLyricTrack
 import com.hyperlyric.status.lyric.model.TrackMetadata
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executor
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+
+/** Independent from online lookup. Only one parse may run and one newer revision may wait. */
+internal class EmbeddedLyricLoader(
+    private val postToMain: (Runnable) -> Unit,
+    private val executorOverride: Executor? = null,
+    private val parse: (TrackMetadata, String) -> TimedLyricTrack? = { song, raw ->
+        LrcParser.parseCombined(
+            trackKey = song.stableKey, title = song.title, artist = song.artist,
+            source = EMBEDDED_LYRIC_SOURCE, mainLrc = raw, durationMs = song.durationMs
+        )
+    }
+) {
+    private val epoch = LyricRequestEpoch()
+    private val worker by lazy {
+        ThreadPoolExecutor(
+            1, 1, 30L, TimeUnit.SECONDS, ArrayBlockingQueue(1),
+            { task -> Thread(task, "HyperBar-Embedded").apply { isDaemon = true } },
+            ThreadPoolExecutor.DiscardOldestPolicy()
+        ).apply { allowCoreThreadTimeOut(true) }
+    }
+
+    fun invalidate() = epoch.invalidate()
+
+    fun request(song: TrackMetadata, raw: String, deliver: (TimedLyricTrack) -> Unit) {
+        val revision = epoch.begin()
+        (executorOverride ?: worker).execute {
+            if (!epoch.isCurrent(revision)) return@execute
+            val parsed = runCatching { parse(song, raw) }.getOrNull() ?: return@execute
+            if (!epoch.isCurrent(revision)) return@execute
+            postToMain(Runnable {
+                if (!epoch.isCurrent(revision)) return@Runnable
+                epoch.finish(revision)
+                deliver(parsed)
+            })
+        }
+    }
+}
 
 /**
  * Manages asynchronous online lyric matching, epoch fencing, and bounded retry backoff.

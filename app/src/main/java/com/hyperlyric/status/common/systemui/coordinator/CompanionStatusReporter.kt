@@ -10,6 +10,7 @@ import android.os.SystemClock
 import com.hyperlyric.status.common.config.AppConfig
 import com.hyperlyric.status.common.hook.HookBridge
 import com.hyperlyric.status.common.ipc.IpcContract
+import com.hyperlyric.status.common.ipc.IpcDiagnostics
 import com.hyperlyric.status.common.ipc.SystemUiStatus
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
@@ -36,6 +37,7 @@ internal class CompanionStatusReporter(
     private var pendingBuilder: (() -> SystemUiStatus)? = null
     private var lastReported: SystemUiStatus? = null // executor thread only, without timestamp
     private var configGeneration = 0L
+    var appliedConfigId = 0L
 
     private val flushRunnable = Runnable {
         pending = false
@@ -72,7 +74,7 @@ internal class CompanionStatusReporter(
                 val json = res?.getString(IpcContract.KEY_CONFIG_JSON)
                 if (json.isNullOrBlank()) null else AppConfig.fromJson(json)
             } catch (t: Throwable) {
-                HookBridge.log("Config provider not ready yet: ${t.message}")
+                IpcDiagnostics.record("读取配置失败", t)
                 null
             }
             handler?.post {
@@ -122,7 +124,7 @@ internal class CompanionStatusReporter(
         immediate || status != lastReported
 
     internal fun recordDelivered(status: SystemUiStatus) {
-        lastReported = status
+        lastReported = if (status.probeId == 0L) status else status.copy(probeId = 0L)
     }
 
     private fun send(
@@ -151,14 +153,16 @@ internal class CompanionStatusReporter(
                     null,
                     bundle
                 )
-                if (result != null) recordDelivered(status)
+                if (result?.getBoolean("ok") == true) recordDelivered(status)
+                else IpcDiagnostics.record("状态回报未确认")
                 // A broadcast alone must never restart SystemUI. Require a one-use app approval.
                 if (restartRequest != null && result?.getBoolean(IpcContract.KEY_RESTART_APPROVED) == true &&
                     Application.getProcessName() == IpcContract.SYSTEMUI_PACKAGE
                 ) {
                     Process.killProcess(Process.myPid())
                 }
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                IpcDiagnostics.record("状态回报失败", t)
             }
         }
     }
@@ -171,6 +175,7 @@ internal class CompanionStatusReporter(
         pendingBuilder = null
         lastReported = null
         configGeneration = 0L
+        appliedConfigId = 0L
     }
 
     companion object {

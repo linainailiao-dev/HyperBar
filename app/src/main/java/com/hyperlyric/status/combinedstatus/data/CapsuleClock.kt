@@ -8,21 +8,33 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.text.format.DateFormat
+import com.hyperlyric.status.combinedstatus.model.CombinedStatusConfig
 import java.util.Date
 
+internal data class CapsuleTimes(val minute: String = "", val second: String? = null) {
+    fun textFor(config: CombinedStatusConfig): String = when {
+        !config.showTime -> ""
+        config.showSeconds -> second ?: minute
+        else -> minute
+    }
+}
+
 /** Single shared ticker. Minute mode relies on SystemUI broadcasts, not a polling loop. */
-internal class CapsuleClock(private val context: Context, private val changed: () -> Unit) : BroadcastReceiver() {
+internal class CapsuleClock(
+    private val context: Context,
+    private val needsSeconds: () -> Boolean,
+    private val changed: () -> Unit
+) : BroadcastReceiver() {
     private val handler = Handler(Looper.getMainLooper())
     private val tick = Runnable { refresh() }
     private var active = false
-    private var seconds = false
     private var interactive = false
-    private var pattern = "HH:mm"
-    var text = ""
+    private var minutePattern = "HH:mm"
+    var times = CapsuleTimes()
         private set
 
-    fun setActive(enabled: Boolean, showSeconds: Boolean) {
-        if (enabled == active && seconds == showSeconds) return
+    fun setActive(enabled: Boolean) {
+        if (enabled == active) return syncSeconds()
         if (enabled && !active) {
             context.registerReceiver(this, IntentFilter().apply {
                 addAction(Intent.ACTION_TIME_TICK)
@@ -36,8 +48,13 @@ internal class CapsuleClock(private val context: Context, private val changed: (
             context.unregisterReceiver(this)
         }
         active = enabled
-        seconds = showSeconds
         refreshFormat()
+    }
+
+    private fun shouldTick() = active && interactive && needsSeconds()
+
+    fun syncSeconds() {
+        if (shouldTick() != (times.second != null)) refresh()
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -49,23 +66,27 @@ internal class CapsuleClock(private val context: Context, private val changed: (
     }
 
     private fun refreshFormat() {
-        val hour = if (DateFormat.is24HourFormat(context)) "HH" else "h"
-        pattern = hour + if (seconds && interactive) ":mm:ss" else ":mm"
+        minutePattern = if (DateFormat.is24HourFormat(context)) "HH:mm" else "h:mm"
         refresh()
     }
 
     private fun refresh() {
         handler.removeCallbacks(tick)
         if (!active) {
-            text = ""
+            times = CapsuleTimes()
             return
         }
-        val now = System.currentTimeMillis()
-        val next = DateFormat.format(pattern, Date(now)).toString()
-        if (next != text) {
-            text = next
+        // A hidden window may no longer get pre-draw callbacks. Recheck before scheduling.
+        val seconds = shouldTick()
+        val now = Date()
+        val next = CapsuleTimes(
+            minute = DateFormat.format(minutePattern, now).toString(),
+            second = if (seconds) DateFormat.format("$minutePattern:ss", now).toString() else null
+        )
+        if (next != times) {
+            times = next
             changed()
         }
-        if (seconds && interactive) handler.postDelayed(tick, 1000L - System.currentTimeMillis() % 1000L)
+        if (seconds) handler.postDelayed(tick, 1000L - System.currentTimeMillis() % 1000L)
     }
 }

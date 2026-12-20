@@ -8,6 +8,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -88,6 +89,68 @@ class LatestLyricMatcherTest {
         matcher.cancel("previous")
         finish.countDown()
         assertEquals("done", complete.get(2, TimeUnit.SECONDS))
+    }
+
+    @Test fun delayedStartCannotDisplaceANewerSongOrRestartACancelledRequest() {
+        val finish = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val complete = CompletableFuture<String>()
+        val matcher = LatestLyricMatcher {
+            object : LyricLookup {
+                override fun cancel() = cancelled.countDown()
+                override fun fetchBilingualLyric(metadata: TrackMetadata): TimedLyricTrack? {
+                    finish.await(2, TimeUnit.SECONDS)
+                    return null
+                }
+            }
+        }
+        val song = TrackMetadata("player", "Song", "Artist")
+        assertTrue(matcher.start("new", song, 2L) { _, _ -> complete.complete("new") })
+        assertFalse(matcher.start("old", song.copy(title = "Old"), 1L) { _, _ -> complete.complete("old") })
+        matcher.cancel("old", 1L)
+        assertEquals(1L, cancelled.count)
+        finish.countDown()
+        assertEquals("new", complete.get(2, TimeUnit.SECONDS))
+        matcher.cancel("next", 3L)
+        assertFalse(matcher.start("next", song, 3L) { _, _ -> error("cancelled") })
+        assertTrue(matcher.start("retry", song, 4L) { _, _ -> })
+    }
+
+    @Test fun pendingNetworkCancellationDoesNotBlockTheNextProviderRequest() {
+        val oldStarted = CountDownLatch(1)
+        val cancelling = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val result = CompletableFuture<String>()
+        val matcher = LatestLyricMatcher {
+            object : LyricLookup {
+                override fun cancel() {
+                    cancelling.countDown()
+                    release.await(6, TimeUnit.SECONDS)
+                }
+                override fun fetchBilingualLyric(metadata: TrackMetadata): TimedLyricTrack? {
+                    if (metadata.title == "Old") {
+                        oldStarted.countDown()
+                        release.await(6, TimeUnit.SECONDS)
+                    }
+                    return null
+                }
+            }
+        }
+        val old = TrackMetadata("player", "Old", "Artist")
+        matcher.start("old", old, 1L) { _, _ -> result.complete("old") }
+        assertTrue(oldStarted.await(2, TimeUnit.SECONDS))
+        val cancel = CompletableFuture.runAsync { matcher.cancel("old", 1L) }
+        try {
+            assertTrue(cancelling.await(2, TimeUnit.SECONDS))
+            val started = CompletableFuture.supplyAsync {
+                matcher.start("new", old.copy(title = "New"), 2L) { _, _ -> result.complete("new") }
+            }
+            assertTrue(started.get(2, TimeUnit.SECONDS))
+            assertEquals("new", result.get(2, TimeUnit.SECONDS))
+        } finally {
+            release.countDown()
+            cancel.get(2, TimeUnit.SECONDS)
+        }
     }
 
     @Test fun newSongDeliversBeforeOldWorkerExitsAndStalePreviewIsIgnored() {

@@ -36,6 +36,27 @@ internal data class LayoutPieceOutput(
     val allocatedWidthPx: Int
 )
 
+/** Capture the native measurement before the hook narrows the strip. Empty strips release it. */
+internal class NativeNotificationDemand {
+    private var preferredPx = 0
+    private var count = 0
+
+    fun measured(widthPx: Int, childCount: Int, previousBudget: Int) {
+        if (childCount == 0 || count != childCount || previousBudget < 0 || widthPx != previousBudget ||
+            widthPx > preferredPx
+        ) {
+            preferredPx = if (childCount == 0) 0 else widthPx.coerceAtLeast(0)
+        }
+        count = childCount
+    }
+
+    fun desired(currentWidth: Int, minimum: Int): Int = when {
+        count == 0 -> 0
+        preferredPx > 0 -> preferredPx
+        else -> maxOf(currentWidth, minimum) // A new icon may still be measured against a zero slot.
+    }
+}
+
 /** Resting phone clock geometry, relative to the system_icons edge that HyperOS mirrors. */
 internal data class MirrorClockSlot(
     val endInsetPx: Int,
@@ -373,6 +394,51 @@ internal object StatusBarOrderPlanner {
         return out
     }
 
+    /** Space actually occupied after gap trimming, overflow removal and discrete grid packing. */
+    fun slotBudget(
+        bounds: ZoneBounds, side: BarSide, isRtl: Boolean, pieces: List<LayoutPieceInput>,
+        outputs: List<LayoutPieceOutput>, item: StatusBarItem
+    ): Int {
+        val fromRight = (side == BarSide.RIGHT) != isRtl
+        val width = if (fromRight) bounds.rightEnd - bounds.rightStart else bounds.leftEnd - bounds.leftStart
+        var first = Int.MAX_VALUE
+        var last = Int.MIN_VALUE
+        var slot = 0
+        for (piece in pieces) {
+            val result = outputs.getOrNull(piece.id)?.takeIf { it.id == piece.id }
+                ?: outputs.firstOrNull { it.id == piece.id } ?: continue
+            if (piece.item == item) {
+                if (!result.visible) return 0
+                slot = result.allocatedWidthPx
+                if (piece.gridWidths.isNotEmpty()) return slot
+            }
+            if (!result.visible) continue
+            first = minOf(first, result.targetLeftPx)
+            last = maxOf(last, result.targetLeftPx + result.allocatedWidthPx)
+        }
+        val span = if (first == Int.MAX_VALUE) 0 else last - first
+        return slot + (width - span).coerceAtLeast(0)
+    }
+
+    /** A minimum-size probe is never placed or animated. Only solve overflow when necessary. */
+    fun probeLyricBudget(
+        bounds: ZoneBounds, side: BarSide, isRtl: Boolean, pieces: List<LayoutPieceInput>
+    ): Int {
+        val fromRight = (side == BarSide.RIGHT) != isRtl
+        val width = if (fromRight) bounds.rightEnd - bounds.rightStart else bounds.leftEnd - bounds.leftStart
+        var remaining = width
+        var minimum = 0
+        for (piece in pieces) {
+            remaining -= piece.gapStart + piece.gapEnd
+            if (piece.item == StatusBarItem.LYRIC) minimum = piece.minWidth else remaining -= piece.width
+        }
+        if (remaining >= minimum) return remaining
+        if (width < minimum) return 0
+        val outputs = ArrayList<LayoutPieceOutput>(pieces.size)
+        packZone(0, width, pieces, fromRight, isRtl, outputs)
+        return slotBudget(bounds, side, isRtl, pieces, outputs, StatusBarItem.LYRIC)
+    }
+
     /** Use the final, allocated clock, never a dropped piece. */
     fun mirrorClockSlot(
         isRtl: Boolean,
@@ -567,6 +633,18 @@ internal object StatusBarOrderPlanner {
             val budget = allocW[grid] + avail - totalSpan()
             allocW[grid] = pieces[grid].gridWidths.firstOrNull { it <= budget } ?: 0
             visible[grid] = allocW[grid] > 0
+        }
+        // A dropped neighbour may free an entire slot. Give that space back before
+        // computing positions so a surviving native strip is not clipped to its minimum.
+        var spare = -1
+        for (i in 0 until n) {
+            val p = pieces[i]
+            if (!visible[i] || !p.flexible || i == grid || allocW[i] >= p.width) continue
+            if (spare < 0) spare = avail - totalSpan()
+            if (spare <= 0) break
+            val grow = minOf(spare, p.width - allocW[i])
+            allocW[i] += grow
+            spare -= grow
         }
         val first = visible.indexOfFirst { it }
         val leftX = IntArray(n)

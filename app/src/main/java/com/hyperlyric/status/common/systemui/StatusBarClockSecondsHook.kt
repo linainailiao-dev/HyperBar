@@ -110,6 +110,7 @@ internal class StatusBarClockSecondsHook(
     private var horizontalTimeId = 0
 
     internal val hooked: Boolean get() = installed
+    internal val attached: Boolean get() = enabled && installed && tracked.keys.any { it.isAttachedToWindow }
     internal val needsInstallRetry: Boolean get() = enabled && !installed
 
     private inline fun runOnMain(crossinline block: () -> Unit) {

@@ -155,6 +155,51 @@ class LyricEngineUnitTest {
     }
 
     @Test
+    fun embeddedTranslationKeepsExplicitEndAndWordTailWithOffset() {
+        for (offset in listOf(0L, 500L, -250L)) {
+            for (translation in listOf("", "[00:10.00]译文", "[00:10.04]译文")) {
+                for (timed in listOf(false, true)) {
+                    val text = if (timed) "<00:10.00>First <00:11.00>line<00:12.20>" else "First line"
+                    val raw = """
+                        [offset:$offset]
+                        [00:10.00]$text
+                        $translation
+                        [00:13.50]
+                        [00:15.00]
+                        [00:25.00]Next line
+                    """.trimIndent()
+                    val track = requireNotNull(LrcParser.parseCombined("k", "Title", "Artist", "LRC", raw))
+                    assertEquals(2, track.lines.size)
+                    val first = track.lines.first()
+                    assertEquals("First line", first.main)
+                    assertEquals(if (translation.isEmpty()) "" else "译文", first.sub)
+                    assertEquals(10_000L - offset, first.timeMs)
+                    assertEquals(13_500L - offset, first.endTimeMs)
+                    assertEquals((if (timed) 12_200L else 13_500L) - offset, first.singEndTimeMs)
+                    assertEquals(timed, first.hasWordTimings)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun endMarkersKeepMinimumDurationsAndDoNotCrossTheNextLine() {
+        val raw = """
+            [00:00.00]
+            [00:10.00]First
+            [00:10.00]译文
+            [00:10.10]
+            [00:11.00]<00:11.00>Second<00:18.00>
+            [00:11.00]第二句
+            [00:13.00]Third
+            [00:14.00]
+        """.trimIndent()
+        val track = requireNotNull(LrcParser.parseCombined("k", "Title", "Artist", "LRC", raw))
+        assertEquals(listOf(10_400L, 13_000L, 14_000L), track.lines.map { it.endTimeMs })
+        assertEquals(listOf(10_300L, 13_000L, 14_000L), track.lines.map { it.singEndTimeMs })
+    }
+
+    @Test
     fun parseCombined_handlesOffsetAndMultiTimestampTags() {
         val lrc = """
             [offset:500]

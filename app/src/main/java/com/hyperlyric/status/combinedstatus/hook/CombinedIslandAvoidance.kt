@@ -20,6 +20,46 @@ internal data class CombinedIslandFit(
 internal fun CombinedIslandFit.isTrimmedFrom(base: CombinedStatusConfig): Boolean =
     hidden || hideNetwork || maxWidthPx != Int.MAX_VALUE || effectiveConfig != base
 
+internal fun CombinedIslandFit.needsSeconds(orderVisible: Boolean): Boolean =
+    orderVisible && !hidden && effectiveConfig.showSeconds
+
+/** All updates between two measures use the same parent-constrained size, even while hidden. */
+internal class CombinedIslandLayout(config: CombinedStatusConfig) {
+    var fit = CombinedIslandFit(config)
+        private set
+    var heightLimitPx = 0
+        private set
+    var paddingPx = 0
+        private set
+
+    fun measure(desiredHeightPx: Int, resolvedHeightPx: Int, paddingPx: Int) {
+        heightLimitPx = minOf(desiredHeightPx, resolvedHeightPx)
+        this.paddingPx = paddingPx
+    }
+
+    fun update(
+        config: CombinedStatusConfig,
+        availableWidthPx: Int,
+        density: Float,
+        startInsetPx: Int = 0,
+        baseShowNetwork: Boolean = true,
+        networkSlotWidthOverride: Float? = null
+    ): Boolean {
+        // Spend spare width on the Duo inset before shrinking its square.
+        val next = if (config.isDuo && availableWidthPx - heightLimitPx - paddingPx in 0 until startInsetPx) {
+            CombinedIslandFit(config, maxWidthPx = availableWidthPx)
+        } else {
+            resolveCombinedIslandFit(
+                config, availableWidthPx, heightLimitPx, paddingPx, density,
+                baseShowNetwork, networkSlotWidthOverride
+            )
+        }
+        if (next == fit) return false
+        fit = next
+        return true
+    }
+}
+
 /**
  * Computes horizontal pixel budget between the Super Island's outer edge and the battery host's
  * resting anchor edge (matching `HyperOsStatusBarHook` / `HyperOsNotifGridHook` geometry, mirrored

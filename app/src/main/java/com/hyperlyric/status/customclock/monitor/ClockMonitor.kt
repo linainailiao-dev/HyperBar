@@ -1,9 +1,11 @@
 package com.hyperlyric.status.customclock.monitor
 
+import android.app.ActivityManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.hardware.display.DisplayManager
 import android.os.BatteryManager
 import android.os.Handler
 import android.os.HandlerThread
@@ -11,21 +13,30 @@ import android.os.HardwarePropertiesManager
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import android.view.Display
 import com.hyperlyric.status.customclock.model.ClockMetric
 import com.hyperlyric.status.customclock.model.ClockReadings
 import kotlin.math.roundToInt
 
-/** Owned on the main thread. One optional worker for all connected, non-battery layers. */
+/** Main-thread session owner. One optional worker for the selected metrics and curves. */
 internal class ClockMonitor(private val onChange: (ClockReadings) -> Unit) {
     private var active: Session? = null
     var readings = ClockReadings.EMPTY
         private set
 
-    fun sync(context: Context, metrics: Set<ClockMetric>, watchCharging: Boolean = false) {
-        if (metrics.isEmpty() && !watchCharging) return stop()
-        if (active?.metrics == metrics && active?.watchCharging == watchCharging) return
+    fun sync(
+        context: Context,
+        metrics: Set<ClockMetric>,
+        watchCharging: Boolean = false,
+        historyMetrics: Set<ClockMetric> = emptySet()
+    ) {
+        val requested = if (historyMetrics.isEmpty()) metrics else metrics + historyMetrics
+        if (requested.isEmpty() && !watchCharging) return stop()
+        val current = active
+        if (current != null && current.metrics == requested && current.watchCharging == watchCharging &&
+            current.historyMetrics == historyMetrics) return
         stop()
-        val session = Session(context.applicationContext ?: context, metrics, watchCharging)
+        val session = Session(context.applicationContext ?: context, requested, watchCharging, historyMetrics)
         active = session
         session.start()
     }
@@ -38,40 +49,86 @@ internal class ClockMonitor(private val onChange: (ClockReadings) -> Unit) {
     }
 
     private inner class Session(
-        val context: Context, val metrics: Set<ClockMetric>, val watchCharging: Boolean
-    ) : BroadcastReceiver() {
+        val context: Context, val metrics: Set<ClockMetric>, val watchCharging: Boolean,
+        val historyMetrics: Set<ClockMetric>
+    ) : BroadcastReceiver(), DisplayManager.DisplayListener {
+        private val main = Handler(Looper.getMainLooper())
+        private val history = ClockHistory(historyMetrics)
         private var registered = false
         private var worker: HandlerThread? = null
+        private var displays: DisplayManager? = null
+        private var voltageMv = 0
+        private var chargingDirection: Boolean? = null
+        private var currentUa: Int? = null
 
         fun start() {
-            if (watchCharging || ClockMetric.BATTERY_TEMP in metrics) {
+            if (watchCharging || ClockMetric.BATTERY_TEMP in metrics || ClockMetric.POWER in metrics) {
                 val sticky = runCatching {
                     context.registerReceiver(this, IntentFilter(Intent.ACTION_BATTERY_CHANGED)).also { registered = true }
                 }.getOrNull()
                 // The caller reads this initial value when applying the configuration.
                 if (sticky != null) readings = withBattery(sticky)
             }
-            if (metrics.none { it != ClockMetric.BATTERY_TEMP }) return
-            val main = Handler(Looper.getMainLooper())
+            if (historyMetrics.isEmpty() && metrics.all { it == ClockMetric.BATTERY_TEMP }) return
             val thread = HandlerThread("HyperBar-clock", Process.THREAD_PRIORITY_BACKGROUND)
             worker = thread
             thread.start()
             val io = Handler(thread.looper)
-            val sampler = ClockSampler(metrics, fallbackCpu = ::cpuTimes, fallbackTemp = ::cpuTemperature)
+            if (ClockMetric.REFRESH_RATE in metrics) {
+                displays = runCatching { context.getSystemService(DisplayManager::class.java) }.getOrNull()
+                runCatching { displays?.registerDisplayListener(this, io) }
+                io.post { onDisplayChanged(Display.DEFAULT_DISPLAY) }
+            }
+            val sampler = ClockSampler(
+                metrics, fallbackCpu = ::cpuTimes, fallbackTemp = ::cpuTemperature,
+                readMemory = ::memory, readCurrent = ::batteryCurrent
+            )
+            if (sampler.nextPoll() == null && historyMetrics.isEmpty()) return
             io.post(object : Runnable {
                 override fun run() {
-                    val result = runCatching { sampler.sample(SystemClock.uptimeMillis()) }.getOrNull()
+                    val time = SystemClock.uptimeMillis()
+                    val result = runCatching { sampler.sample(time) }.getOrNull()
+                    val microamps = if (result != null) sampler.currentMicroamps else null
+                    val poll = if (result != null) sampler.nextPoll() else time + 30_000L
                     main.post {
-                        // A delayed sample must never overwrite a new graph or a newer battery event.
+                        // Only merge the worker fields. Broadcasts/display events can arrive mid-sample.
                         if (active !== this@Session) return@post
-                        val snapshot = result ?: ClockReadings.EMPTY
-                        publish(snapshot.copy(batteryTemp = readings.batteryTemp, charging = readings.charging))
-                        val now = SystemClock.uptimeMillis()
-                        val next = if (result != null) sampler.nextPoll() else null
-                        io.postAtTime(this, (next ?: (now + 30_000L)).coerceAtLeast(now + 100L))
+                        currentUa = microamps
+                        val merged = (result ?: ClockReadings.EMPTY).copy(
+                            batteryTemp = readings.batteryTemp, charging = readings.charging,
+                            refreshRate = readings.refreshRate, power = power()
+                        )
+                        publish(history.merge(merged, time))
+                        val next = listOfNotNull(poll, history.nextSample).minOrNull() ?: return@post
+                        io.postAtTime(this, next.coerceAtLeast(SystemClock.uptimeMillis() + 100L))
                     }
                 }
             })
+        }
+
+        private fun memory(): ClockMemory? = runCatching {
+            val manager = context.getSystemService(ActivityManager::class.java) ?: return null
+            val info = ActivityManager.MemoryInfo()
+            manager.getMemoryInfo(info)
+            memoryReading(info.availMem, info.totalMem)
+        }.getOrNull()
+
+        private fun batteryCurrent(): Int? = runCatching {
+            context.getSystemService(BatteryManager::class.java)
+                ?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+        }.getOrNull()
+
+        private fun power(): Int? = batteryPower(currentUa, voltageMv, chargingDirection)
+
+        // DisplayListener callbacks run on the same worker as the file and battery reads.
+        override fun onDisplayAdded(displayId: Int) = onDisplayChanged(displayId)
+        override fun onDisplayRemoved(displayId: Int) = onDisplayChanged(displayId)
+        override fun onDisplayChanged(displayId: Int) {
+            if (displayId != Display.DEFAULT_DISPLAY) return
+            val rate = runCatching { refreshHertz(displays?.getDisplay(displayId)?.refreshRate) }.getOrNull()
+            main.post {
+                if (active === this) publish(readings.copy(refreshRate = rate))
+            }
         }
 
         private fun cpuTimes(): CpuTimes? = runCatching {
@@ -98,7 +155,13 @@ internal class ClockMonitor(private val onChange: (ClockReadings) -> Unit) {
             val temperature = if (ClockMetric.BATTERY_TEMP in metrics) {
                 batteryCelsius(intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE))
             } else null
-            return readings.copy(batteryTemp = temperature, charging = watchCharging && charging)
+            voltageMv = intent.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0)
+            chargingDirection = when (status) {
+                BatteryManager.BATTERY_STATUS_CHARGING -> true
+                BatteryManager.BATTERY_STATUS_DISCHARGING, BatteryManager.BATTERY_STATUS_NOT_CHARGING -> false
+                else -> null // Full or unknown: keep the measured current direction.
+            }
+            return readings.copy(batteryTemp = temperature, charging = watchCharging && charging, power = power())
         }
 
         private fun publish(value: ClockReadings) {
@@ -109,7 +172,9 @@ internal class ClockMonitor(private val onChange: (ClockReadings) -> Unit) {
 
         fun close() {
             if (registered) runCatching { context.unregisterReceiver(this) }
+            runCatching { displays?.unregisterDisplayListener(this) }
             worker?.quit()
+            main.removeCallbacksAndMessages(null)
         }
     }
 }

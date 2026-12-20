@@ -44,6 +44,8 @@ internal class CombinedStatusDrawable : Drawable() {
     private var hideNetwork = false
     private var time = ""
     private var collapse = 0f
+    private val timeAlpha get() = ((1f - collapse / .3f) * 255).toInt()
+    val drawsTime: Boolean get() = options.showTime && time.isNotEmpty() && timeAlpha > 0 && opacity > 0 && !bounds.isEmpty
     private var numberReveal = 0f
     private var chargeReveal = 0f
     private var boltReveal = 0f
@@ -466,11 +468,10 @@ internal class CombinedStatusDrawable : Drawable() {
         signal(designWidth / 2f, if (dual) 87f else 92f, 1f)
         val y = if (dual) 48f else 51f
         if (options.showTime || options.batteryInside) {
-            if (options.showTime && collapse < .3f) {
+            if (drawsTime) {
                 val timeWidth = designWidth - 104f
                 val timeCenter = 21f + timeWidth / 2f
-                val alpha = ((1f - collapse / .3f) * 255).toInt()
-                val ink = (tint and 0x00FFFFFF) or (alpha shl 24)
+                val ink = (tint and 0x00FFFFFF) or (timeAlpha shl 24)
                 label(time, if (config.swap) designWidth - timeCenter else timeCenter, y, 36f * (config.clockScale / 100f), ink, timeWidth, config.clockWeight)
             }
             val distance = 44f + 6f * collapse

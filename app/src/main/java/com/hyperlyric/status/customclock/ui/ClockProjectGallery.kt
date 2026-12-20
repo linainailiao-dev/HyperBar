@@ -28,16 +28,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.lifecycle.repeatOnLifecycle
 import com.hyperlyric.status.common.ui.Md3Switch
-import com.hyperlyric.status.customclock.model.ClockNodeType
+import com.hyperlyric.status.customclock.model.CustomClockCompiler
 import com.hyperlyric.status.customclock.model.CustomClockConfig
-import com.hyperlyric.status.customclock.model.CustomClockFormatter
 import com.hyperlyric.status.customclock.project.ClockProject
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import java.text.Collator
 import java.util.Locale
 
@@ -64,26 +58,17 @@ private fun ClockProject.usage(config: CustomClockConfig): ProjectUsage? = when 
 }
 
 // The grid and detail sheet share one lifecycle-bound ticker, never a monitor per card.
-@Composable
-private fun rememberGalleryTime(projects: List<ClockProject>): State<Long> {
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
-    val period = remember(projects) {
-        if (projects.isEmpty()) return@remember 0L
-        val seconds = projects.any { project ->
-            project.graph.nodes.any { it.type == ClockNodeType.TIME && CustomClockFormatter.hasSecondsToken(it.format) }
-        }
-        if (seconds) 1_000L else 60_000L
-    }
-    return produceState(System.currentTimeMillis(), lifecycle, period) {
-        if (period == 0L) return@produceState
-        lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            while (isActive) {
-                val now = System.currentTimeMillis()
-                value = now
-                delay(period - now % period)
-            }
+internal fun galleryPeriodMs(projects: List<ClockProject>): Long {
+    var shortest = 0L
+    for (project in projects) {
+        val normal = CustomClockCompiler.compile(project.graph)
+        val charging = if (normal.usesCharging) CustomClockCompiler.compile(project.graph, true) else normal
+        for (period in listOf(normal.tickPeriodMs, charging.tickPeriodMs)) {
+            if (period == 1_000L) return period
+            if (period > 0L) shortest = period
         }
     }
+    return shortest
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -114,7 +99,7 @@ internal fun ClockProjectGallery(
     val ordered = remember(projects, order) { order.sort(projects) }
     val managing = selection != null
     val selected = selection?.let { ids -> ordered.filter { it.id in ids } }.orEmpty()
-    val clock = rememberGalleryTime(projects)
+    val clock = rememberClockTime(remember(projects) { galleryPeriodMs(projects) })
     val colors = MaterialTheme.colorScheme
 
     fun back() { if (managing) selection = null else onBack() }
@@ -230,7 +215,7 @@ internal fun ClockProjectGallery(
                     onEdit = { onEdit(project) }, onCopy = { onCopy(single) }) {
                     option(if (project.pinned) "取消置顶" else "置顶") { onPin(project) }
                     option("重命名") { onRename(project) }
-                    option("应用已保存版本", usage != ProjectUsage.ACTIVE && preview.drawable.config.layers.isNotEmpty()) {
+                    option("应用已保存版本", usage != ProjectUsage.ACTIVE && preview.drawable.config.hasDisplayContent) {
                         onApply(project)
                     }
                     if (project.templateId != null) option("恢复内置样式") { onReset(project) }
@@ -254,9 +239,9 @@ internal fun ClockProjectGallery(
         onDismissRequest = { help = false },
         title = { Text("时钟项目") },
         text = {
-            Text("点卡片预览，点编辑修改蓝图。预览中的温度和占用率为示例值。\n\n" +
+            Text("点卡片预览，点编辑修改蓝图。项目卡片中的监测数值是示例。编辑时按需读取本机数据，无法获取时显示 --。\n\n" +
                 "编辑使用中的项目时，状态栏会实时预览。保存可保留更改，保留草稿或放弃则恢复上次应用的版本。其他项目只在应用时切换。\n\n" +
-                "在组件画布中直接拖动时间、日期等文字。下方卡片只调整蓝图排布。小地图可定位或拖动视口。\n\n" +
+                "组件画布可拖动文字和图表。点多选可编组、锁定，选中至少三个可见组件可等距排列。下方卡片只调整蓝图排布。小地图可定位或拖动视口。\n\n" +
                 "长按卡片可批量管理。分享和复制项目 JSON 仅含已保存版本，导出和备份包含草稿。", Modifier.verticalScroll(rememberScrollState()))
         },
         confirmButton = { TextButton(onClick = { help = false }) { Text("知道了") } }
@@ -295,7 +280,7 @@ private fun ProjectCard(
                 Text(project.name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Text("${project.graph.nodes.size} 节点 · ${preview.drawable.config.layers.size} 图层",
+            Text("${project.graph.nodes.size} 节点 · ${preview.drawable.config.layers.size} 图层${if (preview.drawable.config.metrics.isNotEmpty()) " · 示例" else ""}",
                 Modifier.padding(start = 6.dp), style = MaterialTheme.typography.labelMedium,
                 color = colors.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {

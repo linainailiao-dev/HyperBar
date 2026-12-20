@@ -3,6 +3,9 @@ package com.hyperlyric.status.customclock.ui
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -77,6 +80,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.hyperlyric.status.customclock.model.ClockCountdown
+import com.hyperlyric.status.customclock.model.ClockAlmanac
+import com.hyperlyric.status.customclock.model.isChart
 import com.hyperlyric.status.customclock.model.ClockNodeType
 import com.hyperlyric.status.customclock.model.CustomClockFormatter
 import com.hyperlyric.status.customclock.model.WeekdayLocale
@@ -211,9 +216,9 @@ private fun CardPicker(
                         }
                     }
                 }
-                if (sections.any { section -> section.types.any { it.metric != null } }) {
+                if (sections.any { section -> section.types.any { it.metric != null || it.isChart } }) {
                     item(span = { GridItemSpan(maxLineSpan) }) {
-                        Text("监测数值为示例，连到状态栏输出后开始采样。",
+                        Text("卡片中的数值与曲线为示例，连到状态栏输出后开始采样。",
                             style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                     }
                 }
@@ -286,7 +291,9 @@ private fun CardSample(type: ClockNodeType, now: Calendar) {
         }
         ClockNodeType.PILL -> Text(time, style = font, color = Color.White,
             modifier = Modifier.background(Color(0xFFE43D50), CircleShape).padding(horizontal = 11.dp, vertical = 2.dp))
-        ClockNodeType.CPU_TEMP, ClockNodeType.BATTERY_TEMP, ClockNodeType.CPU_USAGE, ClockNodeType.GPU_USAGE -> {
+        ClockNodeType.CPU_TEMP, ClockNodeType.BATTERY_TEMP, ClockNodeType.CPU_USAGE, ClockNodeType.GPU_USAGE,
+        ClockNodeType.POWER, ClockNodeType.MEMORY_AVAILABLE, ClockNodeType.MEMORY_USAGE,
+        ClockNodeType.CPU_FREQ, ClockNodeType.GPU_FREQ, ClockNodeType.REFRESH_RATE -> {
             val metric = requireNotNull(type.metric)
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(metric.format(metric.example, "label"), style = font, color = colors.primary)
@@ -303,6 +310,30 @@ private fun CardSample(type: ClockNodeType, now: Calendar) {
         ClockNodeType.TEXT -> Text("Aa", style = font.copy(fontSize = 22.sp), color = colors.tertiary)
         ClockNodeType.COUNTDOWN -> Text(remember(now) { ClockCountdown.DEFAULT.display(LocalDate.now()) },
             style = font.copy(fontSize = 13.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        ClockNodeType.LUNAR, ClockNodeType.SOLAR_TERM, ClockNodeType.FESTIVAL -> {
+            val label = remember(type, now) {
+                val today = LocalDate.now()
+                when (type) {
+                    ClockNodeType.LUNAR -> ClockAlmanac.lunar(today)
+                    ClockNodeType.SOLAR_TERM -> ClockAlmanac.nextTerm(today)
+                    else -> ClockAlmanac.nextFestival(today)
+                }
+            }
+            Text(label.ifEmpty { "--" }, style = font.copy(fontSize = 13.sp), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        ClockNodeType.PROGRESS -> Box(Modifier.width(78.dp).height(7.dp).background(colors.outlineVariant, CircleShape)) {
+            Spacer(Modifier.fillMaxWidth(0.62f).height(7.dp).background(colors.primary, CircleShape))
+        }
+        ClockNodeType.SPARKLINE -> {
+            val points = remember { floatArrayOf(.18f, .29f, .21f, .76f, .5f, .65f, .32f, .42f, .24f, .84f, .71f) }
+            Canvas(Modifier.width(78.dp).height(26.dp)) {
+                val dx = size.width / points.lastIndex
+                fun point(i: Int) = Offset(dx * i, size.height * (1f - points[i]))
+                for (i in 1..points.lastIndex) {
+                    drawLine(colors.primary, point(i - 1), point(i), 2.dp.toPx(), StrokeCap.Round)
+                }
+            }
+        }
         ClockNodeType.OUTPUT -> Unit
     }
 }

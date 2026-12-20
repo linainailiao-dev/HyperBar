@@ -71,6 +71,61 @@ enum class ClockNodeType(
         outputs = listOf(ClockPortDef("layer", "图层", ClockPortType.LAYER)),
         metric = ClockMetric.GPU_USAGE
     ),
+    POWER(
+        key = "power", title = "充放电功率", category = ClockNodeCategory.SOURCE,
+        inputs = listOf(ClockPortDef("color", "颜色", ClockPortType.COLOR)),
+        outputs = listOf(ClockPortDef("layer", "图层", ClockPortType.LAYER)), metric = ClockMetric.POWER
+    ),
+    MEMORY_AVAILABLE(
+        key = "memoryAvailable", title = "可用内存", category = ClockNodeCategory.SOURCE,
+        inputs = listOf(ClockPortDef("color", "颜色", ClockPortType.COLOR)),
+        outputs = listOf(ClockPortDef("layer", "图层", ClockPortType.LAYER)), metric = ClockMetric.MEMORY_AVAILABLE
+    ),
+    MEMORY_USAGE(
+        key = "memoryUsage", title = "内存占用率", category = ClockNodeCategory.SOURCE,
+        inputs = listOf(ClockPortDef("color", "颜色", ClockPortType.COLOR)),
+        outputs = listOf(ClockPortDef("layer", "图层", ClockPortType.LAYER)), metric = ClockMetric.MEMORY_USAGE
+    ),
+    CPU_FREQ(
+        key = "cpuFreq", title = "CPU 频率", category = ClockNodeCategory.SOURCE,
+        inputs = listOf(ClockPortDef("color", "颜色", ClockPortType.COLOR)),
+        outputs = listOf(ClockPortDef("layer", "图层", ClockPortType.LAYER)), metric = ClockMetric.CPU_FREQ
+    ),
+    GPU_FREQ(
+        key = "gpuFreq", title = "GPU 频率", category = ClockNodeCategory.SOURCE,
+        inputs = listOf(ClockPortDef("color", "颜色", ClockPortType.COLOR)),
+        outputs = listOf(ClockPortDef("layer", "图层", ClockPortType.LAYER)), metric = ClockMetric.GPU_FREQ
+    ),
+    REFRESH_RATE(
+        key = "refreshRate", title = "屏幕刷新率", category = ClockNodeCategory.SOURCE,
+        inputs = listOf(ClockPortDef("color", "颜色", ClockPortType.COLOR)),
+        outputs = listOf(ClockPortDef("layer", "图层", ClockPortType.LAYER)), metric = ClockMetric.REFRESH_RATE
+    ),
+    LUNAR(
+        key = "lunar", title = "农历", category = ClockNodeCategory.SOURCE,
+        inputs = listOf(ClockPortDef("color", "颜色", ClockPortType.COLOR)),
+        outputs = listOf(ClockPortDef("layer", "图层", ClockPortType.LAYER))
+    ),
+    SOLAR_TERM(
+        key = "solarTerm", title = "节气", category = ClockNodeCategory.SOURCE,
+        inputs = listOf(ClockPortDef("color", "颜色", ClockPortType.COLOR)),
+        outputs = listOf(ClockPortDef("layer", "图层", ClockPortType.LAYER))
+    ),
+    FESTIVAL(
+        key = "festival", title = "节日", category = ClockNodeCategory.SOURCE,
+        inputs = listOf(ClockPortDef("color", "颜色", ClockPortType.COLOR)),
+        outputs = listOf(ClockPortDef("layer", "图层", ClockPortType.LAYER))
+    ),
+    PROGRESS(
+        key = "progress", title = "进度条", category = ClockNodeCategory.SOURCE,
+        inputs = listOf(ClockPortDef("color", "颜色", ClockPortType.COLOR)),
+        outputs = listOf(ClockPortDef("layer", "图层", ClockPortType.LAYER))
+    ),
+    SPARKLINE(
+        key = "sparkline", title = "迷你负载曲线", category = ClockNodeCategory.SOURCE,
+        inputs = listOf(ClockPortDef("color", "颜色", ClockPortType.COLOR)),
+        outputs = listOf(ClockPortDef("layer", "图层", ClockPortType.LAYER))
+    ),
     COLOR(
         key = "color",
         title = "纯色",
@@ -226,8 +281,15 @@ data class ClockNode(
     val scale: Float = 1f,
     val countdown: ClockCountdown = ClockCountdown.DEFAULT,
     // Only a horizontal edit opts into keeping the original slot edge. Old graphs stay tight.
-    val restXDp: Float? = null
+    val restXDp: Float? = null,
+    val visibility: ClockVisibility = ClockVisibility.ALWAYS,
+    val warning: ClockWarning? = null,
+    val chart: ClockChart = ClockChart.DEFAULT,
+    val groupId: String = "",
+    val locked: Boolean = false
 ) {
+    val metric: ClockMetric? get() = if (type.isChart) chart.metric else type.metric
+
     internal fun positioned(xDp: Float, yDp: Float): ClockNode {
         val moved = copy(oxDp = xDp, oyDp = yDp).normalized()
         val rest = restXDp ?: oxDp
@@ -250,7 +312,17 @@ data class ClockNode(
         pillPadXDp = pillPadXDp.coerceIn(0f, 12f),
         pillPadYDp = pillPadYDp.coerceIn(0f, 8f),
         widthDp = widthDp.coerceIn(28f, 180f),
-        scale = scale.coerceIn(0.6f, 1.6f)
+        scale = scale.coerceIn(0.6f, 1.6f),
+        chart = if (type.isChart) chart.normalized() else ClockChart.DEFAULT,
+        warning = if (metric?.isTemperature == true) warning?.normalized() else null,
+        visibility = when {
+            !type.isPositionSource -> ClockVisibility.ALWAYS
+            visibility == ClockVisibility.AVAILABLE && metric == null -> ClockVisibility.ALWAYS
+            visibility == ClockVisibility.HOT && metric?.isTemperature != true -> ClockVisibility.ALWAYS
+            else -> visibility
+        },
+        groupId = if (type.isPositionSource) groupId.trim().take(64) else "",
+        locked = type.isPositionSource && locked
     )
 
     fun toJsonObject(): JSONObject = JSONObject().apply {
@@ -260,7 +332,16 @@ data class ClockNode(
         put("y", y.toDouble())
         when (type) {
             ClockNodeType.TIME, ClockNodeType.DATE, ClockNodeType.COUNTDOWN, ClockNodeType.TEXT, ClockNodeType.WEEKDAY,
-            ClockNodeType.CPU_TEMP, ClockNodeType.BATTERY_TEMP, ClockNodeType.CPU_USAGE, ClockNodeType.GPU_USAGE -> {
+            ClockNodeType.CPU_TEMP, ClockNodeType.BATTERY_TEMP, ClockNodeType.CPU_USAGE, ClockNodeType.GPU_USAGE,
+            ClockNodeType.POWER, ClockNodeType.MEMORY_AVAILABLE, ClockNodeType.MEMORY_USAGE,
+            ClockNodeType.CPU_FREQ, ClockNodeType.GPU_FREQ, ClockNodeType.REFRESH_RATE,
+            ClockNodeType.LUNAR, ClockNodeType.SOLAR_TERM, ClockNodeType.FESTIVAL,
+            ClockNodeType.PROGRESS, ClockNodeType.SPARKLINE -> {
+                if (type.isChart) put("chart", chart.toJson())
+                if (visibility != ClockVisibility.ALWAYS) put("visibility", visibility.name)
+                warning?.let { put("warning", it.toJson()) }
+                if (groupId.isNotEmpty()) put("groupId", groupId)
+                if (locked) put("locked", true)
                 when (type) {
                     ClockNodeType.TEXT -> put("text", text)
                     ClockNodeType.COUNTDOWN -> put("countdown", countdown.toJsonObject())
@@ -313,7 +394,10 @@ data class ClockNode(
     }
 
     companion object {
-        fun fromJsonObject(obj: JSONObject): ClockNode? {
+        fun fromJsonObject(obj: JSONObject): ClockNode? = decode(obj)?.normalized()
+
+        // Graph decoding validates and normalizes the entire node list in one pass.
+        internal fun decode(obj: JSONObject): ClockNode? {
             val type = ClockNodeType.fromKey(obj.optString("type")) ?: return null
             val id = obj.optString("id").takeIf { it.isNotBlank() } ?: return null
             return ClockNode(
@@ -325,6 +409,15 @@ data class ClockNode(
                 text = obj.optString("text", ""),
                 locale = WeekdayLocale.fromKey(obj.optString("locale")),
                 countdown = ClockCountdown.fromJsonObject(obj.optJSONObject("countdown")),
+                visibility = if (obj.has("visibility")) {
+                    ClockVisibility.entries.find { it.name == obj.optString("visibility") } ?: ClockVisibility.ALWAYS
+                } else ClockVisibility.ALWAYS,
+                warning = obj.optJSONObject("warning")?.let {
+                    ClockWarning(it.optInt("threshold", 45), it.optString("colorHex", "#FF3B30"))
+                },
+                chart = ClockChart.decode(obj.optJSONObject("chart")),
+                groupId = obj.optString("groupId", ""),
+                locked = obj.optBoolean("locked", false),
                 sizeDp = obj.optDouble("sizeDp", 12.0).toFloat(),
                 weight = obj.optInt("weight", 650),
                 oxDp = obj.optDouble("oxDp", 0.0).toFloat(),
@@ -347,7 +440,7 @@ data class ClockNode(
                 autoWidth = obj.optBoolean("autoWidth", true),
                 widthDp = obj.optDouble("widthDp", 76.0).toFloat(),
                 scale = obj.optDouble("scale", 1.0).toFloat()
-            ).normalized()
+            )
         }
     }
 }
@@ -379,28 +472,38 @@ data class CustomClockGraph(
     val nodes: List<ClockNode> = CustomClockPresets.defaultGraph().nodes,
     val edges: List<ClockEdge> = CustomClockPresets.defaultGraph().edges
 ) {
-    val usesCharging: Boolean get() = nodes.any { it.type == ClockNodeType.CHARGE_COLOR }
+    // Editor edits create new graph snapshots. Derived data never enters copy/equality or JSON.
+    internal val index by lazy { ClockGraphIndex(this) }
+    val usesCharging: Boolean get() = index.normal.usesCharging
 
-    fun nodeById(id: String?): ClockNode? = if (id == null) null else nodes.firstOrNull { it.id == id }
+    fun nodeById(id: String?): ClockNode? = if (id == null) null else index.nodes[id]
 
-    fun outputNode(): ClockNode? = nodes.firstOrNull { it.type == ClockNodeType.OUTPUT }
+    fun outputNode(): ClockNode? = index.output
 
     fun sanitized(): CustomClockGraph {
-        val validNodes = nodes.distinctBy { it.id }.map { it.normalized() }.toMutableList()
+        val byId = LinkedHashMap<String, ClockNode>(nodes.size)
+        for (node in nodes) if (node.id !in byId) byId[node.id] = node.normalized()
+        val validNodes = byId.values.toMutableList()
         if (validNodes.none { it.type == ClockNodeType.OUTPUT }) {
-            validNodes.add(ClockNode(id = "out", type = ClockNodeType.OUTPUT, x = 760f, y = 180f))
+            var id = "out"
+            var suffix = 0
+            while (id in byId) id = "out_${++suffix}"
+            val output = ClockNode(id = id, type = ClockNodeType.OUTPUT, x = 760f, y = 180f)
+            validNodes.add(output)
+            byId[id] = output
         }
-        val byId = validNodes.associateBy { it.id }
         val validEdges = ArrayList<ClockEdge>(edges.size)
         val occupiedSingle = HashSet<Pair<String, String>>()
+        val acceptedMulti = HashSet<ClockEdge>()
         for (e in edges) {
             val fn = byId[e.fromId] ?: continue
             val tn = byId[e.toId] ?: continue
             val outDef = fn.type.outputPort(e.fromPort) ?: continue
             val inDef = tn.type.inputPort(e.toPort) ?: continue
             if (outDef.type != inDef.type || fn.id == tn.id) continue
-            if (!inDef.multi && !occupiedSingle.add(tn.id to inDef.id)) continue
-            if (validEdges.any { it == e }) continue
+            if (inDef.multi) {
+                if (!acceptedMulti.add(e)) continue
+            } else if (!occupiedSingle.add(tn.id to inDef.id)) continue
             validEdges.add(e)
         }
         return CustomClockGraph(validNodes, validEdges)
@@ -417,11 +520,11 @@ data class CustomClockGraph(
             val nodesArr = obj.optJSONArray("nodes") ?: return CustomClockPresets.defaultGraph()
             val parsedNodes = ArrayList<ClockNode>(nodesArr.length())
             for (i in 0 until nodesArr.length()) {
-                nodesArr.optJSONObject(i)?.let { ClockNode.fromJsonObject(it)?.let(parsedNodes::add) }
+                nodesArr.optJSONObject(i)?.let { ClockNode.decode(it)?.let(parsedNodes::add) }
             }
             if (parsedNodes.isEmpty()) return CustomClockPresets.defaultGraph()
             val edgesArr = obj.optJSONArray("edges")
-            val parsedEdges = ArrayList<ClockEdge>()
+            val parsedEdges = ArrayList<ClockEdge>(edgesArr?.length() ?: 0)
             if (edgesArr != null) {
                 for (i in 0 until edgesArr.length()) {
                     edgesArr.optJSONObject(i)?.let { ClockEdge.fromJsonObject(it)?.let(parsedEdges::add) }
@@ -457,11 +560,11 @@ data class SavedClockStyle(
             val name = obj.optString("name").ifBlank { "未命名样式" }
             val graphObj = obj.optJSONObject("graph") ?: return null
             return SavedClockStyle(
-                id = id,
-                name = name,
+                id = id.trim(),
+                name = name.trim().take(24),
                 graph = CustomClockGraph.fromJsonObject(graphObj),
                 savedAtMs = obj.optLong("savedAtMs", 0L)
-            ).normalized()
+            )
         }
     }
 }
@@ -479,32 +582,6 @@ data class CustomClockConfig(
             .distinctBy { it.id }
             .take(MAX_SAVED_STYLES)
     )
-
-    fun saveStyle(name: String, nowMs: Long = System.currentTimeMillis(), overwriteId: String? = null): CustomClockConfig {
-        val cleanName = name.trim().ifBlank { "样式 ${savedStyles.size + 1}" }.take(24)
-        val existingIdx = if (overwriteId != null) savedStyles.indexOfFirst { it.id == overwriteId } else -1
-        return if (existingIdx >= 0) {
-            val updated = savedStyles.toMutableList()
-            val prev = updated[existingIdx]
-            updated[existingIdx] = prev.copy(name = cleanName, graph = graph.sanitized(), savedAtMs = nowMs)
-            copy(presetId = prev.id, savedStyles = updated).normalized()
-        } else {
-            val newId = "saved_${nowMs}_${savedStyles.size + 1}"
-            val entry = SavedClockStyle(
-                id = newId,
-                name = cleanName,
-                graph = graph.sanitized(),
-                savedAtMs = nowMs
-            )
-            copy(presetId = newId, savedStyles = (listOf(entry) + savedStyles).take(MAX_SAVED_STYLES)).normalized()
-        }
-    }
-
-    fun deleteSavedStyle(styleId: String): CustomClockConfig {
-        val remaining = savedStyles.filterNot { it.id == styleId }
-        val nextPreset = if (presetId == styleId) CustomClockPresets.DEFAULT_ID else presetId
-        return copy(presetId = nextPreset, savedStyles = remaining)
-    }
 
     fun toJsonObject(): JSONObject = JSONObject().apply {
         put("enabled", enabled)
@@ -531,8 +608,8 @@ data class CustomClockConfig(
                 enabled = obj.optBoolean("enabled", false),
                 presetId = obj.optString("presetId", CustomClockPresets.DEFAULT_ID),
                 graph = CustomClockGraph.fromJsonObject(obj.optJSONObject("graph")),
-                savedStyles = parsedStyles
-            ).normalized()
+                savedStyles = parsedStyles.distinctBy { it.id }.take(MAX_SAVED_STYLES)
+            )
         }
     }
 }
@@ -580,20 +657,51 @@ data class CompiledClockLayer(
     val charTints: List<CompiledCharTint> = emptyList(),
     val pill: CompiledPill? = null,
     val countdown: ClockCountdown = ClockCountdown.DEFAULT,
-    val restXDp: Float? = null
-)
+    val restXDp: Float? = null,
+    val visibility: ClockVisibility = ClockVisibility.ALWAYS,
+    val showInState: Boolean = true,
+    val warning: ClockWarning? = null,
+    val chart: ClockChart? = null
+) {
+    val metric: ClockMetric? get() = chart?.metric ?: type.metric
+    private val alarmColor = warning?.let { ResolvedColor.Solid(CustomClockFormatter.parseHexColor(it.colorHex)) }
+
+    private fun hot(readings: ClockReadings): Boolean {
+        val source = metric?.takeIf { it.isTemperature } ?: return false
+        val current = readings[source] ?: return false
+        return current >= (warning?.threshold ?: source.defaultThreshold)
+    }
+
+    fun isVisible(readings: ClockReadings): Boolean = showInState && when (visibility) {
+        ClockVisibility.AVAILABLE -> metric?.let { readings[it] != null } == true
+        ClockVisibility.HOT -> hot(readings)
+        else -> true
+    }
+
+    fun hotColor(readings: ClockReadings): ResolvedColor? = alarmColor?.takeIf { hot(readings) }
+}
 
 data class CompiledClockConfig(
     val align: ClockAnchor,
     val widthDp: Float,
     val scale: Float,
     val layers: List<CompiledClockLayer>,
-    val autoWidth: Boolean = true
+    val autoWidth: Boolean = true,
+    val usesCharging: Boolean = false
 ) {
-    val metrics: Set<ClockMetric> = layers.mapNotNullTo(mutableSetOf()) { it.type.metric }
+    val metrics: Set<ClockMetric> = layers.mapNotNullTo(mutableSetOf()) { if (it.showInState) it.metric else null }
+    val historyMetrics: Set<ClockMetric> = layers.mapNotNullTo(mutableSetOf()) {
+        if (it.showInState && it.type == ClockNodeType.SPARKLINE) it.metric else null
+    }
 
-    val hasSeconds: Boolean
-        get() = layers.any { it.type == ClockNodeType.TIME && CustomClockFormatter.hasSecondsToken(it.format) }
+    val hasSeconds: Boolean = layers.any { it.showInState && it.type == ClockNodeType.TIME && CustomClockFormatter.hasSecondsToken(it.format) }
+    // A temporarily hidden component is still a valid project and must keep its state subscription.
+    val hasDisplayContent: Boolean = layers.any(CustomClockFormatter::hasDisplayContent)
+    internal val tickPeriodMs: Long = when {
+        hasSeconds -> 1_000L
+        layers.any { it.showInState && it.type != ClockNodeType.TEXT && it.metric == null && CustomClockFormatter.hasDisplayContent(it) } -> 60_000L
+        else -> 0L
+    }
 }
 
 internal fun roundHalf(v: Float): Float = (v * 2f).roundToInt() / 2f

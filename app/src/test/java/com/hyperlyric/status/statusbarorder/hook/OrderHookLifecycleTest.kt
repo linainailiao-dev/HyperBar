@@ -2,7 +2,9 @@ package com.hyperlyric.status.statusbarorder.hook
 
 import com.hyperlyric.status.combinedstatus.model.CombinedStyle
 import com.hyperlyric.status.common.hook.HookBridge
+import android.content.ContextWrapper
 import android.view.View
+import android.widget.FrameLayout
 import com.hyperlyric.status.statusbarorder.model.BarSide
 import com.hyperlyric.status.statusbarorder.model.MirrorClockSlot
 import com.hyperlyric.status.statusbarorder.model.StatusBarItem
@@ -17,6 +19,7 @@ class OrderHookLifecycleTest {
     private class AnimationOnly { fun `enableAnimation$1`() {} }
     private class Core { fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {} }
     private class PhoneBar { fun onAttachedToWindow() {} }
+    private class MobileBar { fun onAttachedToWindow() {} }
     private class NotifContainer { fun onMeasure(w: Int, h: Int) {} }
     private class RightIcon {
         fun onMeasure(w: Int, h: Int) {}
@@ -172,6 +175,61 @@ class OrderHookLifecycleTest {
             order.update(loader, disabled, false, CombinedStyle.RING, false)
             assertEquals(installed(), removed())
         }
+    }
+
+    @Test fun mappingRetryLeavesUnifiedLayoutInstalled() {
+        val loader = javaClass.classLoader!!
+        var allowMapping = false
+        var layouts = 0
+        var mappings = 0
+        withRecordingBackend({ name ->
+            when (name) {
+                "MobileBar.onAttachedToWindow" -> {
+                    mappings++
+                    allowMapping
+                }
+                "BatteryContainer.onLayout" -> {
+                    layouts++
+                    true
+                }
+                else -> false
+            }
+        }) { installed, removed ->
+            val order = HyperOsStatusBarOrderHook({}, { _, _ -> }, {}, { null })
+            fun inject(name: String, value: Class<*>) {
+                order.javaClass.getDeclaredField(name).apply { isAccessible = true }.set(order, value)
+            }
+            inject("batteryContainerCls", BatteryContainer::class.java)
+            inject("mobileViewCls", MobileBar::class.java)
+            val next = unified.copy(networkLabel5g = "N")
+            repeat(4) {
+                order.update(loader, next, false, CombinedStyle.RING, false)
+                assertTrue(order.isUnifiedInstalled)
+                assertTrue(order.needsInstallRetry)
+            }
+            allowMapping = true
+            repeat(3) { order.update(loader, next, false, CombinedStyle.RING, false) }
+            assertFalse(order.needsInstallRetry)
+            assertEquals(1, layouts)
+            assertEquals(5, mappings)
+            order.update(loader, disabled, false, CombinedStyle.RING, false)
+            assertEquals(installed(), removed())
+        }
+    }
+
+    @Test fun failedRightFastInstallDoesNotTakeOverNewBars() {
+        val order = HyperOsStatusBarOrderHook({}, { _, _ -> }, {}, { null })
+        fun field(name: String) = order.javaClass.getDeclaredField(name).apply { isAccessible = true }
+        field("config").set(order, rightFast)
+        field("idsResolved").setBoolean(order, true)
+        field("batteryContainerCls").set(order, FrameLayout::class.java)
+        val bar = FrameLayout(ContextWrapper(null))
+        val seen = field("seenBatteryContainers").get(order) as Map<*, *>
+        order.attachToStatusBar(bar)
+        assertTrue(seen.isEmpty())
+        field("rightFastInstalled").setBoolean(order, true)
+        order.attachToStatusBar(bar)
+        assertTrue(seen.containsKey(bar))
     }
 
     @Test fun nativeNotifRelayoutTriggersOnlyWhenBudgetTightensOrReleases() {

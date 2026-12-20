@@ -204,6 +204,7 @@ internal fun StatusBarOrderTile(
 internal fun StatusBarOrderScreen(
     config: StatusBarOrderConfig,
     showClockSeconds: Boolean,
+    customClockEnabled: Boolean,
     combinedEnabled: Boolean,
     combinedStyle: CombinedStyle,
     connected: Boolean,
@@ -254,7 +255,8 @@ internal fun StatusBarOrderScreen(
     )
 
     fun badgeFor(item: StatusBarItem): String? = when {
-        item == StatusBarItem.CLOCK -> formatClockRowBadge(displayConfig, showClockSeconds)
+        item == StatusBarItem.CLOCK -> if (customClockEnabled) "自定义时钟"
+            else formatClockRowBadge(displayConfig, showClockSeconds)
         item == StatusBarItem.NETWORK_TYPE -> formatNetworkLabelRowBadge(displayConfig)
         isMergedCompact && (item == StatusBarItem.MOBILE_SIGNAL || item == StatusBarItem.WIFI) -> "已整合进三合一"
         isIos26 && item == StatusBarItem.WIFI -> "随网络切换"
@@ -580,17 +582,18 @@ internal fun StatusBarOrderScreen(
         ClockSettingsDialog(
             initialConfig = dialogInitial.first,
             initialShowSeconds = dialogInitial.second,
+            customClockEnabled = customClockEnabled,
             connected = connected,
             onDismiss = { clockDialogInitial = null },
-            onCommit = { nextX, nextY, nextSize, nextSeconds, preserveEnabled ->
+            onCommit = { draft, nextSeconds ->
                 onSaveClockSettings(
                     { current ->
-                        val updated = current.withClockStyle(nextX, nextY, nextSize)
-                        when {
-                            preserveEnabled != null -> updated.copy(enabled = preserveEnabled)
-                            !updated.enabled && updated.hasClockCustomization -> updated.copy(enabled = true)
-                            else -> updated
-                        }
+                        current.copy(
+                            enabled = draft.enabled,
+                            clockOffsetXDp = draft.clockOffsetXDp,
+                            clockOffsetYDp = draft.clockOffsetYDp,
+                            clockSizeScale = draft.clockSizeScale
+                        )
                     },
                     nextSeconds
                 )
@@ -604,14 +607,14 @@ internal fun StatusBarOrderScreen(
             initialConfig = netInitial,
             connected = connected,
             onDismiss = { networkDialogInitial = null },
-            onCommit = { next5ga, next5g, next4g, preserveEnabled ->
+            onCommit = { draft ->
                 onUpdate { current ->
-                    val updated = current.withNetworkLabels(next5ga, next5g, next4g)
-                    when {
-                        preserveEnabled != null -> updated.copy(enabled = preserveEnabled)
-                        !updated.enabled && updated.hasNetworkLabelMapping -> updated.copy(enabled = true)
-                        else -> updated
-                    }
+                    current.copy(
+                        enabled = draft.enabled,
+                        networkLabel5ga = draft.networkLabel5ga,
+                        networkLabel5g = draft.networkLabel5g,
+                        networkLabel4g = draft.networkLabel4g
+                    )
                 }
             }
         )
@@ -1071,7 +1074,7 @@ private fun NetworkLabelMappingDialog(
     initialConfig: StatusBarOrderConfig,
     connected: Boolean,
     onDismiss: () -> Unit,
-    onCommit: (String, String, String, Boolean?) -> Unit
+    onCommit: (StatusBarOrderConfig) -> Unit
 ) {
     var draft5ga by remember(initialConfig) { mutableStateOf(initialConfig.networkLabel5ga) }
     var draft5g by remember(initialConfig) { mutableStateOf(initialConfig.networkLabel5g) }
@@ -1089,23 +1092,14 @@ private fun NetworkLabelMappingDialog(
         draft5ga = ga
         draft5g = g
         draft4g = lte
-        latestOnCommit(ga, g, lte, null)
+        latestOnCommit(initialConfig.networkDraft(ga, g, lte))
     }
 
     val hasAnyDraft = draft5ga.isNotBlank() || draft5g.isNotBlank() || draft4g.isNotBlank()
-    val hasChanged = StatusBarOrderConfig.normalizeNetworkLabelMapping(draft5ga) != initialConfig.networkLabel5ga ||
-        StatusBarOrderConfig.normalizeNetworkLabelMapping(draft5g) != initialConfig.networkLabel5g ||
-        StatusBarOrderConfig.normalizeNetworkLabelMapping(draft4g) != initialConfig.networkLabel4g
+    val hasChanged = initialConfig.networkDraft(draft5ga, draft5g, draft4g) != initialConfig
 
     fun revertAndDismiss() {
-        if (hasChanged) {
-            latestOnCommit(
-                initialConfig.networkLabel5ga,
-                initialConfig.networkLabel5g,
-                initialConfig.networkLabel4g,
-                initialConfig.enabled
-            )
-        }
+        if (hasChanged) latestOnCommit(initialConfig)
         onDismiss()
     }
 
@@ -1238,9 +1232,10 @@ private fun formatClockRowBadge(config: StatusBarOrderConfig, showClockSeconds: 
 private fun ClockSettingsDialog(
     initialConfig: StatusBarOrderConfig,
     initialShowSeconds: Boolean,
+    customClockEnabled: Boolean,
     connected: Boolean,
     onDismiss: () -> Unit,
-    onCommit: (Float, Float, Int, Boolean, Boolean?) -> Unit
+    onCommit: (StatusBarOrderConfig, Boolean) -> Unit
 ) {
     var draftX by remember(initialConfig) { mutableFloatStateOf(initialConfig.clockOffsetXDp) }
     var draftY by remember(initialConfig) { mutableFloatStateOf(initialConfig.clockOffsetYDp) }
@@ -1265,25 +1260,15 @@ private fun ClockSettingsDialog(
         draftY = ny
         draftSize = ns
         draftShowSeconds = nextSeconds
-        latestOnCommit(nx, ny, ns, nextSeconds, null)
+        latestOnCommit(initialConfig.clockDraft(nx, ny, ns), nextSeconds)
     }
 
     val hasStyleDraft = draftX != 0f || draftY != 0f || draftSize != StatusBarOrderConfig.CLOCK_SIZE_SCALE_DEFAULT
-    val hasChanged = draftX != initialConfig.clockOffsetXDp ||
-        draftY != initialConfig.clockOffsetYDp ||
-        draftSize != initialConfig.clockSizeScale ||
+    val hasChanged = initialConfig.clockDraft(draftX, draftY, draftSize) != initialConfig ||
         draftShowSeconds != initialShowSeconds
 
     fun revertAndDismiss() {
-        if (hasChanged) {
-            latestOnCommit(
-                initialConfig.clockOffsetXDp,
-                initialConfig.clockOffsetYDp,
-                initialConfig.clockSizeScale,
-                initialShowSeconds,
-                initialConfig.enabled
-            )
-        }
+        if (hasChanged) latestOnCommit(initialConfig, initialShowSeconds)
         onDismiss()
     }
 
@@ -1341,7 +1326,8 @@ private fun ClockSettingsDialog(
                                 style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold)
                             )
                             Text(
-                                text = "状态栏与下拉通知栏显秒，息屏暂停",
+                                text = if (customClockEnabled) "已由自定义时钟接管，关闭后按此偏好显示"
+                                    else "状态栏与下拉通知栏显秒，息屏暂停",
                                 style = MaterialTheme.typography.bodySmall,
                                 fontSize = 11.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant

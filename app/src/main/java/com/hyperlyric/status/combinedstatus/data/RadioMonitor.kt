@@ -187,16 +187,6 @@ internal class RadioMonitor(private val context: Context, private val publish: (
         Settings.Global.getInt(context.contentResolver, "fiveg_user_enable", 1) == 1
     }.getOrDefault(true)
 
-    fun updateNativeLabel(subId: Int, label: String?) {
-        if (!running || subId < 0) return
-        val changed = if (label == null) {
-            nativeLabels.remove(subId) != null
-        } else {
-            nativeLabels.put(subId, label) != label
-        }
-        if (changed) emit()
-    }
-
     fun replaceNativeLabels(labels: Map<Int, String>) {
         if (!running || nativeLabels == labels) return
         nativeLabels.clear()
@@ -511,6 +501,24 @@ internal fun normalizeNativeNetworkLabel(raw: CharSequence?): String? =
  */
 internal fun shouldReportNativeNetworkLabelChange(previous: String?, next: String?): Boolean =
     previous != next
+
+/** One source per attached mobile icon. Only a full snapshot can remove a subscription. */
+internal class NativeNetworkLabelSource {
+    private var subId = -1
+    private var label: String? = null
+
+    fun update(id: Int, raw: CharSequence?): Boolean {
+        val next = if (id >= 0) normalizeNativeNetworkLabel(raw) else null
+        val changed = shouldReportNativeNetworkLabelChange(label, next) || (next != null && subId != id)
+        subId = id
+        label = next
+        return changed
+    }
+
+    fun collectInto(labels: MutableMap<Int, String>) {
+        label?.let { labels[subId] = it }
+    }
+}
 
 /** Prefers SystemUI's own resolved `showName` over the `TelephonyCallback` fallback. */
 internal fun resolveNetworkLabel(nativeLabel: String?, fallbackLabel: String?): String? =

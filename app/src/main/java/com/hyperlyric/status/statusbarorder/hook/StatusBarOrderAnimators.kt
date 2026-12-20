@@ -19,6 +19,7 @@ internal class OneShotHeaderRefresh(
     private val hostRef = WeakReference(host)
     private val vtoRef = WeakReference(host.viewTreeObserver)
     private var disposed = false
+    val isPending: Boolean get() = !disposed && vtoRef.get()?.isAlive == true
 
     init {
         val tree = vtoRef.get()?.takeIf { it.isAlive }

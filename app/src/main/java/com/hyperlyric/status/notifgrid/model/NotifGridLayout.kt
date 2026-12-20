@@ -1,11 +1,16 @@
 package com.hyperlyric.status.notifgrid.model
 
+import com.hyperlyric.status.common.model.NotifGridMode
+
 import kotlin.math.ceil
 
 /** One geometry for measurement, ordering and drawing. A cell or a +N badge is indivisible. */
 internal class NotifGridLayout(config: NotifGridConfig, density: Float, private val count: Int) {
-    val singleNormalIcon = config.mode == NotifGridMode.SMART_HYBRID && count == 1
-    val miniPx = (if (singleNormalIcon) 15f else config.miniIconSizeDp) * density
+    companion object {
+        const val NORMAL_ICON_DP = 15f
+    }
+
+    private val miniPx = config.miniIconSizeDp * density
     val cellGapPx = config.cellGapDp * density
     val groupGapPx = config.groupGapDp * density
     val pillPadPx = when (config.mode) {
@@ -20,10 +25,11 @@ internal class NotifGridLayout(config: NotifGridConfig, density: Float, private 
     // becomes an inline +N badge, so reducing the budget cannot change the grid shape.
     class Cluster(
         val cells: Int, val columns: Int, val rows: Int,
-        val widthPx: Float, val heightPx: Float
+        val iconPx: Float, val widthPx: Float, val heightPx: Float
     )
 
-    private fun span(cells: Int) = cells * miniPx + (cells - 1) * cellGapPx + 2f * pillPadPx
+    private fun span(cells: Int, iconPx: Float) =
+        cells * iconPx + (cells - 1) * cellGapPx + 2f * pillPadPx
 
     private val clusters = Array(minOf(maxGroups, (count + 3) / 4)) { index ->
         val cells = minOf(4, count - index * 4)
@@ -33,7 +39,11 @@ internal class NotifGridLayout(config: NotifGridConfig, density: Float, private 
             else -> 2
         }
         val rows = (cells + columns - 1) / columns
-        Cluster(cells, columns, rows, span(columns), span(rows))
+        // A 4+1 or 4+4+1 tail uses the same size as a lone smart-mode notification.
+        // Keep standalone compact modes and the fourth-cell overflow badge unchanged.
+        val normalIcon = cells == 1 && (index > 0 || config.mode == NotifGridMode.SMART_HYBRID)
+        val iconPx = if (normalIcon) NORMAL_ICON_DP * density else miniPx
+        Cluster(cells, columns, rows, iconPx, span(columns, iconPx), span(rows, iconPx))
     }
 
     fun cluster(index: Int): Cluster = clusters[index]

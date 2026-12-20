@@ -1,5 +1,6 @@
 package com.hyperlyric.status.combinedstatus.hook
 
+import com.hyperlyric.status.combinedstatus.data.CapsuleTimes
 import com.hyperlyric.status.combinedstatus.model.CombinedStatusConfig
 import com.hyperlyric.status.combinedstatus.model.CombinedStyle
 import com.hyperlyric.status.combinedstatus.model.SimMode
@@ -11,6 +12,32 @@ import org.junit.Test
 class CombinedIslandAvoidanceTest {
 
     private val density = 3f // 1dp = 3px
+
+    @Test fun parentHeightLimitRemainsStableThroughPreDrawAndIslandUpdates() {
+        val ring = CombinedStatusConfig(enabled = true, style = CombinedStyle.RING)
+            .edit(CombinedStyle.RING) { it.copy(heightDp = 26) }
+        val layout = CombinedIslandLayout(ring)
+        val desired = (ring.active.heightDp * density).toInt()
+        layout.measure(desired, resolvedHeightPx = 60, paddingPx = 0)
+        layout.update(ring, 70, density)
+        assertEquals(60, layout.heightLimitPx)
+        assertEquals(Int.MAX_VALUE, layout.fit.maxWidthPx)
+        var requests = 0
+        repeat(120) { if (layout.update(ring, 70, density)) requests++ }
+        assertEquals(0, requests)
+
+        layout.measure(desired, resolvedHeightPx = 90, paddingPx = 0)
+        assertTrue(layout.update(ring, 70, density))
+        assertEquals(78, layout.heightLimitPx)
+        assertEquals(70, layout.fit.maxWidthPx)
+        assertFalse(layout.update(ring, 70, density))
+        assertTrue(layout.update(ring, Int.MAX_VALUE, density))
+        assertEquals(Int.MAX_VALUE, layout.fit.maxWidthPx)
+        layout.measure(desired, resolvedHeightPx = 60, paddingPx = 12)
+        assertTrue(layout.update(ring, 70, density))
+        assertEquals(70, layout.fit.maxWidthPx)
+        assertFalse(layout.update(ring, 70, density))
+    }
 
     @Test fun hiddenOrEmptyIslandLeavesRightWidthUnconstrained() {
         assertEquals(
@@ -111,6 +138,24 @@ class CombinedIslandAvoidanceTest {
         val hidden = resolveCombinedIslandFit(base, availableWidthPx = 30, heightLimitPx = hPx, paddingPx = 0, density = density)
         assertTrue(hidden.hidden)
         assertEquals(0, hidden.maxWidthPx)
+    }
+
+    @Test fun sharedClockUsesEffectiveTextAndOnlyTicksForVisibleSecondsHosts() {
+        val base = CombinedStatusConfig(enabled = true, style = CombinedStyle.CAPSULE)
+            .edit(CombinedStyle.CAPSULE) { it.copy(clock = true, seconds = true, heightDp = 20) }
+        val times = CapsuleTimes("09:08", "09:08:07")
+        fun fit(width: Int) = resolveCombinedIslandFit(base, width, 60, 0, density)
+        val sequence = listOf(140, 118, 90, 140).map(::fit)
+        assertEquals(listOf("09:08:07", "09:08", "", "09:08:07"), sequence.map { times.textFor(it.effectiveConfig) })
+        assertEquals(listOf(true, false, false, true), sequence.map { it.needsSeconds(orderVisible = true) })
+        val mirror = fit(140)
+        val phone = fit(118)
+        assertEquals("09:08", times.textFor(phone.effectiveConfig))
+        assertEquals("09:08:07", times.textFor(mirror.effectiveConfig))
+        assertTrue(phone.needsSeconds(true) || mirror.needsSeconds(true))
+        assertFalse(phone.needsSeconds(true) || mirror.needsSeconds(false))
+        assertFalse(mirror.copy(hidden = true).needsSeconds(true))
+        assertEquals("9:08", CapsuleTimes("9:08").textFor(mirror.effectiveConfig))
     }
 
     @Test fun capsuleProgressivelyDropsSecondsThenTextThenScalesThenHides() {

@@ -20,22 +20,38 @@ internal class LatestLyricMatcher(
     ) { task -> Thread(task, "HyperBar-Match").apply { isDaemon = true } }
         .apply { allowCoreThreadTimeOut(true) }
     @Volatile private var current: Match? = null
+    private var latestSequence = 0L
 
-    @Synchronized fun start(
+    fun start(
         id: String,
         metadata: TrackMetadata,
+        sequence: Long = 0L,
         deliver: (TimedLyricTrack?, Boolean) -> Unit
-    ) {
-        current?.let { cancel(it.id) }
-        val match = Match(id, metadata, deliver)
-        current = match
-        workers.execute(match)
+    ): Boolean {
+        val previous = synchronized(this) {
+            // Binder submissions can arrive after a newer start or their own cancel.
+            if (sequence > 0L && sequence <= latestSequence) return false
+            latestSequence = maxOf(latestSequence, sequence)
+            val old = current
+            val match = Match(id, metadata, deliver)
+            current = match
+            if (old != null) workers.remove(old)
+            workers.execute(match)
+            old
+        }
+        // A network cancellation must not hold the lock needed by the next Binder request.
+        previous?.lookup?.cancel()
+        return true
     }
 
-    @Synchronized fun cancel(id: String) {
-        val match = current?.takeIf { it.id == id } ?: return
-        current = null
-        workers.remove(match)
+    fun cancel(id: String, sequence: Long = 0L) {
+        val match = synchronized(this) {
+            latestSequence = maxOf(latestSequence, sequence)
+            val old = current?.takeIf { it.id == id } ?: return
+            current = null
+            workers.remove(old)
+            old
+        }
         match.lookup.cancel()
     }
 

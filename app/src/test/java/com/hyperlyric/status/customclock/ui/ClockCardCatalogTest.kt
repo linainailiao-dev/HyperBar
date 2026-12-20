@@ -13,17 +13,18 @@ class ClockCardCatalogTest {
         val all = ClockCardTab.entries.flatMap { cards(it) }
         assertEquals(ClockNodeType.entries.filterNot { it == OUTPUT }.toSet(), all.toSet())
         assertEquals(all.size, all.distinct().size)
-        assertEquals(listOf(5, 4, 4, 3), ClockCardTab.entries.map { cards(it).size })
+        assertEquals(listOf(8, 12, 4, 3), ClockCardTab.entries.map { cards(it).size })
     }
 
-    @Test fun monitoringTabContainsOnlyTheFourMetrics() {
-        assertEquals(ClockNodeType.entries.filter { it.metric != null }, cards(ClockCardTab.MONITOR))
-        assertEquals(listOf(TIME, DATE, WEEKDAY, COUNTDOWN, TEXT), cards(ClockCardTab.BASIC))
+    @Test fun monitoringTabContainsEveryMetricAndBothCharts() {
+        val metrics = ClockNodeType.entries.filter { it.metric != null }
+        assertEquals((metrics + listOf(PROGRESS, SPARKLINE)).toSet(), cards(ClockCardTab.MONITOR).toSet())
+        assertEquals(listOf(TIME, DATE, WEEKDAY, COUNTDOWN, LUNAR, SOLAR_TERM, FESTIVAL, TEXT), cards(ClockCardTab.BASIC))
     }
 
     @Test fun globalSearchIgnoresCaseAndSpacesAndClearingRestoresTab() {
         val tab = ClockCardTab.EFFECT
-        assertEquals(listOf(CPU_TEMP, CPU_USAGE), cards(tab, " cPu "))
+        assertEquals(listOf(CPU_TEMP, CPU_USAGE, CPU_FREQ), cards(tab, " cPu "))
         assertEquals(listOf(GPU_USAGE), cards(tab, "gpu占用"))
         assertEquals(listOf(CPU_TEMP, BATTERY_TEMP), cards(tab, "温度"))
         assertEquals(cards(tab), cards(tab, "  "))

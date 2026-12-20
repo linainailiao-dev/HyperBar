@@ -72,12 +72,12 @@ internal class ClockSampler(
     private val read: (String) -> String? = ::firstLine,
     private val list: (String) -> List<String> = ::children,
     private val fallbackCpu: () -> CpuTimes? = { null },
-    private val fallbackTemp: () -> Int? = { null }
+    private val fallbackTemp: () -> Int? = { null },
+    private val readMemory: () -> ClockMemory? = { null },
+    private val readCurrent: () -> Int? = { null }
 ) {
     private var lastCpu: CpuTimes? = null
     private var useHardwareCpu = false
-    private var temp: Int? = null
-    private var nextTemp = 0L
     private val zones by lazy {
         val root = "/sys/class/thermal"
         list(root).filter { it.startsWith("thermal_zone") }.mapNotNull { name ->
@@ -85,6 +85,7 @@ internal class ClockSampler(
             if (isCpuZone(read("$dir/type").orEmpty())) "$dir/temp" else null
         }
     }
+    private val devfreq by lazy { list("/sys/class/devfreq") }
     private val gpuPaths by lazy {
         val kgsl = "/sys/class/kgsl/kgsl-3d0"
         buildList {
@@ -92,7 +93,7 @@ internal class ClockSampler(
             add("$kgsl/gpubusy")
             add("/sys/class/misc/mali0/device/utilization")
             add("/sys/kernel/gpu/gpu_busy")
-            for (name in list("/sys/class/devfreq")) {
+            for (name in devfreq) {
                 if (name.contains("gpu", true) || name.contains("mali", true)) {
                     add("/sys/class/devfreq/$name/load")
                     add("/sys/class/devfreq/$name/device/utilization")
@@ -100,19 +101,25 @@ internal class ClockSampler(
             }
         }
     }
-    private var gpuPath: String? = null
-    private fun readGpu(): Int? {
-        fun load(path: String) = parseGpuUsage(read(path), pair = path.endsWith("/gpubusy"))
-        val known = gpuPath
-        if (known != null) load(known)?.let { return it }
-        gpuPath = null
-        for (path in gpuPaths) {
-            if (path == known) continue
-            val value = load(path) ?: continue
-            gpuPath = path
-            return value
+    private val gpuLoadNode = GpuNode()
+    private val gpuFrequencyNode = GpuNode()
+
+    /** Remember each working node independently and try the others if it disappears. */
+    private class GpuNode {
+        private var preferred: String? = null
+
+        fun sample(paths: List<String>, load: (String) -> Int?): Int? {
+            val known = preferred
+            if (known != null) load(known)?.let { return it }
+            preferred = null
+            for (path in paths) {
+                if (path == known) continue
+                val value = load(path) ?: continue
+                preferred = path
+                return value
+            }
+            return null
         }
-        return null
     }
 
     private fun readCpu(): Int? {
@@ -124,26 +131,94 @@ internal class ClockSampler(
         return result
     }
 
-    private var nextCpu = 0L
-    private var nextGpu = 0L
-    private var cpu: Int? = null
-    private var gpu: Int? = null
+    private fun readCpuFrequency(): Int? {
+        val root = "/sys/devices/system/cpu"
+        val online = onlineCores(read("$root/online")).ifEmpty {
+            list(root).mapNotNullTo(mutableSetOf()) { name ->
+                val id = name.removePrefix("cpu").toIntOrNull() ?: return@mapNotNullTo null
+                id.takeIf { name == "cpu$id" && read("$root/$name/online")?.trim() == "1" }
+            }
+        }
+        fun frequency(dir: String) =
+            cpuMHz(read("$dir/scaling_cur_freq")) ?: cpuMHz(read("$dir/cpuinfo_cur_freq"))
+        online.mapNotNull { frequency("$root/cpu$it/cpufreq") }.maxOrNull()?.let { return it }
 
-    fun sample(now: Long): ClockReadings {
-        if (ClockMetric.CPU_TEMP in metrics && now >= nextTemp) {
-            temp = zones.mapNotNull { parseCpuCelsius(read(it)) }.maxOrNull() ?: fallbackTemp()
-            nextTemp = now + if (temp == null) 30_000L else 4_000L
-        }
-        if (ClockMetric.CPU_USAGE in metrics && now >= nextCpu) {
-            cpu = readCpu()
-            nextCpu = now + if (lastCpu == null) 30_000L else 2_000L
-        }
-        if (ClockMetric.GPU_USAGE in metrics && now >= nextGpu) {
-            gpu = readGpu()
-            nextGpu = now + if (gpu == null) 30_000L else 2_000L
-        }
-        return ClockReadings(cpuTemp = temp, cpuUsage = cpu, gpuUsage = gpu)
+        // Some devices expose the policy directory but block per-core symlinks.
+        // affected_cpus (unlike related_cpus) contains only the currently online CPUs.
+        val policies = "$root/cpufreq"
+        return list(policies).mapNotNull { name ->
+            if (!name.startsWith("policy")) return@mapNotNull null
+            val dir = "$policies/$name"
+            val affected = onlineCores(read("$dir/affected_cpus")?.trim()?.replace(whitespace, ","))
+            if (affected.isEmpty() || (online.isNotEmpty() && affected.none { it in online })) null
+            else frequency(dir)
+        }.maxOrNull()
     }
 
-    fun nextPoll(): Long? = listOf(nextTemp, nextCpu, nextGpu).filter { it > 0 }.minOrNull()
+    private val gpuDevices by lazy {
+        val gpuName = Regex("(?:^|[.:_-])gpu(?:freq)?[0-9]*$", RegexOption.IGNORE_CASE)
+        devfreq.filter { name ->
+            name.contains("mali", true) || gpuName.containsMatchIn(name) || name == "kgsl-3d0"
+        }
+    }
+    private val gpuFrequencyPaths by lazy {
+        buildList {
+            add("/sys/class/kgsl/kgsl-3d0/gpuclk")
+            add("/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq")
+            for (name in gpuDevices) add("/sys/class/devfreq/$name/cur_freq")
+            add("/sys/class/misc/mali0/device/clock")
+            add("/sys/kernel/gpu/gpu_clock")
+        }
+    }
+
+    private val temp = Probe(4_000L) {
+        zones.mapNotNull { parseCpuCelsius(read(it)) }.maxOrNull() ?: fallbackTemp()
+    }.takeIf { ClockMetric.CPU_TEMP in metrics }
+    private val cpu = Probe(available = { lastCpu != null }) { readCpu() }
+        .takeIf { ClockMetric.CPU_USAGE in metrics }
+    private val gpu = Probe {
+        gpuLoadNode.sample(gpuPaths) { parseGpuUsage(read(it), pair = it.endsWith("/gpubusy")) }
+    }.takeIf { ClockMetric.GPU_USAGE in metrics }
+    private val cpuFreq = Probe { readCpuFrequency() }.takeIf { ClockMetric.CPU_FREQ in metrics }
+    private val gpuFreq = Probe {
+        gpuFrequencyNode.sample(gpuFrequencyPaths) { gpuMHz(read(it)) }
+    }.takeIf { ClockMetric.GPU_FREQ in metrics }
+    private val memory = Probe { readMemory() }.takeIf {
+        ClockMetric.MEMORY_AVAILABLE in metrics || ClockMetric.MEMORY_USAGE in metrics
+    }
+    private val current = Probe { readCurrent()?.takeIf(::validCurrent) }.takeIf { ClockMetric.POWER in metrics }
+    private val probes = listOfNotNull(temp, cpu, gpu, cpuFreq, gpuFreq, memory, current)
+
+    // Merge with the latest voltage and charge direction on the monitor thread.
+    val currentMicroamps: Int? get() = current?.value
+
+    fun sample(now: Long): ClockReadings {
+        probes.forEach { it.update(now) }
+        return ClockReadings(
+            cpuTemp = temp?.value, cpuUsage = cpu?.value, gpuUsage = gpu?.value,
+            cpuFreq = cpuFreq?.value, gpuFreq = gpuFreq?.value,
+            memoryAvailable = memory?.value?.availableMiB?.takeIf { ClockMetric.MEMORY_AVAILABLE in metrics },
+            memoryUsage = memory?.value?.usedPercent?.takeIf { ClockMetric.MEMORY_USAGE in metrics }
+        )
+    }
+
+    fun nextPoll(): Long? = probes.minOfOrNull { it.next }
+
+    /** Slow down only the missing source. CPU usage also needs a second sample to warm up. */
+    private class Probe<T>(
+        private val period: Long = CLOCK_SAMPLE_MS,
+        private val available: (T?) -> Boolean = { it != null },
+        private val read: () -> T?
+    ) {
+        var next = 0L
+            private set
+        var value: T? = null
+            private set
+
+        fun update(now: Long) {
+            if (now < next) return
+            value = try { read() } catch (_: SecurityException) { null }
+            next = now + if (available(value)) period else 30_000L
+        }
+    }
 }

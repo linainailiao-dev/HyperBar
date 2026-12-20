@@ -18,7 +18,9 @@ internal class CarTitleTracker {
         val changedItem = queueId != null && newQueueId != null && queueId != newQueueId
         val restarted = positionMs < 1000L && lastPosition - positionMs > 1000L
         val lyric = titleChanged && playing && sameSongFields && !changedId && !changedItem && !restarted
-        if (titleChanged && !lyric) {
+        // A standard TITLE frame may announce another queue item of the same recording.
+        // Replace the pair together so an absent field cannot retain the previous item’s ID.
+        if (!lyric && (titleChanged || changedId || changedItem || restarted)) {
             mediaId = newMediaId
             queueId = newQueueId
         } else {

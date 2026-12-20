@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -34,6 +35,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -42,7 +44,8 @@ import com.hyperlyric.status.common.ipc.SystemUiStatus
 import com.hyperlyric.status.common.ui.ConfigSliderRow
 import com.hyperlyric.status.common.ui.ConfigSwitchRow
 import com.hyperlyric.status.common.ui.SectionCard
-import com.hyperlyric.status.notifgrid.model.NotifGridMode
+import com.hyperlyric.status.common.model.NotifGridMode
+import com.hyperlyric.status.statusgrid.hook.StatusIconGridPlan
 import com.hyperlyric.status.statusgrid.model.StatusIconGridConfig
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -213,6 +216,7 @@ internal fun ComposeStatusIconGridPreviewStrip(
     count: Int,
     config: StatusIconGridConfig,
     islandShowing: Boolean,
+    plan: StatusIconGridPlan,
     fgColor: Color,
     pillBg: Color,
     pillBorder: Color
@@ -249,94 +253,41 @@ internal fun ComposeStatusIconGridPreviewStrip(
         return
     }
 
-    if (config.mode == NotifGridMode.SMART_HYBRID && items.size == 1) {
+    if (plan.clusters == 0) return
+    val density = LocalDensity.current.density
+    if (plan.singleFullIcon) {
         Box(
-            modifier = Modifier
-                .size(14.dp)
-                .clip(RoundedCornerShape(3.5.dp))
-                .background(fgColor.copy(alpha = 0.18f)),
+            modifier = Modifier.size((plan.fullIconSizePx / density).dp)
+                .clip(RoundedCornerShape(3.5.dp)).background(fgColor.copy(alpha = 0.18f)),
             contentAlignment = Alignment.Center
         ) {
             Text(items[0], color = fgColor, fontSize = 7.5.sp, fontWeight = FontWeight.Bold)
         }
         return
     }
-
-    val usePill = config.mode == NotifGridMode.PILL_2X2 || config.mode == NotifGridMode.SINGLE_BADGE
-    val miniDp = config.miniIconSizeDp.dp
-    val cellGap = config.cellGapDp.dp
-    val groupGap = config.groupGapDp.dp
-
-    if (config.mode == NotifGridMode.SINGLE_BADGE) {
-        val hasMore = items.size > 4
-        val chunk = if (hasMore) items.take(3) else items
-        val moreLabel = if (items.size - 3 > 9) "9+" else "+${items.size - 3}"
-        StatusClusterBox(
-            chunk = chunk,
-            moreBadgeText = if (hasMore) moreLabel else null,
-            usePill = true,
-            compactTwo = config.compactTwoIcons && !hasMore && chunk.size <= 2,
-            miniDp = miniDp,
-            cellGap = cellGap,
-            fgColor = fgColor,
-            pillBg = pillBg,
-            pillBorder = pillBorder
-        )
-        return
-    }
-
-    val effectiveMaxGroups = if (islandShowing && config.avoidIsland) {
-        min(config.maxGroups.coerceIn(1, 3), 1)
-    } else {
-        config.maxGroups.coerceIn(1, 3)
-    }
-    val maxShown = effectiveMaxGroups * 4
-    val shown = items.take(maxShown)
-    val overflow = (items.size - shown.size).coerceAtLeast(0)
-
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(groupGap),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        for (i in shown.indices step 4) {
-            val isLast = i + 4 >= shown.size
-            val inlineOverflow = isLast && overflow > 0 && islandShowing && config.avoidIsland
-            val chunk = if (inlineOverflow) shown.subList(i, min(i + 3, shown.size))
-            else shown.subList(i, min(i + 4, shown.size))
-            val badgeText = if (inlineOverflow) {
-                val extra = items.size - (effectiveMaxGroups * 4 - 1)
-                if (extra > 9) "9+" else "+$extra"
-            } else {
-                null
-            }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        repeat(plan.clusters) { index ->
+            if (index > 0) Spacer(Modifier.width((plan.groupGapPx / density).dp))
+            val inline = index == plan.clusters - 1 && plan.useSingleCellOverflow
+            val start = index * 4
             StatusClusterBox(
-                chunk = chunk,
-                moreBadgeText = badgeText,
-                usePill = usePill,
-                compactTwo = config.compactTwoIcons && !inlineOverflow && chunk.size <= 2,
-                miniDp = miniDp,
-                cellGap = cellGap,
+                chunk = items.subList(start, min(items.size, start + if (inline) 3 else 4)),
+                moreBadgeText = plan.overflowText.takeIf { inline },
+                plan = plan,
                 fgColor = fgColor,
                 pillBg = pillBg,
                 pillBorder = pillBorder
             )
         }
-        if (overflow > 0 && !(islandShowing && config.avoidIsland)) {
+        if (plan.overflowBadgeW > 0f) {
+            val gap = plan.groupGapPx * 0.7f
+            Spacer(Modifier.width((gap / density).dp))
             Box(
-                modifier = Modifier
-                    .height(13.dp)
-                    .clip(RoundedCornerShape(99.dp))
-                    .background(pillBg)
-                    .padding(horizontal = 4.dp),
+                modifier = Modifier.width(((plan.overflowBadgeW - gap) / density).dp)
+                    .height(13.5.dp).clip(RoundedCornerShape(99.dp)).background(pillBg),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = "+$overflow",
-                    color = fgColor,
-                    fontSize = 7.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    lineHeight = 8.sp
-                )
+                Text(plan.overflowText, color = fgColor, fontSize = 8.sp, fontWeight = FontWeight.Bold, lineHeight = 8.sp)
             }
         }
     }
@@ -346,20 +297,20 @@ internal fun ComposeStatusIconGridPreviewStrip(
 private fun StatusClusterBox(
     chunk: List<String>,
     moreBadgeText: String?,
-    usePill: Boolean,
-    compactTwo: Boolean,
-    miniDp: Dp,
-    cellGap: Dp,
+    plan: StatusIconGridPlan,
     fgColor: Color,
     pillBg: Color,
     pillBorder: Color
 ) {
-    val boxMod = if (usePill) {
+    val density = LocalDensity.current.density
+    val miniDp = (plan.miniPx / density).dp
+    val cellGap = (plan.cellGapPx / density).dp
+    val boxMod = if (plan.drawPill) {
         Modifier
             .clip(RoundedCornerShape(5.dp))
             .background(pillBg)
             .border(0.75.dp, pillBorder, RoundedCornerShape(5.dp))
-            .padding(2.dp)
+            .padding(horizontal = (plan.pillPadH / density).dp, vertical = (plan.pillPadV / density).dp)
     } else {
         Modifier
     }
@@ -372,7 +323,7 @@ private fun StatusClusterBox(
             StatusMiniCell(chunk.getOrNull(0), null, miniDp, fgColor, pillBg)
             StatusMiniCell(chunk.getOrNull(1), null, miniDp, fgColor, pillBg)
         }
-        if (!compactTwo) {
+        if (!plan.compactRow) {
             Row(horizontalArrangement = Arrangement.spacedBy(cellGap)) {
                 StatusMiniCell(chunk.getOrNull(2), null, miniDp, fgColor, pillBg)
                 StatusMiniCell(chunk.getOrNull(3), moreBadgeText, miniDp, fgColor, pillBg)

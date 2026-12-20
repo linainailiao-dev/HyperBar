@@ -1,5 +1,8 @@
 package com.hyperlyric.status.combinedstatus.hook
 
+import android.view.View
+import com.hyperlyric.status.common.hook.HookBridge
+import com.hyperlyric.status.common.systemui.DarkAreaResolver
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
@@ -11,6 +14,62 @@ class BatteryTintResolverTest {
     private val hyperDarkIcon = 0xBF000000.toInt()  // dark_mode_icon_color_single_tone (dark icons on light bg)
     private val opaqueBlack = 0xFF000000.toInt()
     private val opaqueWhite = 0xFFFFFFFF.toInt()
+
+    private object CollectionDispatcher {
+        @JvmStatic fun isInAreas(areas: Collection<*>, view: View?) = view != null || areas.isEmpty()
+    }
+
+    private object ArrayDispatcher {
+        @JvmStatic fun isInAreas(areas: ArrayList<*>, view: View?) = view != null || areas.isEmpty()
+    }
+
+    private object ListDispatcher {
+        @JvmStatic fun isInAreas(areas: List<*>, view: View?) = view != null || areas.isEmpty()
+        @JvmStatic fun getTint(areas: List<*>, view: View?, tint: Int) = if (isInAreas(areas, view)) tint else -1
+    }
+
+    @Test fun darkAreaLookupSharesPositiveAndNegativeBridgeCaches() {
+        val dispatchers = listOf(CollectionDispatcher::class.java, ArrayDispatcher::class.java, ListDispatcher::class.java)
+        fun checkSignatures() {
+            for (dispatcher in dispatchers) {
+                val method = requireNotNull(DarkAreaResolver.find(dispatcher, "isInAreas"))
+                assertEquals(false, method.invoke(null, arrayListOf(1), null))
+                assertEquals(true, method.invoke(null, arrayListOf<Int>(), null))
+            }
+            val getTint = requireNotNull(DarkAreaResolver.find(ListDispatcher::class.java, "getTint", Integer.TYPE))
+            assertEquals(42, getTint.invoke(null, arrayListOf<Int>(), null, 42))
+            assertNull(DarkAreaResolver.find(ListDispatcher::class.java, "missing"))
+        }
+        checkSignatures()
+        val scans = HookBridge.methodScans.get()
+        checkSignatures()
+        assertEquals(scans, HookBridge.methodScans.get())
+    }
+
+    @Test fun stableFramesReuseSampleWhileMovesCallbacksAndFadesResampleImmediately() {
+        var reads = 0
+        var tint = opaqueWhite
+        val cache = BatteryTintCache { reads++; tint }
+        fun frame(dirty: Boolean = false, x: Int = 100, alpha: Float = 1f, shared: Int = 0) =
+            cache.sample(dirty, x, 4, 60, 60, alpha, shared)
+
+        repeat(120) { assertEquals(opaqueWhite, frame(dirty = it % 30 == 0)) }
+        assertEquals(4, reads)
+        tint = opaqueBlack
+        assertEquals(opaqueBlack, frame(x = 101))
+        repeat(12) {
+            tint += 0x00010101
+            assertEquals(tint, frame(x = 101))
+        }
+        assertEquals(17, reads)
+        repeat(30) { frame(x = 101) }
+        assertEquals(18, reads)
+        frame(x = 101, alpha = .5f)
+        frame(x = 101, alpha = .5f, shared = hyperDarkIcon)
+        assertEquals(20, reads)
+        tint = opaqueWhite
+        assertEquals(opaqueWhite, frame(dirty = true, x = 101, alpha = .5f, shared = hyperDarkIcon))
+    }
 
     @Test
     fun hyperOsControlCenterWhiteIconsResolveToWhiteEvenWhenHomeBarIsBlack() {

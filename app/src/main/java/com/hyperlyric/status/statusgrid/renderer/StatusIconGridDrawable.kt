@@ -13,7 +13,6 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.util.SparseArray
-import com.hyperlyric.status.notifgrid.model.NotifGridMode
 import com.hyperlyric.status.statusgrid.hook.StatusIconGridPlan
 import com.hyperlyric.status.statusgrid.model.StatusIconGridConfig
 import kotlin.math.ceil
@@ -88,11 +87,7 @@ internal class StatusIconGridDrawable(private val density: Float) : Drawable() {
             tintColor = nextTint
             updateTintPaints()
         }
-        badgeLabel = if (plan.overflowCount > 0) {
-            if (plan.overflowCount > 9) "9+" else "+${plan.overflowCount}"
-        } else {
-            ""
-        }
+        badgeLabel = plan.overflowText
         invalidateSelf()
         return true
     }
@@ -135,15 +130,15 @@ internal class StatusIconGridDrawable(private val density: Float) : Drawable() {
         try {
             val centerY = b.height() / 2f
             if (plan.singleFullIcon) {
-                val size = min(b.width(), b.height()).toFloat().coerceAtMost(15.5f * density)
+                val size = min(b.width(), b.height()).toFloat().coerceAtMost(plan.fullIconSizePx)
                 val x = (b.width() - size) / 2f
                 val y = centerY - size / 2f
                 drawIconItem(canvas, icons[0], x, y, size)
                 return
             }
 
-            val usePill = config.mode == NotifGridMode.PILL_2X2
-            val isSingleCompactRow = icons.size == 2 && config.compactTwoIcons && plan.clusters == 1
+            val usePill = plan.drawPill
+            val isSingleCompactRow = plan.compactRow
             var cursorX = 0f
             var iconCursor = 0
 

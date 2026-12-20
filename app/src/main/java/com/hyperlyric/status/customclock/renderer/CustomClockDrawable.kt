@@ -39,6 +39,8 @@ internal fun clockSlotBounds(left: Float, right: Float, dx: Float, align: ClockA
 
 internal data class ClockStageMetrics(val boxes: List<ClockBox>, val width: Float, val origin: Float)
 
+internal sealed class MeasuredClockBlock(val width: Float, val height: Float)
+
 internal fun computeAutoClockWidthPx(
     contentMinX: Float,
     contentMaxX: Float,
@@ -84,6 +86,10 @@ class CustomClockDrawable : Drawable() {
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
+    private val chartPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
     private val pillRect = RectF()
     private val typefaceCache = HashMap<Int, Typeface>(12)
     private val calendar = Calendar.getInstance()
@@ -93,17 +99,23 @@ class CustomClockDrawable : Drawable() {
         val width: Float,
         val sizePx: Float,
         val typeface: Typeface,
+        val baselineOffset: Float,
         val color: ResolvedColor
     )
 
+    private class MeasuredText(
+        val lines: List<Pair<List<TextRun>, Float>>,
+        maxLineW: Float,
+        val lineHeight: Float
+    ) : MeasuredClockBlock(maxLineW, lineHeight * lines.size)
+
     private class MeasuredLayer(
         val layer: CompiledClockLayer,
-        val lines: List<Pair<List<TextRun>, Float>>,
-        val maxLineW: Float,
-        val lineHeight: Float,
-        val totalTextH: Float,
+        val block: MeasuredClockBlock,
         val relBlockLeft: Float
     )
+
+    private val scenes = ClockSceneCache(::measureContent, ::layoutScene)
 
     private class MeasuredScene(
         val layers: List<MeasuredLayer>,
@@ -122,20 +134,24 @@ class CustomClockDrawable : Drawable() {
         }
     }
 
-    private fun measureScene(d: Float, nowMs: Long): MeasuredScene {
-        if (config.layers.isEmpty()) return MeasuredScene(emptyList(), 0f, 0f)
-        val tz = TimeZone.getDefault()
-        if (calendar.timeZone.id != tz.id) calendar.timeZone = tz
+    private fun measureScene(d: Float, nowMs: Long): MeasuredScene =
+        scenes.get(config, d, nowMs, TimeZone.getDefault(), readings)
+
+    private fun measureContent(
+        config: CompiledClockConfig, d: Float, nowMs: Long, zone: TimeZone, readings: ClockReadings
+    ): List<MeasuredClockBlock?> {
+        calendar.timeZone = zone
         calendar.timeInMillis = nowMs
-
         val scale = config.scale
-        val measured = ArrayList<MeasuredLayer>(config.layers.size)
-        var minX = Float.POSITIVE_INFINITY
-        var maxX = Float.NEGATIVE_INFINITY
-
-        for (layer in config.layers) {
+        return config.layers.map { layer ->
+            if (!layer.isVisible(readings)) return@map null
+            val hot = layer.hotColor(readings)
+            val chart = layer.chart
+            if (chart != null) {
+                return@map MeasuredClockChart(chart, layer.type, readings, d * scale, hot ?: layer.baseColor)
+            }
             val rawText = CustomClockFormatter.formatLayer(layer, calendar, readings)
-            if (rawText.isEmpty()) continue
+            if (rawText.isBlank()) return@map null
 
             val lines = rawText.split('\n')
             val baseSizePx = layer.sizeDp * d * scale
@@ -177,7 +193,8 @@ class CustomClockDrawable : Drawable() {
                     textPaint.typeface = tf
                     textPaint.letterSpacing = if (sizePx > 0f) (layer.letterSpacing * d * scale) / sizePx else 0f
                     val cw = textPaint.measureText(chStr)
-                    runs.add(TextRun(chStr, cw, sizePx, tf, matchedColor ?: layer.baseColor))
+                    val baselineOffset = (textPaint.ascent() + textPaint.descent()) / 2f
+                    runs.add(TextRun(chStr, cw, sizePx, tf, baselineOffset, hot ?: matchedColor ?: layer.baseColor))
                     lineW += cw
                     visIndex++
                     i += Character.charCount(cp)
@@ -186,17 +203,27 @@ class CustomClockDrawable : Drawable() {
                 measuredLines.add(runs to lineW)
             }
 
-            val lineHeight = baseSizePx * 1.08f
-            val totalTextH = lineHeight * measuredLines.size
+            MeasuredText(measuredLines, maxLineW, baseSizePx * 1.08f)
+        }
+    }
+
+    private fun layoutScene(config: CompiledClockConfig, d: Float, content: List<MeasuredClockBlock?>): MeasuredScene {
+        val scale = config.scale
+        val measured = ArrayList<MeasuredLayer>(config.layers.size)
+        var minX = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+
+        for ((index, layer) in config.layers.withIndex()) {
+            val block = content[index] ?: continue
             val relAnchorX = layer.oxDp * d * scale
             val relBlockLeft = when (layer.anchor) {
                 ClockAnchor.LEFT -> relAnchorX
-                ClockAnchor.CENTER -> relAnchorX - maxLineW / 2f
-                ClockAnchor.RIGHT -> relAnchorX - maxLineW
+                ClockAnchor.CENTER -> relAnchorX - block.width / 2f
+                ClockAnchor.RIGHT -> relAnchorX - block.width
             }
             val pillPadX = (layer.pill?.padXDp ?: 0f) * d * scale
             val left = relBlockLeft - pillPadX
-            val right = relBlockLeft + maxLineW + pillPadX
+            val right = relBlockLeft + block.width + pillPadX
             if (config.autoWidth && layer.restXDp != null) {
                 val slot = clockSlotBounds(left, right, (layer.oxDp - layer.restXDp) * d * scale, config.align)
                 minX = min(minX, slot.start)
@@ -206,16 +233,7 @@ class CustomClockDrawable : Drawable() {
                 maxX = max(maxX, right)
             }
 
-            measured.add(
-                MeasuredLayer(
-                    layer = layer,
-                    lines = measuredLines,
-                    maxLineW = maxLineW,
-                    lineHeight = lineHeight,
-                    totalTextH = totalTextH,
-                    relBlockLeft = relBlockLeft
-                )
-            )
+            measured.add(MeasuredLayer(layer, block, relBlockLeft))
         }
 
         if (measured.isEmpty()) return MeasuredScene(emptyList(), 0f, 0f)
@@ -230,13 +248,13 @@ class CustomClockDrawable : Drawable() {
         val width = desiredWidthPx(d, scene).toFloat()
         val origin = resolveClockOriginX(-width / 2f, width, config.align, config.autoWidth,
             scene.minX, scene.maxX, AUTO_WIDTH_EDGE_PAD_DP * d)
-        val boxes = scene.layers.map { block ->
-            val layer = block.layer
+        val boxes = scene.layers.map { measured ->
+            val layer = measured.layer
             val padX = layer.pill?.padXDp ?: 0f
-            val halfHeight = block.totalTextH / (2f * unit) + (layer.pill?.padYDp ?: 0f)
+            val halfHeight = measured.block.height / (2f * unit) + (layer.pill?.padYDp ?: 0f)
             ClockBox(
-                layer.nodeId, block.relBlockLeft / unit - padX, layer.oyDp - halfHeight,
-                (block.relBlockLeft + block.maxLineW) / unit + padX, layer.oyDp + halfHeight
+                layer.nodeId, measured.relBlockLeft / unit - padX, layer.oyDp - halfHeight,
+                (measured.relBlockLeft + measured.block.width) / unit + padX, layer.oyDp + halfHeight
             )
         }
         return ClockStageMetrics(boxes, width, origin)
@@ -246,6 +264,14 @@ class CustomClockDrawable : Drawable() {
     fun desiredWidthPx(dens: Float = density, nowMs: Long = nowMsProvider()): Int {
         val d = dens.coerceAtLeast(1f)
         return desiredWidthPx(d, if (config.autoWidth) measureScene(d, nowMs) else null)
+    }
+
+    /** The native status clock keeps its original width when every layer is hidden or blank. */
+    internal fun replacementWidthPx(nowMs: Long): Int? {
+        if (!config.hasDisplayContent) return null
+        val d = density.coerceAtLeast(1f)
+        val scene = measureScene(d, nowMs)
+        return if (scene.layers.isEmpty()) null else desiredWidthPx(d, scene)
     }
 
     private fun desiredWidthPx(d: Float, scene: MeasuredScene?): Int {
@@ -285,7 +311,9 @@ class CustomClockDrawable : Drawable() {
         width: Float,
         height: Float,
         nowMs: Long = nowMsProvider()
-    ) = drawInto(canvas, left, top, width, height, nowMs, null)
+    ) {
+        drawInto(canvas, left, top, width, height, nowMs, null)
+    }
 
     internal fun drawInto(
         canvas: Canvas,
@@ -295,11 +323,11 @@ class CustomClockDrawable : Drawable() {
         height: Float,
         nowMs: Long,
         transition: Transition?
-    ) {
-        if (config.layers.isEmpty()) return
+    ): Boolean {
+        if (!config.hasDisplayContent) return false
         val d = density.coerceAtLeast(1f)
         val scene = measureScene(d, nowMs)
-        if (scene.layers.isEmpty()) return
+        if (scene.layers.isEmpty()) return false
 
         val scale = config.scale
         val centerY = top + height / 2f
@@ -324,16 +352,18 @@ class CustomClockDrawable : Drawable() {
                     transition.apply(canvas, left + width / 2f, centerY, 0f, 0f)
                 } else {
                     transition.apply(
-                        canvas, originX + time.relBlockLeft + time.maxLineW / 2f,
-                        centerY + time.layer.oyDp * d * scale, time.maxLineW, time.layer.sizeDp * d * scale
+                        canvas, originX + time.relBlockLeft + time.block.width / 2f,
+                        centerY + time.layer.oyDp * d * scale, time.block.width, time.layer.sizeDp * d * scale
                     )
                 }
             }
             for (ml in scene.layers) {
                 val layer = ml.layer
+                val block = ml.block
                 val alphaByte = (layer.opacity.coerceIn(0f, 1f) * opacity * 255f).roundToInt()
                 val blockLeft = originX + ml.relBlockLeft
                 val blockCenterY = centerY + layer.oyDp * d * scale
+                val blockTop = blockCenterY - block.height / 2f
 
                 layer.pill?.let { pill ->
                     val px = pill.padXDp * d * scale
@@ -341,33 +371,40 @@ class CustomClockDrawable : Drawable() {
                     val rad = pill.radiusDp * d * scale
                     pillRect.set(
                         blockLeft - px,
-                        blockCenterY - ml.totalTextH / 2f - py,
-                        blockLeft + ml.maxLineW + px,
-                        blockCenterY + ml.totalTextH / 2f + py
+                        blockTop - py,
+                        blockLeft + block.width + px,
+                        blockTop + block.height + py
                     )
                     applyFill(bgPaint, pill.bgColor, pillRect.left, pillRect.right, alphaByte)
                     canvas.drawRoundRect(pillRect, rad, rad, bgPaint)
                 }
 
-                val blockTop = blockCenterY - ml.totalTextH / 2f
-                for ((li, linePair) in ml.lines.withIndex()) {
+                if (block is MeasuredClockChart) {
+                    val local = canvas.save()
+                    canvas.translate(blockLeft, blockTop)
+                    applyFill(bgPaint, block.track, 0f, block.width, alphaByte)
+                    applyFill(chartPaint, block.color, 0f, block.width, alphaByte)
+                    block.draw(canvas, bgPaint, chartPaint)
+                    canvas.restoreToCount(local)
+                    continue
+                }
+                if (block !is MeasuredText) continue
+                for ((li, linePair) in block.lines.withIndex()) {
                     val (runs, lineW) = linePair
                     var x = when (layer.anchor) {
                         ClockAnchor.LEFT -> blockLeft
-                        ClockAnchor.CENTER -> blockLeft + (ml.maxLineW - lineW) / 2f
-                        ClockAnchor.RIGHT -> blockLeft + (ml.maxLineW - lineW)
+                        ClockAnchor.CENTER -> blockLeft + (block.width - lineW) / 2f
+                        ClockAnchor.RIGHT -> blockLeft + (block.width - lineW)
                     }
-                    val rowCenterY = blockTop + li * ml.lineHeight + ml.lineHeight / 2f
+                    val rowCenterY = blockTop + li * block.lineHeight + block.lineHeight / 2f
                     for (run in runs) {
                         textPaint.textSize = run.sizePx
                         textPaint.typeface = run.typeface
                         textPaint.letterSpacing = if (run.sizePx > 0f) (layer.letterSpacing * d * scale) / run.sizePx else 0f
                         val gradStart = if (run.color is ResolvedColor.Gradient) blockLeft else x
-                        val gradEnd = if (run.color is ResolvedColor.Gradient) max(blockLeft + 1f, blockLeft + ml.maxLineW) else x + run.width
+                        val gradEnd = if (run.color is ResolvedColor.Gradient) max(blockLeft + 1f, blockLeft + block.width) else x + run.width
                         applyFill(textPaint, run.color, gradStart, gradEnd, alphaByte)
-                        val fm = textPaint.fontMetrics
-                        val baseline = rowCenterY - (fm.ascent + fm.descent) / 2f
-                        canvas.drawText(run.text, x, baseline, textPaint)
+                        canvas.drawText(run.text, x, rowCenterY - run.baselineOffset, textPaint)
                         x += run.width
                     }
                 }
@@ -375,8 +412,10 @@ class CustomClockDrawable : Drawable() {
         } finally {
             textPaint.shader = null
             bgPaint.shader = null
+            chartPaint.shader = null
             canvas.restoreToCount(save)
         }
+        return true
     }
 
     private fun applyFill(paint: Paint, color: ResolvedColor, startX: Float, endX: Float, alphaByte: Int) {
@@ -418,6 +457,7 @@ class CustomClockDrawable : Drawable() {
     override fun setColorFilter(colorFilter: ColorFilter?) {
         textPaint.colorFilter = colorFilter
         bgPaint.colorFilter = colorFilter
+        chartPaint.colorFilter = colorFilter
         invalidateSelf()
     }
 

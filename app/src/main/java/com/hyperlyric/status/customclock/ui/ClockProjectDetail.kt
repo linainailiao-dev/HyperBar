@@ -41,11 +41,11 @@ private fun ClockProject.wallpaper() =
 internal class ProjectPreview(val drawable: CustomClockDrawable, val wallpaper: PreviewWallpaper, time: State<Long>) {
     val ink = if (wallpaper.darkText) Color(0xFF12151D) else Color.White
     val brush = Brush.linearGradient(wallpaper.colors)
-    private val seconds = drawable.config.hasSeconds
+    private val period = drawable.config.tickPeriodMs
     val now by derivedStateOf(structuralEqualityPolicy()) {
-        if (seconds) time.value else time.value / 60_000L * 60_000L
+        if (period == 0L) 0L else time.value / period * period
     }
-    val width by derivedStateOf(structuralEqualityPolicy()) { drawable.desiredWidthPx(nowMs = now).toFloat() }
+    val width by derivedStateOf(structuralEqualityPolicy()) { drawable.replacementWidthPx(now)?.toFloat() ?: 0f }
     init { drawable.systemTintColor = ink.toArgb() }
 }
 
@@ -58,8 +58,15 @@ internal fun rememberProjectPreview(
     return remember(project.graph, clock, pxPerDp, wallpaper, charging) {
         val drawable = CustomClockDrawable().apply {
             config = CustomClockCompiler.compile(project.graph, charging)
-            readings = ClockReadings(ClockMetric.CPU_TEMP.example, ClockMetric.BATTERY_TEMP.example,
-                ClockMetric.CPU_USAGE.example, ClockMetric.GPU_USAGE.example, charging)
+            // Gallery thumbnails never start one sampler per project. Label these as examples.
+            readings = ClockReadings(
+                cpuTemp = ClockMetric.CPU_TEMP.example, batteryTemp = ClockMetric.BATTERY_TEMP.example,
+                cpuUsage = ClockMetric.CPU_USAGE.example, gpuUsage = ClockMetric.GPU_USAGE.example,
+                charging = charging, power = if (charging) 126 else ClockMetric.POWER.example,
+                memoryAvailable = ClockMetric.MEMORY_AVAILABLE.example, memoryUsage = ClockMetric.MEMORY_USAGE.example,
+                cpuFreq = ClockMetric.CPU_FREQ.example, gpuFreq = ClockMetric.GPU_FREQ.example,
+                refreshRate = ClockMetric.REFRESH_RATE.example
+            )
             density = pxPerDp
         }
         ProjectPreview(drawable, wallpaper, clock)
@@ -77,8 +84,14 @@ internal fun ProjectArtwork(preview: ProjectPreview, modifier: Modifier, badges:
     Box(modifier.clip(RoundedCornerShape(15.dp)).background(preview.brush)
         .padding(start = 8.dp, end = 8.dp, top = if (badges) 22.dp else 0.dp),
         contentAlignment = Alignment.Center) {
-        if (preview.drawable.config.layers.isEmpty()) {
-            Text("未连接输出", style = MaterialTheme.typography.labelMedium, color = preview.ink.copy(alpha = .7f))
+        if (preview.width <= 0f) {
+            val config = preview.drawable.config
+            val message = when {
+                config.layers.isEmpty() -> "未连接输出"
+                !config.hasDisplayContent -> "显示内容为空"
+                else -> "当前条件下已隐藏"
+            }
+            Text(message, style = MaterialTheme.typography.labelMedium, color = preview.ink.copy(alpha = .7f))
         } else Canvas(Modifier.matchParentSize()) {
             val w = preview.width
             val zoom = minOf(size.width / w, size.height / 34.dp.toPx(), 3.5f)
@@ -102,7 +115,7 @@ private fun StatusBarSample(preview: ProjectPreview, lyric: Boolean, charging: B
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         Row(Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Canvas(Modifier.width((preview.width / preview.drawable.density).dp).height(30.dp).clipToBounds()) {
+            if (preview.width > 0f) Canvas(Modifier.width((preview.width / preview.drawable.density).dp).height(30.dp).clipToBounds()) {
                 preview.drawable.drawInto(drawContext.canvas.nativeCanvas, 0f, 0f, preview.width, size.height, preview.now)
             }
             if (lyric) Text("♪  听见风的声音", color = preview.ink.copy(alpha = .8f), fontSize = 11.sp,
@@ -150,17 +163,19 @@ internal fun ClockProjectDetail(
                 FilterChip(lyric, { lyric = !lyric }, { Text("歌词") })
             }
             val dpWidth = "%.1f".format(preview.width / preview.drawable.density)
-            Text("实际占宽 $dpWidth dp  ·  ${project.graph.nodes.size} 节点  ·  ${compiled.layers.size} 图层",
+            Text("预览占宽 $dpWidth dp  ·  ${project.graph.nodes.size} 节点  ·  ${compiled.layers.size} 图层",
                 style = MaterialTheme.typography.titleSmall)
             if (compiled.layers.isEmpty()) Text("请先编辑蓝图，连接状态栏输出。", color = colors.error,
                 style = MaterialTheme.typography.bodySmall)
-            else if (compiled.metrics.isNotEmpty()) Text("温度和占用率使用示例值。",
+            else if (!compiled.hasDisplayContent) Text("请先填写文字或时间格式。", color = colors.error,
+                style = MaterialTheme.typography.bodySmall)
+            else if (compiled.metrics.isNotEmpty()) Text("监测数值为示例，进入编辑器可查看本机读数。",
                 color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             Text("创建于  ${date(project.createdAtMs)}\n修改于  ${date(project.updatedAtMs)}",
                 style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
             Row(Modifier.fillMaxWidth().padding(top = 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedButton(onEdit, Modifier.weight(1f)) { Text(if (project.draft == null) "编辑" else "编辑草稿") }
-                Button(onApply, Modifier.weight(1f), enabled = usage != ProjectUsage.ACTIVE && compiled.layers.isNotEmpty()) {
+                Button(onApply, Modifier.weight(1f), enabled = usage != ProjectUsage.ACTIVE && compiled.hasDisplayContent) {
                     Text(if (usage == ProjectUsage.ACTIVE) "使用中" else "应用")
                 }
             }

@@ -24,6 +24,11 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import com.hyperlyric.status.lyric.animation.Lyric3dMotion
 import com.hyperlyric.status.lyric.hook.IslandTransitionPolicy
+import com.hyperlyric.status.lyric.hook.LyricSlot
+import com.hyperlyric.status.lyric.hook.lyricParentLimitPx
+import com.hyperlyric.status.common.systemui.LyricSlotInfo
+import com.hyperlyric.status.common.systemui.minimumLyricSlotPx
+import com.hyperlyric.status.lyric.hook.resolveLyricSlot
 import com.hyperlyric.status.lyric.island.AlbumCoverThumbView
 import com.hyperlyric.status.lyric.island.AudioWaveView
 import com.hyperlyric.status.lyric.island.LeftIslandStyle
@@ -40,7 +45,7 @@ import kotlin.math.roundToInt
  * Uses zero XML/app resources so it runs natively inside com.android.systemui
  * as well as inside the companion app's live Compose preview.
  */
-class BilingualLyricView(context: Context) : FrameLayout(context) {
+class BilingualLyricView(context: Context) : FrameLayout(context), LyricSlotInfo {
 
     private val density = resources.displayMetrics.density
 
@@ -50,6 +55,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     private var playbackActive: Boolean = false
     private var baseTypeface: Typeface? = null
     private var availableSafeWidthPx: Int = Int.MAX_VALUE
+    private var orderedWidth = false
     private var islandActive: Boolean = false
     private var islandMaxWidthPx: Int = Int.MAX_VALUE
     private var screenInteractive: Boolean = true
@@ -130,7 +136,8 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     private var currentMain: String = ""
     private var currentSub: String = ""
     private var currentLineDurationMs: Long = 4000L
-    private var currentTrackLines: List<LyricLine> = emptyList()
+    private val displayInput = LyricDisplayInput()
+    private val currentTrackLines get() = displayInput.track
     private var currentLineIndex: Int = 0
     // Preserve a mid-line seed through pre-layout width changes, font updates and mode changes.
     private var lineProgress = 0f
@@ -261,16 +268,50 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         requestLayout()
     }
 
+    override val replacesClock: Boolean get() = config.hideClock
+    override val replacesNotifications: Boolean get() = config.hideNotificationIcons
+    override val hasLyricContent: Boolean get() = currentMain.isNotEmpty() ||
+        (config.animationMode != AnimationMode.VERTICAL_INFINITE && config.showTranslation && currentSub.isNotEmpty())
+    override val minimumSlotPx: Int
+        get() {
+            val li = config.leftIsland
+            if (!li.enabled) return minimumLyricSlotPx(density)
+            val cover = coverThumbView.layoutParams as LinearLayout.LayoutParams
+            val extra = if (li.showAlbumCover) cover.width + cover.marginEnd else 0
+            return minimumLyricSlotPx(density, paddingLeft + paddingRight + extra)
+        }
+
+    private val widthBudgetPx: Int
+        get() {
+            val configMaxW = (config.maxWidthDp * density).roundToInt()
+            val islandCapW = when {
+                !islandActive -> configMaxW
+                islandMaxWidthPx < Int.MAX_VALUE -> min(configMaxW, islandMaxWidthPx)
+                else -> min(configMaxW, (configMaxW * 0.72f).roundToInt().coerceAtLeast((72 * density).roundToInt()))
+            }
+            return min(islandCapW, availableSafeWidthPx).coerceAtLeast(0)
+        }
+
+    private val parentLimitPx: Int
+        get() = lyricParentLimitPx(orderedWidth, debugParentWidthPx, minimumSlotPx)
+
+    internal val lyricSlotState: LyricSlot
+        get() = resolveLyricSlot(hasLyricContent, minimumSlotPx, widthBudgetPx,
+            if (visibility == GONE) null else parentLimitPx)
+
     val debugSafeWidthPx: Int get() = availableSafeWidthPx
     val debugIslandMaxPx: Int get() = islandMaxWidthPx
     val debugIslandActive: Boolean get() = islandActive
     var debugParentWidthPx: Int = Int.MAX_VALUE
         private set
 
-    fun setAvailableSafeWidthPx(widthPx: Int) {
+    fun setAvailableSafeWidthPx(widthPx: Int) = setAvailableSafeWidthPx(widthPx, ordered = false)
+
+    internal fun setAvailableSafeWidthPx(widthPx: Int, ordered: Boolean) {
         val safe = widthPx.coerceAtLeast(0)
-        if (availableSafeWidthPx != safe) {
+        if (availableSafeWidthPx != safe || orderedWidth != ordered) {
             availableSafeWidthPx = safe
+            orderedWidth = ordered
             requestLayout()
         }
     }
@@ -348,9 +389,10 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         syncDisplayState()
     }
 
-    fun isDisplaying(): Boolean = screenInteractive && isAttachedToWindow && isShown && windowVisibility == VISIBLE
+    fun isDisplaying(): Boolean = screenInteractive && isAttachedToWindow && isShown && windowVisibility == VISIBLE &&
+        hasLyricContent && height > 0 && width >= minimumSlotPx && widthBudgetPx >= minimumSlotPx
 
-    fun needsContinuousProgress(): Boolean = config.animationMode != AnimationMode.VERTICAL_INFINITE &&
+    fun needsContinuousProgress(): Boolean = isDisplaying() && config.animationMode != AnimationMode.VERTICAL_INFINITE &&
         (currentLayer.mainLine.needsContinuousProgress() || currentLayer.subLine.needsContinuousProgress())
 
     private fun syncDisplayState(attached: Boolean = isAttachedToWindow) {
@@ -372,6 +414,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
+        if (changedView === this && visibility == GONE) debugParentWidthPx = Int.MAX_VALUE
         syncDisplayState()
     }
 
@@ -387,6 +430,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         super.onLayout(changed, left, top, right, bottom)
+        syncDisplayState()
         // Actual text overflow can change after a line swap, translation toggle or island resize.
         val continuous = needsContinuousProgress()
         if (continuous != continuousProgress) {
@@ -451,7 +495,8 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
             clearOutgoingAndAnimations()
             refreshVerticalTickerLines(resetScroll = prevMode != AnimationMode.VERTICAL_INFINITE)
         } else {
-            // Re-apply current text to reflect showTranslation / karaoke / marquee config changes immediately
+            if (prevMode == AnimationMode.VERTICAL_INFINITE) verticalTicker.setLines(emptyList(), 0, true)
+            // Re-apply the active line after mode, translation or marquee changes.
             if (currentMain.isNotEmpty() || currentSub.isNotEmpty()) {
                 currentLayer.setContent(
                     main = currentMain,
@@ -471,12 +516,14 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     }
 
     fun setTrackLinesForVerticalMode(lines: List<LyricLine>, startIndex: Int = 0) {
-        if (lines == currentTrackLines && startIndex == currentLineIndex) return
-        currentTrackLines = lines
+        val changed = lines !== currentTrackLines
+        if (!changed && startIndex == currentLineIndex) return
+        displayInput.useTrack(lines)
         currentLineIndex = startIndex
         if (config.animationMode == AnimationMode.DRUM_3D) stageContainer.invalidate()
         if (config.animationMode == AnimationMode.VERTICAL_INFINITE) {
-            refreshVerticalTickerLines(resetScroll = true)
+            if (changed) refreshVerticalTickerLines(resetScroll = true)
+            else verticalTicker.moveToLine(startIndex, resetScroll = !isDisplaying())
         }
     }
 
@@ -490,8 +537,9 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     ) {
         val cleanMain = main.trim()
         val cleanSub = sub.trim()
+        val changedOwner = lineIsTimed != isTimed
         val sameLine = cleanMain == currentMain && cleanSub == currentSub &&
-            lineIndex == currentLineIndex && lineIsTimed == isTimed
+            lineIndex == currentLineIndex && !changedOwner && (isTimed || currentTrackLines.isEmpty())
         if (!sameLine) {
             lineIsTimed = isTimed
             lineProgress = if (isTimed) 0f else 1f
@@ -502,26 +550,32 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         currentLineIndex = lineIndex
         currentLineDurationMs = durationMs.coerceAtLeast(800L)
 
+        if (!isTimed || currentTrackLines.isEmpty()) {
+            displayInput.useSingle(cleanMain, cleanSub, currentLineDurationMs)
+        }
         if (config.animationMode == AnimationMode.VERTICAL_INFINITE) {
             currentMain = cleanMain
             currentSub = cleanSub
-            if (currentTrackLines.isEmpty() && cleanMain.isNotEmpty()) {
-                verticalTicker.setLines(
-                    listOf(LyricLine(0L, durationMs, cleanMain, cleanSub)),
-                    startIndex = 0,
-                    resetScroll = !sameLine
-                )
+            if (!sameLine) {
+                syncDisplayState()
+                if (!hasLyricContent || width == 0) requestLayout()
+            }
+            if (currentTrackLines.isNotEmpty()) {
+                if (!sameLine || !animate) {
+                    // A hidden view cannot advance between adjacent playback events.
+                    verticalTicker.moveToLine(lineIndex, resetScroll = !animate || !isDisplaying())
+                }
             } else if (!sameLine) {
                 refreshVerticalTickerLines(resetScroll = true)
             }
-            requestLayout()
             return
         }
 
         if (sameLine) return
 
         val hadPrev = currentMain.isNotEmpty() || currentSub.isNotEmpty()
-        val shouldAnimate = animate && hadPrev && config.animationMode != AnimationMode.NONE && isDisplaying()
+        val shouldAnimate = animate && !changedOwner && hadPrev &&
+            config.animationMode != AnimationMode.NONE && isDisplaying()
 
         clearOutgoingAndAnimations()
 
@@ -531,6 +585,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
 
         currentMain = cleanMain
         currentSub = cleanSub
+        syncDisplayState()
         currentLayer.resetVisualState()
         currentLayer.setContent(
             main = cleanMain,
@@ -571,7 +626,9 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         cancelWidthAnimation()
         currentMain = ""
         currentSub = ""
-        currentTrackLines = emptyList()
+        syncDisplayState()
+        displayInput.useTrack(emptyList())
+        currentLineIndex = 0
         lineProgress = 0f
         lineCharProgress = -1f
         lineIsTimed = false
@@ -581,14 +638,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     }
 
     private fun refreshVerticalTickerLines(resetScroll: Boolean) {
-        val list = if (currentTrackLines.isNotEmpty()) {
-            currentTrackLines
-        } else if (currentMain.isNotEmpty()) {
-            listOf(LyricLine(0L, currentLineDurationMs, currentMain, currentSub))
-        } else {
-            emptyList()
-        }
-        verticalTicker.setLines(list, currentLineIndex, resetScroll)
+        verticalTicker.setLines(displayInput.lines, currentLineIndex, resetScroll)
     }
 
     private fun spawnOutgoingSnapshot() {
@@ -912,18 +962,13 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val configMaxW = (config.maxWidthDp * density).roundToInt()
-        val islandCapW = when {
-            !islandActive -> configMaxW
-            islandMaxWidthPx < Int.MAX_VALUE -> min(configMaxW, islandMaxWidthPx)
-            else -> min(configMaxW, (configMaxW * 0.72f).roundToInt().coerceAtLeast((72 * density).roundToInt()))
-        }
-        val effectiveMaxW = min(islandCapW, availableSafeWidthPx).coerceAtLeast(0)
+        val effectiveMaxW = widthBudgetPx
 
         val parentMode = MeasureSpec.getMode(widthMeasureSpec)
         val parentSize = MeasureSpec.getSize(widthMeasureSpec)
         debugParentWidthPx = if (parentMode == MeasureSpec.UNSPECIFIED) Int.MAX_VALUE else parentSize
-        val maxAllowedW = min(debugParentWidthPx, effectiveMaxW)
+        val parentCap = parentLimitPx
+        val maxAllowedW = min(parentCap, effectiveMaxW)
 
         val li = config.leftIsland
         var leftIslandExtrasW = 0
@@ -948,7 +993,7 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         val minDesiredW = if (li.enabled) {
             (leftIslandExtrasW + paddingLeft + paddingRight + (36f * density).roundToInt()).coerceAtMost(maxAllowedW)
         } else {
-            (28 * density).roundToInt()
+            minimumSlotPx
         }
 
         val desiredW = when {
@@ -962,8 +1007,8 @@ class BilingualLyricView(context: Context) : FrameLayout(context) {
         }
 
         // When SystemUI has not left a readable gap, do not let the capsule draw over icons.
-        val displayWidth = desiredW.takeIf { it >= (28 * density).roundToInt() } ?: 0
-        val physicalCapW = min(debugParentWidthPx, availableSafeWidthPx).coerceAtLeast(0)
+        val displayWidth = desiredW.takeIf { hasLyricContent && it >= minimumSlotPx } ?: 0
+        val physicalCapW = min(parentCap, availableSafeWidthPx).coerceAtLeast(0)
         val threshold = (IslandTransitionPolicy.WIDTH_ANIM_THRESHOLD_DP * density).roundToInt().coerceAtLeast(1)
         val canAnimateWidth = screenInteractive && isAttachedToWindow && visibility == VISIBLE
         if (animateNextWidthChange) {

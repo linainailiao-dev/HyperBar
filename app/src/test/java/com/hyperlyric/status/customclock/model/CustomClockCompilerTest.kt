@@ -106,30 +106,18 @@ class CustomClockCompilerTest {
     }
 
     @Test
-    fun savedStylesSupportSaveOverwriteDeleteAndCap() {
-        var cfg = CustomClockConfig()
-        cfg = cfg.saveStyle(name = "夜间红字", nowMs = 100L)
-        assertEquals(1, cfg.savedStyles.size)
-        val firstId = cfg.savedStyles.first().id
-        assertEquals(firstId, cfg.presetId)
-        assertEquals("夜间红字", cfg.savedStyles.first().name)
-
-        // Overwrite existing saved style preserves id and updates name/timestamp
-        cfg = cfg.saveStyle(name = "夜间珊瑚", nowMs = 200L, overwriteId = firstId)
-        assertEquals(1, cfg.savedStyles.size)
-        assertEquals(firstId, cfg.savedStyles.first().id)
-        assertEquals("夜间珊瑚", cfg.savedStyles.first().name)
-
-        // Delete active saved style resets presetId to default
-        cfg = cfg.deleteSavedStyle(firstId)
-        assertTrue(cfg.savedStyles.isEmpty())
-        assertEquals(CustomClockPresets.DEFAULT_ID, cfg.presetId)
-
-        // Cap at MAX_SAVED_STYLES
-        for (i in 1..(CustomClockConfig.MAX_SAVED_STYLES + 5)) {
-            cfg = cfg.saveStyle(name = "样式$i", nowMs = 1000L + i)
+    fun legacyStylesRetainFirstRevisionPerIdAndRespectReadLimit() {
+        val graph = CustomClockPresets.defaultGraph()
+        val first = SavedClockStyle("saved_1", "夜间珊瑚", graph, 200L)
+        val originals = List(CustomClockConfig.MAX_SAVED_STYLES + 5) { index ->
+            SavedClockStyle("saved_$index", "样式$index", graph, index.toLong())
         }
-        assertEquals(CustomClockConfig.MAX_SAVED_STYLES, cfg.savedStyles.size)
+        val legacy = CustomClockConfig(presetId = first.id, savedStyles = listOf(first) + originals)
+        val parsed = CustomClockConfig.fromJsonObject(legacy.toJsonObject())
+        assertEquals(first, parsed.savedStyles.first())
+        assertEquals(first.id, parsed.presetId)
+        assertEquals(1, parsed.savedStyles.count { it.id == first.id })
+        assertEquals(CustomClockConfig.MAX_SAVED_STYLES, parsed.savedStyles.size)
     }
 
     @Test

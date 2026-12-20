@@ -14,20 +14,23 @@ import android.view.ViewGroup
 import android.view.inspector.WindowInspector
 import android.widget.LinearLayout
 import android.widget.TextView
-import com.hyperlyric.status.combinedstatus.hook.BatteryHost
-import com.hyperlyric.status.combinedstatus.hook.Ios26SplitParts
 import com.hyperlyric.status.combinedstatus.model.CombinedStyle
 import com.hyperlyric.status.common.hook.HookBridge
+import com.hyperlyric.status.common.systemui.IOS26_PART_VIEW_TAG
 import com.hyperlyric.status.common.systemui.IconClipMask
+import com.hyperlyric.status.common.systemui.Ios26SplitParts
+import com.hyperlyric.status.common.systemui.LYRIC_VIEW_TAG
+import com.hyperlyric.status.common.systemui.LyricSlotInfo
+import com.hyperlyric.status.common.systemui.NOTIF_GRID_VIEW_TAG
 import com.hyperlyric.status.common.systemui.NativeNetworkLabelStore
+import com.hyperlyric.status.common.systemui.NotificationGridSlot
 import com.hyperlyric.status.common.systemui.PhoneNotificationArea
-import com.hyperlyric.status.lyric.hook.HyperOsStatusBarHook
-import com.hyperlyric.status.notifgrid.hook.HyperOsNotifGridHook
-import com.hyperlyric.status.notifgrid.renderer.NotifGridClusterView
+import com.hyperlyric.status.common.systemui.minimumLyricSlotPx
 import com.hyperlyric.status.statusbarorder.model.BarSide
 import com.hyperlyric.status.statusbarorder.model.IslandSlotMotion
 import com.hyperlyric.status.statusbarorder.model.LayoutPieceInput
 import com.hyperlyric.status.statusbarorder.model.LayoutPieceOutput
+import com.hyperlyric.status.statusbarorder.model.NativeNotificationDemand
 import com.hyperlyric.status.statusbarorder.model.PhoneIconLayout
 import com.hyperlyric.status.statusbarorder.model.ZoneBounds
 import com.hyperlyric.status.statusbarorder.model.StatusBarItem
@@ -59,7 +62,8 @@ internal class HyperOsStatusBarOrderHook(
     private val onLyricMaxWidthChanged: (restingMaxPx: Int?, islandMaxPx: Int?) -> Unit,
     private val onNotifMaxWidthChanged: (Int?) -> Unit,
     private val splitPartsProvider: (ViewGroup) -> Ios26SplitParts?,
-    private val onNativeNetworkLabelChanged: () -> Unit = {}
+    private val onNativeNetworkLabelChanged: () -> Unit = {},
+    private val onBatteryVisibilityChanged: (View, Boolean) -> Unit = { _, _ -> }
 ) {
     private data class SavedNotifLp(val width: Int, val weight: Float)
     private data class SavedClip(val clipChildren: Boolean, val clipToPadding: Boolean)
@@ -74,11 +78,14 @@ internal class HyperOsStatusBarOrderHook(
         var appliedPx: Float
     )
     private inner class TrackedNetworkLabel(
-        val textView: TextView,
+        textView: TextView,
         var nativeText: CharSequence,
         var appliedText: String? = null,
         var applying: Boolean = false
-    ) : TextWatcher {
+    ) : TextWatcher, View.OnAttachStateChangeListener {
+        val viewRef = WeakReference(textView)
+        override fun onViewAttachedToWindow(v: View) = Unit
+        override fun onViewDetachedFromWindow(v: View) = releaseNetworkLabel(v as TextView)
         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
         override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
             if (applying || !networkLabelHooksInstalled || !isMainThread()) return
@@ -154,14 +161,25 @@ internal class HyperOsStatusBarOrderHook(
     private var notifBudgetArea: WeakReference<ViewGroup>? = null
     private var notifTarget: WeakReference<View>? = null
     private var lastNotifBudgetPx = -1
+    private val nativeNotificationDemand = WeakHashMap<ViewGroup, NativeNotificationDemand>()
 
     private val seenLeftContainers = WeakHashMap<ViewGroup, Boolean>()
     private val seenBatteryContainers = WeakHashMap<ViewGroup, Boolean>()
     private val seenIconContainers = WeakHashMap<ViewGroup, Boolean>()
     private val seenDualBars = WeakHashMap<ViewGroup, Boolean>()
+    // false = discovered, true = listening for this particular mobile host to be rebuilt.
     private val seenMobileViews = WeakHashMap<ViewGroup, Boolean>()
-    private val trackedNetworkLabels = WeakHashMap<TextView, TrackedNetworkLabel>()
+    // The TextView owns the watcher. Even a vendor Spanned snapshot may indirectly reference it.
+    private val trackedNetworkLabels = WeakHashMap<TextView, WeakReference<TrackedNetworkLabel>>()
+    private val mobileLayout = View.OnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+        if (networkLabelHooksInstalled && v is ViewGroup) trackMobileViewLabels(v)
+    }
+    private val mobileAttachment = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) = Unit
+        override fun onViewDetachedFromWindow(v: View) = releaseMobileHost(v as ViewGroup)
+    }
     private val globalLayoutBindings = WeakHashMap<ViewGroup, DualZoneGuardBinding>()
+    private val pendingSingleLayouts = WeakHashMap<ViewGroup, OneShotHeaderRefresh>()
     private val savedNotifLp = WeakHashMap<View, SavedNotifLp>()
     private val savedClip = WeakHashMap<ViewGroup, SavedClip>()
     private val savedClockClip = WeakHashMap<ViewGroup, SavedClip>()
@@ -173,8 +191,17 @@ internal class HyperOsStatusBarOrderHook(
     private val scratchAdjusted = IdentityHashMap<View, Boolean>()
     private val lastFastBatteryLeft = WeakHashMap<View, Int>()
     private val splitMobileParents = WeakHashMap<ViewGroup, Boolean>()
-    private val hiddenMasks = WeakHashMap<View, IconClipMask>()
-    private val widthClips = WeakHashMap<View, Rect>()
+    private class OrderClip(owner: ViewGroup, view: View) {
+        val owner = WeakReference(owner)
+        val mask = IconClipMask(view, yieldOnChange = true)
+        var hidden = false
+        var suppressedBattery = false
+    }
+    private val orderClips = WeakHashMap<View, OrderClip>()
+    private val clipAttachment = object : View.OnAttachStateChangeListener {
+        override fun onViewAttachedToWindow(v: View) = Unit
+        override fun onViewDetachedFromWindow(v: View) = releaseOrderClip(v)
+    }
     private val barAdjustedViews = WeakHashMap<ViewGroup, MutableList<WeakReference<View>>>()
     private val swappedContainers = IdentityHashMap<ViewGroup, Boolean>()
     private val flipAnimator = HorizontalFlipAnimator()
@@ -298,9 +325,13 @@ internal class HyperOsStatusBarOrderHook(
             unifiedInstalled == nowUnified &&
             leftFastInstalled == wantLeftFast &&
             rightFastInstalled == wantRightFast &&
-            clockOffsetInstalled == wantClockOffset &&
-            networkLabelHooksInstalled == wantNetworkLabels
+            clockOffsetInstalled == wantClockOffset
         ) {
+            // A failed optional mapping must not replay a working layout or scan every window.
+            if (networkLabelHooksInstalled != wantNetworkLabels) {
+                resolveClasses(loader)
+                syncNetworkLabelMapping(wantNetworkLabels)
+            }
             return
         }
 
@@ -327,7 +358,11 @@ internal class HyperOsStatusBarOrderHook(
 
         resolveClasses(loader)
 
-        if (nowUnified || wantLeftFast || wantRightFast || wantClockOffset || wantNetworkLabels) {
+        if ((nowUnified || wantClockOffset) && (!prev.isActive || seenDualBars.keys.none { it.isAttachedToWindow }) ||
+            wantLeftFast && seenLeftContainers.keys.none { it.isAttachedToWindow } ||
+            wantRightFast && seenBatteryContainers.keys.none { it.isAttachedToWindow } ||
+            wantNetworkLabels && !prev.isNetworkLabelMappingActive && seenMobileViews.keys.none { it.isAttachedToWindow }
+        ) {
             discoverGlobalViews()
         }
 
@@ -437,20 +472,14 @@ internal class HyperOsStatusBarOrderHook(
             seenDualBars[bar] = true
         }
         if (unifiedInstalled) {
-            discoverTree(bar)
-            if (networkLabelHooksInstalled) {
-                applyNetworkLabelsToTree(bar)
-            }
-            if (isDualZoneBar(bar)) {
-                registerDualZoneBar(bar)
-                layoutDualZoneBar(bar)
-            }
+            if (networkLabelHooksInstalled) applyNetworkLabelsToTree(bar)
+            if (isDualZoneBar(bar)) attachUnifiedBar(bar)
             return
         }
         if (networkLabelHooksInstalled) {
             applyNetworkLabelsToTree(bar)
         }
-        if (leftContainerId != 0) {
+        if (leftFastInstalled && leftContainerId != 0) {
             (bar.findViewById<View>(leftContainerId) as? ViewGroup)?.let { left ->
                 seenLeftContainers[left] = true
                 if (config.isLeftFastActive(combinedEnabled, combinedStyle)) {
@@ -460,7 +489,7 @@ internal class HyperOsStatusBarOrderHook(
                 }
             }
         }
-        if (config.isRightFastActive(combinedEnabled, combinedStyle)) {
+        if (rightFastInstalled && config.isRightFastActive(combinedEnabled, combinedStyle)) {
             discoverTree(bar)
         }
         if (clockOffsetInstalled && isDualZoneBar(bar)) {
@@ -481,13 +510,21 @@ internal class HyperOsStatusBarOrderHook(
             animateUntilUptimeMs = 0L
             cancelPendingPreDrawFlips()
             flipAnimator.cancelAll(resetToZero = true)
-            relayoutAllUnified()
+            // The lyric hook reads the new island budget synchronously.
+            relayoutAllUnified(OrderLayoutFrame.ISLAND)
         }
     }
 
     fun onSplitPartsUpdated() {
         if (!isMainThread() || !unifiedInstalled) return
-        relayoutAllUnified()
+        for (bar in seenDualBars.keys.toList()) {
+            if (!bar.isAttachedToWindow) continue
+            requestDualLayout(bar, OrderLayoutFrame.STRUCTURE)
+            bar.postInvalidateOnAnimation()
+        }
+        for (bc in seenBatteryContainers.keys.toList()) {
+            if (bc.isAttachedToWindow && findAncestorDualZoneBar(bc) == null) scheduleSingleLayout(bc)
+        }
     }
 
     private fun resolveClasses(loader: ClassLoader) {
@@ -697,10 +734,7 @@ internal class HyperOsStatusBarOrderHook(
                 drivesLayout = HookBridge.hookAfter(barCls, "onAttachedToWindow") { target, _ ->
                     val bar = target as? ViewGroup ?: return@hookAfter
                     if (!unifiedInstalled || !isMainThread()) return@hookAfter
-                    seenDualBars[bar] = true
-                    discoverTree(bar)
-                    registerDualZoneBar(bar)
-                    layoutDualZoneBar(bar)
+                    attachUnifiedBar(bar)
                 } || drivesLayout
             }
         }
@@ -758,12 +792,10 @@ internal class HyperOsStatusBarOrderHook(
             binding.dispose()
         }
         globalLayoutBindings.clear()
+        for (pending in pendingSingleLayouts.values.toList()) pending.dispose()
+        pendingSingleLayouts.clear()
 
-        for (mask in hiddenMasks.values.toList()) {
-            mask.restore()
-        }
-        hiddenMasks.clear()
-        for (view in widthClips.keys.toList()) clearWidthClip(view)
+        for (view in orderClips.keys.toList()) releaseOrderClip(view)
         barAdjustedViews.clear()
 
         // Capture last visual positions of visible non-statusIcon views for return FLIP after relayout.
@@ -852,6 +884,7 @@ internal class HyperOsStatusBarOrderHook(
 
         notifTarget = null
         lastNotifBudgetPx = -1
+        nativeNotificationDemand.clear()
         emitLyricBudget(null, null)
         emitNotifBudget(null)
 
@@ -885,7 +918,7 @@ internal class HyperOsStatusBarOrderHook(
             for (i in 0 until parent.childCount) {
                 val child = parent.getChildAt(i)
                 flipAnimator.cancel(child, resetToZero = true)
-                hiddenMasks.remove(child)?.restore()
+                releaseOrderClip(child)
                 shiftedViews.remove(child)
                 lastPlacedLeft.remove(child)
             }
@@ -895,6 +928,21 @@ internal class HyperOsStatusBarOrderHook(
             }
         }
         splitMobileParents.clear()
+    }
+
+    private fun attachUnifiedBar(bar: ViewGroup) {
+        seenDualBars[bar] = true
+        if (globalLayoutBindings[bar] == null) discoverTree(bar)
+        requestDualLayout(bar, OrderLayoutFrame.STRUCTURE)
+    }
+
+    private fun requestDualLayout(bar: ViewGroup, reason: Int) {
+        if (!bar.isAttachedToWindow) return
+        val existing = globalLayoutBindings[bar]
+        if (existing == null || !existing.isAttached()) registerDualZoneBar(bar)
+        val binding = globalLayoutBindings[bar]
+        if (binding != null && binding.isAttached()) binding.invalidate(reason)
+        else layoutDualZoneBar(bar)
     }
 
     private fun registerDualZoneBar(bar: ViewGroup) {
@@ -909,16 +957,21 @@ internal class HyperOsStatusBarOrderHook(
             isLayingOut = { layingOut },
             correctPosition = ::correctPosition,
             onRebind = ::registerDualZoneBar,
+            onRelease = { host ->
+                globalLayoutBindings.remove(host)
+                releaseBarClips(host)
+            },
             onRelayout = { layoutDualZoneBar(it) }
         )
     }
 
-    private fun relayoutAllUnified() {
+    private fun relayoutAllUnified(reason: Int = OrderLayoutFrame.STRUCTURE) {
         if (!unifiedInstalled || !isMainThread()) return
         val handledBatteryContainers = IdentityHashMap<ViewGroup, Boolean>()
         for (bar in seenDualBars.keys.toList()) {
             if (!bar.isAttachedToWindow) continue
             registerDualZoneBar(bar)
+            globalLayoutBindings[bar]?.invalidate(reason)
             val bc = layoutDualZoneBar(bar)
             if (bc != null) handledBatteryContainers[bc] = true
         }
@@ -940,11 +993,22 @@ internal class HyperOsStatusBarOrderHook(
         val dualBar = findAncestorDualZoneBar(batteryContainer)
         if (dualBar != null) {
             seenDualBars[dualBar] = true
-            registerDualZoneBar(dualBar)
-            layoutDualZoneBar(dualBar)
+            requestDualLayout(dualBar, OrderLayoutFrame.GEOMETRY)
         } else {
-            layoutSingleRightBar(batteryContainer)
+            scheduleSingleLayout(batteryContainer)
         }
+    }
+
+    private fun scheduleSingleLayout(host: ViewGroup) {
+        if (!host.isAttachedToWindow || pendingSingleLayouts[host]?.isPending == true) return
+        if (!host.viewTreeObserver.isAlive) return layoutSingleRightBar(host)
+        val ref = WeakReference(host)
+        pendingSingleLayouts[host] = OneShotHeaderRefresh(host) {
+            val current = ref.get() ?: return@OneShotHeaderRefresh
+            pendingSingleLayouts.remove(current)
+            if (unifiedInstalled && findAncestorDualZoneBar(current) == null) layoutSingleRightBar(current)
+        }
+        if (!host.isInLayout) host.postInvalidateOnAnimation()
     }
 
     private fun layoutDualZoneBar(bar: ViewGroup): ViewGroup? {
@@ -954,6 +1018,8 @@ internal class HyperOsStatusBarOrderHook(
         if (contents.width <= 0 || contents.height <= 0) return null
         val isKeyguard = keyguardBarCls?.isInstance(bar) == true
         val views = resolveDualZoneViews(bar, contents, isKeyguard)
+        val frame = globalLayoutBindings[bar]?.frame
+        frame?.begin(contents.drawingTime)
         views.batteryContainer?.let { seenBatteryContainers[it] = true }
         views.statusIcon?.let { seenIconContainers[it] = true }
 
@@ -1016,21 +1082,52 @@ internal class HyperOsStatusBarOrderHook(
             val bounds = fitDualZoneBounds(
                 bar, contents, travelBase, isRtl, density, island != null, leftInputs, rightInputs, base
             )
-            val outputs = StatusBarOrderPlanner.planDualZoneLayout(isRtl, bounds, leftInputs, rightInputs)
+            val outputs = frame?.plan(isRtl, bounds, leftInputs, rightInputs)
+                ?: StatusBarOrderPlanner.planDualZoneLayout(isRtl, bounds, leftInputs, rightInputs)
             if (!isKeyguard) {
-                updateExternalBudgets(
-                    bounds = bounds,
-                    restingBounds = if (island == null) bounds else withPhoneInsets(
-                        restingBase, contents, views, leftCollected.firstOrNull(), isRtl
-                    ),
-                    islandActive = island != null,
-                    isRtl = isRtl,
-                    left = leftInputs,
-                    right = rightInputs,
-                    allViews = allViews,
-                    outputs = outputs,
-                    notifArea = views.notifArea
+                val side = config.sideOf(StatusBarItem.LYRIC)
+                val pieces = if (side == BarSide.LEFT) leftInputs else rightInputs
+                val lyric = views.lyricView
+                val needsProbe = lyric is LyricSlotInfo && needsLyricProbe(
+                    pieces, lyric.replacesClock && !config.isClockAndLyricOppositeSides,
+                    lyric.replacesNotifications
                 )
+                var active = StatusBarOrderPlanner.slotBudget(bounds, side, isRtl, pieces, outputs, StatusBarItem.LYRIC)
+                var resting = active
+                if (lyric is LyricSlotInfo && (needsProbe || island != null)) {
+                    // Probe a hidden or unmeasured lyric on its own side only. Recompute adjacency
+                    // without the clock/notifications that will yield once the lyric can draw.
+                    val start = side == BarSide.LEFT
+                    val projected = ArrayList<CollectedPiece>(pieces.size + 1)
+                    for (item in if (start) config.leftOrder else rightOrder) {
+                        when {
+                            item == StatusBarItem.LYRIC -> {
+                                val min = lyric.minimumSlotPx
+                                projected.add(CollectedPiece(lyric, item, min, isLyric = true, minWidth = min))
+                            }
+                            item == StatusBarItem.CLOCK && lyric.replacesClock -> continue
+                            item == StatusBarItem.NOTIFICATIONS && lyric.replacesNotifications -> continue
+                            else -> byItem[item]?.let { projected.addAll(it) }
+                        }
+                    }
+                    fun probe(zone: ZoneBounds, avoidIsland: Boolean): Int {
+                        val input = toPlannerInputs(projected, null, gapPx, iconSpacing, splitGap, density, isRtl)
+                        val inset = withPhoneInsets(zone, contents, views,
+                            if (start) projected.firstOrNull() else leftCollected.firstOrNull(), isRtl)
+                        val travel = if (start && avoidIsland && animateIsland) {
+                            IslandSlotMotion.shiftStart(inset, islandMotionBounds(bar, contents, inset, zone, density), input, isRtl)
+                        } else inset
+                        val fitted = fitDualZoneBounds(
+                            bar, contents, travel, isRtl, density, avoidIsland,
+                            if (start) input else mutableListOf(), if (start) mutableListOf() else input, zone
+                        )
+                        return StatusBarOrderPlanner.probeLyricBudget(fitted, side, isRtl, input)
+                    }
+                    if (needsProbe) active = probe(base, island != null)
+                    resting = if (island == null) active else maxOf(active, probe(restingBase, false))
+                }
+                emitLyricBudget(resting, if (island == null) null else active)
+                updateNotificationBudget(bounds, isRtl, leftInputs, rightInputs, allViews, outputs, views.notifArea)
             }
             applyLayoutOutputs(
                 barKey = bar,
@@ -1038,6 +1135,7 @@ internal class HyperOsStatusBarOrderHook(
                 allViews = allViews,
                 outputs = outputs,
                 isRtl = isRtl,
+                batteryView = splitParts?.batteryView ?: views.battery,
                 leftInputCount = leftInputs.size,
                 lyricView = views.lyricView
             )
@@ -1411,6 +1509,7 @@ internal class HyperOsStatusBarOrderHook(
 
     private fun layoutSingleRightBar(batteryContainer: ViewGroup) {
         if (layingOut || !batteryContainer.isAttachedToWindow) return
+        pendingSingleLayouts.remove(batteryContainer)?.dispose()
         if (batteryContainer.width <= 0 || batteryContainer.height <= 0) return
         ensureIds(batteryContainer)
         val statusIcon = readStatusIcon(batteryContainer)
@@ -1459,7 +1558,7 @@ internal class HyperOsStatusBarOrderHook(
             } else {
                 StatusBarOrderPlanner.planSingleEndZoneLayout(isRtl, zoneStart, zoneEnd, inputs)
             }
-            applyLayoutOutputs(batteryContainer, batteryContainer, allViews, outputs, isRtl)
+            applyLayoutOutputs(batteryContainer, batteryContainer, allViews, outputs, isRtl, splitParts?.batteryView ?: battery)
         } finally {
             layingOut = false
         }
@@ -1502,18 +1601,17 @@ internal class HyperOsStatusBarOrderHook(
             }
         }
         if (lyricView != null && lyricView.visibility == View.VISIBLE && !isExternallyMasked(lyricView)) {
+            val lyric = lyricView as? LyricSlotInfo
             val lw = lyricView.width.coerceAtLeast(lyricView.measuredWidth)
-            if (lw > 0) {
+            val minimum = lyric?.minimumSlotPx ?: minimumLyricSlotPx(density)
+            if (lw > 0 && lyric?.hasLyricContent != false) {
                 add(
                     CollectedPiece(
                         view = lyricView,
                         item = StatusBarItem.LYRIC,
-                        width = lw,
+                        width = lw.coerceAtLeast(minimum),
                         isLyric = true,
-                        // Let HyperOsStatusBarHook own the < 30dp threshold so it can play its
-                        // gentle fade-out animation (and honor IslandAvoidanceMode.NONE) instead
-                        // of snapping an empty IconClipMask onto the view on frame 0.
-                        minWidth = 1
+                        minWidth = minimum
                     )
                 )
             }
@@ -1522,8 +1620,12 @@ internal class HyperOsStatusBarOrderHook(
             val layer = visibleNotificationLayer(notifArea)
             // A hidden grid measures zero. Its intrinsic size must still take part in the
             // next plan, or closing the island can never give it a full slot back.
-            val grid = layer as? NotifGridClusterView
-            val desired = grid?.preferredSlotPx ?: layer?.let { maxOf(it.width, it.measuredWidth) } ?: 0
+            val grid = layer as? NotificationGridSlot
+            val minimum = grid?.minimumSlotPx ?: (16f * density).roundToInt()
+            val desired = grid?.preferredSlotPx ?: layer?.let {
+                val current = maxOf(it.width, it.measuredWidth)
+                nativeNotificationDemand[notifArea]?.desired(current, minimum) ?: current.coerceAtLeast(minimum)
+            } ?: 0
             if (layer != null && desired > 0) {
                 // Position the actual drawing layer for a grid: its frame may also contain
                 // a wider native notification strip with its own gravity and margins.
@@ -1534,7 +1636,7 @@ internal class HyperOsStatusBarOrderHook(
                         item = StatusBarItem.NOTIFICATIONS,
                         width = desired,
                         isNotif = true,
-                        minWidth = grid?.minimumSlotPx ?: (16f * density).roundToInt()
+                        minWidth = minimum
                     )
                 )
             }
@@ -1766,7 +1868,7 @@ internal class HyperOsStatusBarOrderHook(
 
     private fun toPlannerInputs(
         pieces: List<CollectedPiece>,
-        allViews: MutableList<View>,
+        allViews: MutableList<View>?,
         groupGapPx: Int,
         iconSpacing: Int,
         splitGap: Int,
@@ -1776,8 +1878,8 @@ internal class HyperOsStatusBarOrderHook(
         val out = ArrayList<LayoutPieceInput>(pieces.size)
         for (i in pieces.indices) {
             val p = pieces[i]
-            val id = allViews.size
-            allViews.add(p.view)
+            val id = allViews?.size ?: i
+            allViews?.add(p.view)
             val gap = if (i == 0) 0 else computeInterGap(pieces[i - 1], p, groupGapPx, iconSpacing, splitGap, density)
             out.add(
                 LayoutPieceInput(
@@ -1790,7 +1892,7 @@ internal class HyperOsStatusBarOrderHook(
                     minWidth = p.minWidth,
                     isPlaceholder = p.isPlaceholder,
                     iconSlot = p.iconSlot,
-                    gridWidths = (p.view as? NotifGridClusterView)?.slotWidthsPx.orEmpty(),
+                    gridWidths = (p.view as? NotificationGridSlot)?.slotWidthsPx.orEmpty(),
                     fixedGap = i > 0 && pieces[i - 1].isIos26Part && p.isIos26Part
                 )
             )
@@ -1798,10 +1900,8 @@ internal class HyperOsStatusBarOrderHook(
         return out
     }
 
-    private fun updateExternalBudgets(
+    private fun updateNotificationBudget(
         bounds: ZoneBounds,
-        restingBounds: ZoneBounds,
-        islandActive: Boolean,
         isRtl: Boolean,
         left: List<LayoutPieceInput>,
         right: List<LayoutPieceInput>,
@@ -1809,36 +1909,13 @@ internal class HyperOsStatusBarOrderHook(
         outputs: List<LayoutPieceOutput>,
         notifArea: ViewGroup?
     ) {
-        // Reuse the actual inset and tightened gaps. Charging the raw clock
-        // offset again would hide notification icons even after a successful fit.
-        fun budget(zoneBounds: ZoneBounds, side: BarSide, includeLyric: Boolean): Int {
-            val pieces = if (side == BarSide.LEFT) left else right
-            val fromRight = (side == BarSide.RIGHT) != isRtl
-            var remaining = if (fromRight) zoneBounds.rightEnd - zoneBounds.rightStart else zoneBounds.leftEnd - zoneBounds.leftStart
-            for (p in pieces) {
-                remaining -= p.gapStart + p.gapEnd
-                if (!p.flexible || (includeLyric && p.item == StatusBarItem.LYRIC)) remaining -= p.width
-            }
-            return remaining.coerceAtLeast(0)
-        }
-
         val notifSide = config.sideOf(StatusBarItem.NOTIFICATIONS)
         val notifPieces = if (notifSide == BarSide.LEFT) left else right
         val notif = notifPieces.firstOrNull { it.item == StatusBarItem.NOTIFICATIONS }
         trackNotifTarget(notif?.let { allViews[it.id] })
-        val lyricSide = config.sideOf(StatusBarItem.LYRIC)
-        val activeLyric = budget(bounds, lyricSide, includeLyric = false)
-        val restingLyric = maxOf(budget(restingBounds, lyricSide, includeLyric = false), activeLyric)
-        emitLyricBudget(
-            restingBudget = restingLyric,
-            islandBudget = if (islandActive) activeLyric else null
+        val notifBudget = StatusBarOrderPlanner.slotBudget(
+            bounds, notifSide, isRtl, notifPieces, outputs, StatusBarItem.NOTIFICATIONS
         )
-        // Only the final plan knows which neighbours were dropped. A pre-drop budget can
-        // make a full grid invisible, or allow a second group inside a one-group slot.
-        val slot = notif?.let { allViews[it.id] }
-        val notifBudget = if (slot is NotifGridClusterView) {
-            outputs.firstOrNull { it.id == notif.id && it.visible }?.allocatedWidthPx ?: 0
-        } else budget(bounds, notifSide, includeLyric = true)
         emitNotifBudget(notifBudget, notifArea)
     }
 
@@ -1867,7 +1944,7 @@ internal class HyperOsStatusBarOrderHook(
         if (area.visibility != View.VISIBLE || !area.isAttachedToWindow || hasVisibleNotifGrid(area)) return
         for (i in 0 until area.childCount) {
             val child = area.getChildAt(i)
-            if (child is ViewGroup && child.tag != HyperOsNotifGridHook.NOTIF_GRID_VIEW_TAG &&
+            if (child is ViewGroup && child.tag != NOTIF_GRID_VIEW_TAG &&
                 child.visibility == View.VISIBLE && child.childCount > 0 &&
                 shouldRequestNativeNotifRelayout(prevBudget, budget, child.measuredWidth, child.width, hostChanged)
             ) {
@@ -1886,24 +1963,44 @@ internal class HyperOsStatusBarOrderHook(
         }
     }
 
+    private fun orderClip(bar: ViewGroup, view: View): OrderClip {
+        val existing = orderClips[view]
+        if (existing != null && existing.owner.get() === bar) return existing
+        if (existing != null) releaseOrderClip(view)
+        return OrderClip(bar, view).also {
+            orderClips[view] = it
+            view.addOnAttachStateChangeListener(clipAttachment)
+        }
+    }
+
+    private fun releaseOrderClip(view: View) {
+        val clip = orderClips.remove(view) ?: return
+        view.removeOnAttachStateChangeListener(clipAttachment)
+        clip.mask.restore()
+        if (clip.suppressedBattery) onBatteryVisibilityChanged(view, true)
+    }
+
+    private fun releaseBarClips(bar: ViewGroup) {
+        val previous = barAdjustedViews.remove(bar) ?: return
+        for (ref in previous) {
+            val view = ref.get() ?: continue
+            if (orderClips[view]?.owner?.get() === bar) releaseOrderClip(view)
+        }
+    }
+
     // Clamp flexible views (lyric / notifications) to their allocated slot until re-measure
     // finishes so dragging or rapid island changes never paint across a trailing sibling.
-    private fun applyWidthClip(view: View, allocWidthPx: Int, isRtl: Boolean): Boolean {
+    private fun applyWidthClip(bar: ViewGroup, view: View, allocWidthPx: Int, isRtl: Boolean): Boolean {
         val vw = view.width
         val vh = view.height
         if (allocWidthPx <= 0 || vw <= allocWidthPx || vh <= 0) {
-            clearWidthClip(view)
+            releaseOrderClip(view)
             return false
         }
-        val clip = widthClips.getOrPut(view) { Rect() }
-        if (isRtl) clip.set(vw - allocWidthPx, 0, vw, vh) else clip.set(0, 0, allocWidthPx, vh)
-        if (!view.getClipBounds(tmpClipRect) || tmpClipRect != clip) view.clipBounds = clip
+        val clip = orderClip(bar, view)
+        clip.hidden = false
+        clip.mask.limitWidth(vw, vh, allocWidthPx, isRtl)
         return true
-    }
-
-    private fun clearWidthClip(view: View) {
-        val ours = widthClips.remove(view) ?: return
-        if (view.getClipBounds(tmpClipRect) && tmpClipRect == ours) view.clipBounds = null
     }
 
     private fun applyLayoutOutputs(
@@ -1912,6 +2009,7 @@ internal class HyperOsStatusBarOrderHook(
         allViews: List<View>,
         outputs: List<LayoutPieceOutput>,
         isRtl: Boolean,
+        batteryView: View?,
         leftInputCount: Int = 0,
         lyricView: View? = null
     ) {
@@ -1925,7 +2023,7 @@ internal class HyperOsStatusBarOrderHook(
                 val view = allViews.getOrNull(out.id) ?: continue
                 val adjusted: Boolean
                 if (out.visible) {
-                    val wasHidden = hiddenMasks.remove(view)?.also { it.restore() } != null
+                    val wasHidden = orderClips[view]?.hidden == true
                     adjusted = if (dualZone) {
                         if (view === lyricView && !islandShowing) {
                             // At rest leave the free edge available for the lyric animation.
@@ -1940,16 +2038,16 @@ internal class HyperOsStatusBarOrderHook(
                                 }
                             }
                             if (nextRightSiblingLeft < Int.MAX_VALUE) {
-                                applyWidthClip(view, (nextRightSiblingLeft - out.targetLeftPx).coerceAtLeast(1), isRtl = false)
+                                applyWidthClip(barKey, view, (nextRightSiblingLeft - out.targetLeftPx).coerceAtLeast(1), isRtl = false)
                             } else {
-                                clearWidthClip(view)
+                                releaseOrderClip(view)
                                 false
                             }
                         } else {
-                            applyWidthClip(view, out.allocatedWidthPx, isRtl)
+                            applyWidthClip(barKey, view, out.allocatedWidthPx, isRtl)
                         }
                     } else {
-                        clearWidthClip(view)
+                        releaseOrderClip(view)
                         false
                     }
                     placeViewInContents(
@@ -1958,14 +2056,24 @@ internal class HyperOsStatusBarOrderHook(
                         dualZone = dualZone
                     )
                 } else {
-                    clearWidthClip(view)
                     flipAnimator.cancel(view, resetToZero = true)
                     lastPlacedLeft.remove(view)
                     adjusted = view.visibility == View.VISIBLE
-                    if (adjusted) hiddenMasks.getOrPut(view) { IconClipMask(view) }.apply()
-                    else hiddenMasks.remove(view)?.restore()
+                    if (adjusted) {
+                        val clip = orderClip(barKey, view)
+                        clip.hidden = true
+                        clip.mask.apply()
+                    } else releaseOrderClip(view)
                 }
                 if (adjusted) {
+                    if (view === batteryView) {
+                        val clip = orderClips[view] ?: continue
+                        val suppressed = clip.mask.ownsEmpty
+                        if (suppressed || clip.suppressedBattery) {
+                            clip.suppressedBattery = suppressed
+                            onBatteryVisibilityChanged(view, !suppressed)
+                        }
+                    }
                     scratchAdjusted[view] = true
                     (nextRefs ?: ArrayList<WeakReference<View>>(4).also { nextRefs = it }).add(WeakReference(view))
                 }
@@ -1975,9 +2083,8 @@ internal class HyperOsStatusBarOrderHook(
             barAdjustedViews[barKey]?.let { previous ->
                 for (ref in previous) {
                     val old = ref.get() ?: continue
-                    if (!scratchAdjusted.containsKey(old)) {
-                        hiddenMasks.remove(old)?.restore()
-                        clearWidthClip(old)
+                    if (!scratchAdjusted.containsKey(old) && orderClips[old]?.owner?.get() === barKey) {
+                        releaseOrderClip(old)
                     }
                 }
             }
@@ -2013,7 +2120,7 @@ internal class HyperOsStatusBarOrderHook(
         val x = visualXInContents(view, contents) ?: return null
         // Slots start at the visible left edge. An RTL clip keeps the rightmost
         // pixels until remeasurement; its raw View.left is outside that slot.
-        return x.roundToInt() + (widthClips[view]?.left ?: 0)
+        return x.roundToInt() + (orderClips[view]?.mask?.insetLeft ?: 0)
     }
 
     private fun correctPosition(view: View, contents: ViewGroup, expectedLeft: Int): Boolean {
@@ -2149,7 +2256,7 @@ internal class HyperOsStatusBarOrderHook(
     private fun findLyricView(leftContainer: ViewGroup): View? {
         for (i in 0 until leftContainer.childCount) {
             val c = leftContainer.getChildAt(i)
-            if (c.tag == HyperOsStatusBarHook.LYRIC_VIEW_TAG) return c
+            if (c.tag == LYRIC_VIEW_TAG) return c
         }
         return null
     }
@@ -2160,7 +2267,7 @@ internal class HyperOsStatusBarOrderHook(
         for (i in 0 until area.childCount) {
             val child = area.getChildAt(i)
             if (child.visibility != View.VISIBLE || isExternallyMasked(child)) continue
-            if (child.tag == HyperOsNotifGridHook.NOTIF_GRID_VIEW_TAG) return child
+            if (child.tag == NOTIF_GRID_VIEW_TAG) return child
             if (child is ViewGroup && child.childCount > 0) native = child
         }
         return native
@@ -2173,8 +2280,7 @@ internal class HyperOsStatusBarOrderHook(
         if (old == null) return
         flipAnimator.cancel(old, resetToZero = true)
         lastPlacedLeft.remove(old)
-        hiddenMasks.remove(old)?.restore()
-        clearWidthClip(old)
+        releaseOrderClip(old)
         if (shiftedViews.remove(old) != null && old.isAttachedToWindow) old.requestLayout()
     }
 
@@ -2306,9 +2412,8 @@ internal class HyperOsStatusBarOrderHook(
     }
 
     private fun isExternallyMasked(view: View): Boolean {
-        if (hiddenMasks.containsKey(view)) return false
         if (!view.getClipBounds(tmpClipRect)) return false
-        return tmpClipRect.isEmpty
+        return tmpClipRect.isEmpty && orderClips[view]?.mask?.ownsEmpty != true
     }
 
     private fun readIgnoredSlots(statusIcon: ViewGroup): List<*>? =
@@ -2316,7 +2421,7 @@ internal class HyperOsStatusBarOrderHook(
 
     private fun isStatusIconLogicallyVisible(child: View, ignored: List<*>?): Boolean {
         if (child.visibility != View.VISIBLE) return false
-        if (child.tag == BatteryHost.IOS26_PART_VIEW_TAG) return false
+        if (child.tag == IOS26_PART_VIEW_TAG) return false
         if (isExternallyMasked(child)) return false
         val slot = slotOf(child)
         if (slot != null && ignored != null && ignored.contains(slot)) return false
@@ -2778,10 +2883,7 @@ internal class HyperOsStatusBarOrderHook(
         }
         if (!networkLabelHooksInstalled) return
         for (mobileView in seenMobileViews.keys.toList()) {
-            if (mobileView.isAttachedToWindow) trackMobileViewLabels(mobileView)
-        }
-        for (state in trackedNetworkLabels.values.toList()) {
-            if (state.textView.isAttachedToWindow) applyNetworkLabel(state)
+            if (mobileView.isAttachedToWindow) trackMobileViewLabels(mobileView, refresh = true)
         }
     }
 
@@ -2793,7 +2895,6 @@ internal class HyperOsStatusBarOrderHook(
             val ok = HookBridge.hookAfter(mCls, "onAttachedToWindow") { target, _ ->
                 val mobileView = target as? ViewGroup ?: return@hookAfter
                 if (!networkLabelHooksInstalled || !isMainThread()) return@hookAfter
-                seenMobileViews[mobileView] = true
                 trackMobileViewLabels(mobileView)
             }
             hookedAny = ok || hookedAny
@@ -2806,7 +2907,6 @@ internal class HyperOsStatusBarOrderHook(
                     if (!networkLabelHooksInstalled || !isMainThread()) return@hookAfter
                     val child = args.firstOrNull() as? ViewGroup ?: return@hookAfter
                     if (isMobileStatusView(child)) {
-                        seenMobileViews[child] = true
                         trackMobileViewLabels(child)
                     }
                 }
@@ -2837,8 +2937,7 @@ internal class HyperOsStatusBarOrderHook(
                         val container = target as? ViewGroup ?: return@hookAfter
                         for (i in 0 until container.childCount) {
                             val child = container.getChildAt(i) as? ViewGroup ?: continue
-                            if (isMobileStatusView(child) && !seenMobileViews.containsKey(child)) {
-                                seenMobileViews[child] = true
+                            if (isMobileStatusView(child) && seenMobileViews[child] != true) {
                                 trackMobileViewLabels(child)
                             }
                         }
@@ -2866,7 +2965,6 @@ internal class HyperOsStatusBarOrderHook(
     private fun applyNetworkLabelsToTree(view: View) {
         if (view !is ViewGroup) return
         if (isMobileStatusView(view)) {
-            seenMobileViews[view] = true
             trackMobileViewLabels(view)
             return
         }
@@ -2875,17 +2973,34 @@ internal class HyperOsStatusBarOrderHook(
         }
     }
 
-    private fun trackMobileViewLabels(mobileView: ViewGroup) {
+    private fun trackMobileViewLabels(mobileView: ViewGroup, refresh: Boolean = false) {
         ensureIds(mobileView)
-        trackNetworkLabelById(mobileView, mobileTypeSingleId)
-        trackNetworkLabelById(mobileView, mobileTypeId)
-        trackNetworkLabelById(mobileView, mobileSpecial5gId)
+        if (seenMobileViews[mobileView] != true) {
+            seenMobileViews[mobileView] = true
+            mobileView.addOnAttachStateChangeListener(mobileAttachment)
+            mobileView.addOnLayoutChangeListener(mobileLayout)
+        }
+        trackNetworkLabelById(mobileView, mobileTypeSingleId, refresh)
+        trackNetworkLabelById(mobileView, mobileTypeId, refresh)
+        trackNetworkLabelById(mobileView, mobileSpecial5gId, refresh)
     }
 
-    private fun trackNetworkLabelById(mobileView: ViewGroup, viewId: Int) {
+    private fun releaseMobileHost(mobileView: ViewGroup) {
+        if (seenMobileViews.remove(mobileView) != true) return
+        mobileView.removeOnLayoutChangeListener(mobileLayout)
+        mobileView.removeOnAttachStateChangeListener(mobileAttachment)
+    }
+
+    private fun trackNetworkLabelById(mobileView: ViewGroup, viewId: Int, refresh: Boolean) {
         if (viewId == 0) return
         val tv = runCatching { mobileView.findViewById<View>(viewId) as? TextView }.getOrNull() ?: return
-        val state = trackedNetworkLabels[tv] ?: run {
+        bindNetworkLabel(tv, refresh)
+    }
+
+    private fun bindNetworkLabel(tv: TextView, refresh: Boolean) {
+        val existing = trackedNetworkLabels[tv]?.get()
+        if (existing != null && !refresh) return
+        val state = existing ?: run {
             val raw = NativeNetworkLabelStore.resolveNative(tv, tv.text)
             val snapshot: CharSequence = when (raw) {
                 null -> ""
@@ -2894,33 +3009,35 @@ internal class HyperOsStatusBarOrderHook(
             }
             TrackedNetworkLabel(tv, snapshot).also { created ->
                 tv.addTextChangedListener(created)
-                trackedNetworkLabels[tv] = created
+                tv.addOnAttachStateChangeListener(created)
+                trackedNetworkLabels[tv] = WeakReference(created)
             }
         }
         applyNetworkLabel(state)
     }
 
     private fun applyNetworkLabel(state: TrackedNetworkLabel) {
+        val tv = state.viewRef.get() ?: return
         val rawStr = state.nativeText.toString()
         val mapped = config.mapActiveNetworkLabel(rawStr)
         if (mapped != rawStr) {
-            NativeNetworkLabelStore.record(state.textView, rawStr, mapped)
-            if (state.appliedText != mapped || state.textView.text?.toString() != mapped) {
+            NativeNetworkLabelStore.record(tv, rawStr, mapped)
+            if (state.appliedText != mapped || tv.text?.toString() != mapped) {
                 state.appliedText = mapped
                 state.applying = true
                 try {
-                    state.textView.text = mapped
+                    tv.text = mapped
                 } finally {
                     state.applying = false
                 }
             }
         } else {
-            NativeNetworkLabelStore.clear(state.textView)
+            NativeNetworkLabelStore.clear(tv)
             if (state.appliedText != null) {
                 state.appliedText = null
                 state.applying = true
                 try {
-                    state.textView.text = state.nativeText
+                    tv.text = state.nativeText
                 } finally {
                     state.applying = false
                 }
@@ -2929,6 +3046,7 @@ internal class HyperOsStatusBarOrderHook(
     }
 
     private fun onNativeNetworkTextChanged(state: TrackedNetworkLabel, s: CharSequence?) {
+        val tv = state.viewRef.get() ?: return
         val prevNative = state.nativeText.toString()
         val snapshot: CharSequence = when (s) {
             null -> ""
@@ -2939,43 +3057,39 @@ internal class HyperOsStatusBarOrderHook(
         state.nativeText = snapshot
         val mapped = config.mapActiveNetworkLabel(newNative)
         if (mapped != newNative) {
-            NativeNetworkLabelStore.record(state.textView, newNative, mapped)
+            NativeNetworkLabelStore.record(tv, newNative, mapped)
             state.appliedText = mapped
             state.applying = true
             try {
-                state.textView.text = mapped
+                tv.text = mapped
             } finally {
                 state.applying = false
             }
         } else {
             val wasApplied = state.appliedText
             state.appliedText = null
-            NativeNetworkLabelStore.clear(state.textView)
+            NativeNetworkLabelStore.clear(tv)
             if (wasApplied != null && newNative != prevNative) {
                 onNativeNetworkLabelChanged()
             }
         }
     }
 
+    private fun releaseNetworkLabel(tv: TextView) {
+        val state = trackedNetworkLabels.remove(tv)?.get() ?: return
+        tv.removeOnAttachStateChangeListener(state)
+        tv.removeTextChangedListener(state)
+        NativeNetworkLabelStore.clear(tv)
+        if (state.appliedText != null && tv.text?.toString() == state.appliedText) {
+            tv.text = state.nativeText
+        }
+    }
+
     private fun exitNetworkLabelMapping() {
         networkLabelHooks.clear()
         networkLabelHooksInstalled = false
-        val entries = trackedNetworkLabels.values.toList()
-        trackedNetworkLabels.clear()
-        seenMobileViews.clear()
-        for (state in entries) {
-            runCatching { state.textView.removeTextChangedListener(state) }
-            NativeNetworkLabelStore.clear(state.textView)
-            if (state.appliedText != null) {
-                state.appliedText = null
-                state.applying = true
-                try {
-                    state.textView.text = state.nativeText
-                } finally {
-                    state.applying = false
-                }
-            }
-        }
+        for (mobile in seenMobileViews.keys.toList()) releaseMobileHost(mobile)
+        for (tv in trackedNetworkLabels.keys.toList()) releaseNetworkLabel(tv)
     }
 
     // -------------------------------------------------------------------------
@@ -3354,7 +3468,7 @@ internal class HyperOsStatusBarOrderHook(
             val child = left.getChildAt(i)
             val block = when {
                 clockId != 0 && child.id == clockId -> StatusBarItem.CLOCK
-                child.tag == HyperOsStatusBarHook.LYRIC_VIEW_TAG -> StatusBarItem.LYRIC
+                child.tag == LYRIC_VIEW_TAG -> StatusBarItem.LYRIC
                 notifAreaId != 0 && child.id == notifAreaId -> {
                     notifArea = child
                     StatusBarItem.NOTIFICATIONS
@@ -3428,7 +3542,14 @@ internal class HyperOsStatusBarOrderHook(
         } else findTrackedNotifArea(nic) ?: return
         val setMeasured = setMeasuredMethod ?: return
         val height = nic.measuredHeight
-        if (nic.childCount == 0 || hasVisibleNotifGrid(area)) {
+        val gridVisible = hasVisibleNotifGrid(area)
+        if (unified) {
+            if (gridVisible) nativeNotificationDemand.remove(area)
+            else nativeNotificationDemand.getOrPut(area) { NativeNotificationDemand() }.measured(
+                nic.measuredWidth, nic.childCount, if (notifBudgetArea?.get() === area) lastNotifBudgetPx else -1
+            )
+        }
+        if (nic.childCount == 0 || gridVisible) {
             if (nic.measuredWidth != 0) {
                 runCatching { setMeasured.invoke(nic, 0, height) }
             }
@@ -3479,7 +3600,7 @@ internal class HyperOsStatusBarOrderHook(
     private fun hasVisibleNotifGrid(area: ViewGroup): Boolean {
         for (i in 0 until area.childCount) {
             val child = area.getChildAt(i)
-            if (child.tag == HyperOsNotifGridHook.NOTIF_GRID_VIEW_TAG && child.visibility == View.VISIBLE) {
+            if (child.tag == NOTIF_GRID_VIEW_TAG && child.visibility == View.VISIBLE) {
                 return true
             }
         }
@@ -3507,7 +3628,7 @@ internal class HyperOsStatusBarOrderHook(
             trackIconContainer(view)
         }
         if (isMobileStatusView(view)) {
-            seenMobileViews[view] = true
+            seenMobileViews.putIfAbsent(view, false)
         }
         ensureIds(view)
         if (leftContainerId != 0 && view.id == leftContainerId) {
@@ -3604,6 +3725,13 @@ internal class HyperOsStatusBarOrderHook(
         private const val ORDER_ANIM_WINDOW_MS = 650L
         private const val CLOCK_TEXT_SIZE_EPS_PX = 0.05f
         private val NO_SWAP = Any()
+
+        internal fun needsLyricProbe(
+            pieces: List<LayoutPieceInput>, replacesClock: Boolean, replacesNotifications: Boolean
+        ): Boolean = pieces.none { it.item == StatusBarItem.LYRIC } || pieces.any {
+            (replacesClock && it.item == StatusBarItem.CLOCK) ||
+                (replacesNotifications && it.item == StatusBarItem.NOTIFICATIONS)
+        }
 
         /**
          * Native NotificationIconContainer only clamps inside onMeasure. Re-measure once when the

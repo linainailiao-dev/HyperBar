@@ -16,10 +16,22 @@ object CustomClockFormatter {
     private val timeTokenRegex = Regex("'([^']*)'|HH|H|hh|h|mm|m|ss|s|a|A")
     private val dateTokenRegex = Regex("'([^']*)'|yyyy|yy|MM|M|dd|d")
     private val weekTokenRegex = Regex("'([^']*)'|EEEE|EEE|E")
+    private val quotedLiteral = Regex("'([^']*)'")
 
     fun hasSecondsToken(format: String): Boolean {
-        val stripped = format.replace(Regex("'[^']*'"), "")
+        val stripped = format.replace(quotedLiteral, "")
         return stripped.contains('s')
+    }
+
+    // All time tokens expand to non-blank text. Literal quotes themselves are stripped.
+    // Countdown and metric layers always provide a fallback, even before the first sample.
+    internal fun hasDisplayContent(layer: CompiledClockLayer): Boolean = when (layer.type) {
+        ClockNodeType.TEXT -> layer.text.isNotBlank()
+        ClockNodeType.TIME, ClockNodeType.DATE, ClockNodeType.WEEKDAY ->
+            quotedLiteral.replace(layer.format) { it.groupValues[1] }.isNotBlank()
+        ClockNodeType.COUNTDOWN, ClockNodeType.LUNAR, ClockNodeType.SOLAR_TERM,
+        ClockNodeType.FESTIVAL, ClockNodeType.PROGRESS, ClockNodeType.SPARKLINE -> true
+        else -> layer.type.metric != null
     }
 
     fun formatLayer(
@@ -38,11 +50,16 @@ object CustomClockFormatter {
         ClockNodeType.TIME -> formatTime(layer.format, cal)
         ClockNodeType.DATE -> formatDate(layer.format, cal)
         ClockNodeType.WEEKDAY -> formatWeekday(layer.format, layer.locale, cal)
-        ClockNodeType.COUNTDOWN -> layer.countdown.display(
-            Instant.ofEpochMilli(cal.timeInMillis).atZone(cal.timeZone.toZoneId()).toLocalDate()
-        )
+        ClockNodeType.COUNTDOWN -> layer.countdown.display(cal.localDate())
+        ClockNodeType.LUNAR -> ClockAlmanac.lunar(cal.localDate())
+        ClockNodeType.SOLAR_TERM -> if (layer.format == "today") ClockAlmanac.solarTerm(cal.localDate())
+            else ClockAlmanac.nextTerm(cal.localDate())
+        ClockNodeType.FESTIVAL -> if (layer.format == "today") ClockAlmanac.festival(cal.localDate())
+            else ClockAlmanac.nextFestival(cal.localDate())
         else -> layer.type.metric?.let { it.format(readings[it], layer.format) }.orEmpty()
     }
+
+    private fun Calendar.localDate() = Instant.ofEpochMilli(timeInMillis).atZone(timeZone.toZoneId()).toLocalDate()
 
     fun formatTime(format: String, cal: Calendar): String {
         val h24 = cal.get(Calendar.HOUR_OF_DAY)

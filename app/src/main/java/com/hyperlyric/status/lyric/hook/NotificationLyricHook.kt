@@ -12,12 +12,11 @@ import com.hyperlyric.status.common.hook.HookBridge
 class NotificationLyricHook(
     private val classLoader: ClassLoader,
     private val activeMediaPackageProvider: () -> String?,
-    private val onLyricReceived: (packageName: String, rawText: String) -> Unit,
-    private val onLyricCleared: (packageName: String) -> Unit
+    private val onLyricReceived: (packageName: String, key: String, rawText: String) -> Unit,
+    private val onLyricCleared: (packageName: String, key: String) -> Unit
 ) {
 
     @Volatile var hooked: Boolean = false; private set
-    @Volatile private var lastLyricSenderPkg: String? = null
 
     private val hooks = HookBridge.Hooks()
     @Volatile private var active = false
@@ -26,7 +25,6 @@ class NotificationLyricHook(
         active = false
         hooks.clear()
         hooked = false
-        lastLyricSenderPkg = null
     }
 
     fun install() {
@@ -64,13 +62,9 @@ class NotificationLyricHook(
             ) { _, args ->
                 if (!active) return@hookAfter
                 val sbn = args.getOrNull(0) as? StatusBarNotification ?: return@hookAfter
-                if (sbn.packageName == lastLyricSenderPkg) {
-                    val notif = sbn.notification
-                    if (notif != null && (hasStatusBarLyricFlag(notif) || sbn.packageName == activeMediaPackageProvider())) {
-                        lastLyricSenderPkg = null
-                        onLyricCleared(sbn.packageName)
-                    }
-                }
+                // Removal payloads can lose flags and extras. The coordinator checks ownership
+                // against the key of the line it actually accepted, on the same thread as posts.
+                onLyricCleared(sbn.packageName ?: return@hookAfter, sbn.key ?: return@hookAfter)
             }
 
             HookBridge.log("Stage 2 hooked MiuiNotificationListener for notification lyrics")
@@ -85,6 +79,7 @@ class NotificationLyricHook(
         try {
             val notif = sbn.notification ?: return
             val pkg = sbn.packageName ?: return
+            val key = sbn.key ?: return
             val extras = notif.extras
 
             val explicitFlag = hasStatusBarLyricFlag(notif)
@@ -94,8 +89,7 @@ class NotificationLyricHook(
                 ?: extras?.getCharSequence("android.lyric")?.toString()
 
             if (!extraLyric.isNullOrBlank()) {
-                lastLyricSenderPkg = pkg
-                onLyricReceived(pkg, extraLyric)
+                onLyricReceived(pkg, key, extraLyric)
                 return
             }
 
@@ -104,11 +98,9 @@ class NotificationLyricHook(
             if (isPlaybackNotice(pkg, ticker)) return
             if (explicitFlag) {
                 if (ticker.isNotEmpty()) {
-                    lastLyricSenderPkg = pkg
-                    onLyricReceived(pkg, ticker)
-                } else if (pkg == lastLyricSenderPkg) {
-                    lastLyricSenderPkg = null
-                    onLyricCleared(pkg)
+                    onLyricReceived(pkg, key, ticker)
+                } else {
+                    onLyricCleared(pkg, key)
                 }
                 return
             }
@@ -116,8 +108,7 @@ class NotificationLyricHook(
             if (isMediaPkg && ticker.isNotEmpty()) {
                 val notifTitle = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim().orEmpty()
                 if (ticker != notifTitle && ticker.length >= 2) {
-                    lastLyricSenderPkg = pkg
-                    onLyricReceived(pkg, ticker)
+                    onLyricReceived(pkg, key, ticker)
                 }
             }
         } catch (_: Throwable) {

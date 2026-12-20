@@ -5,15 +5,14 @@ import android.text.TextWatcher
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
-import com.hyperlyric.status.combinedstatus.data.normalizeNativeNetworkLabel
-import com.hyperlyric.status.combinedstatus.data.shouldReportNativeNetworkLabelChange
+import com.hyperlyric.status.combinedstatus.data.NativeNetworkLabelSource
 import com.hyperlyric.status.common.hook.HookBridge
 import com.hyperlyric.status.common.systemui.NativeNetworkLabelStore
 
 /** Filter the real slot for layout and independently mask the view for in-flight animations. */
 internal class NetworkSlots private constructor(
     private val container: ViewGroup,
-    private val onNativeNetworkLabel: (Int, String?) -> Unit
+    private val onLabelsChanged: () -> Unit
 ) {
     private val owned = mutableSetOf<String>()
     private val selected = mutableSetOf<String>()
@@ -35,8 +34,8 @@ internal class NetworkSlots private constructor(
     private val childAttachment = object : View.OnAttachStateChangeListener {
         override fun onViewAttachedToWindow(v: View) = Unit
         override fun onViewDetachedFromWindow(v: View) {
-            removeLabelWatcher(v)
             structureDirty = true
+            removeLabelWatcher(v)
         }
     }
 
@@ -79,19 +78,15 @@ internal class NetworkSlots private constructor(
     private fun attachLabelWatcher(icon: View) {
         if (mobileTypeSingleId == 0) return
         val tv = runCatching { icon.findViewById<View>(mobileTypeSingleId) as? TextView }.getOrNull() ?: return
-        val initial = normalizeNativeNetworkLabel(NativeNetworkLabelStore.resolveNative(tv, tv.text))
-        val watcher = MobileLabelWatcher(icon, tv, initial, ::subIdOf, onNativeNetworkLabel)
+        val watcher = MobileLabelWatcher(icon, tv, ::subIdOf, onLabelsChanged)
         tv.addTextChangedListener(watcher)
         labelWatchers[icon] = watcher
-        if (initial != null && icon.isAttachedToWindow) {
-            val subId = subIdOf(icon)
-            if (subId >= 0) onNativeNetworkLabel(subId, initial)
-        }
     }
 
     private fun removeLabelWatcher(icon: View) {
         val watcher = labelWatchers.remove(icon) ?: return
         runCatching { watcher.textView.removeTextChangedListener(watcher) }
+        onLabelsChanged()
     }
 
     private fun clearLabelWatchers() {
@@ -104,18 +99,12 @@ internal class NetworkSlots private constructor(
     fun collectCurrentLabels(target: MutableMap<Int, String>) {
         for ((icon, watcher) in labelWatchers) {
             if (!icon.isAttachedToWindow) continue
-            val current = normalizeNativeNetworkLabel(
-                NativeNetworkLabelStore.resolveNative(watcher.textView, watcher.textView.text)
-            )
-            watcher.lastReported = current
-            if (current != null) {
-                val subId = subIdOf(icon)
-                if (subId >= 0) target[subId] = current
-            }
+            watcher.collectInto(target)
         }
     }
 
     private fun collect() {
+        val hadLabels = labelWatchers.isNotEmpty()
         children.forEach { it.removeOnAttachStateChangeListener(childAttachment) }
         clearLabelWatchers()
         structureDirty = false
@@ -138,6 +127,8 @@ internal class NetworkSlots private constructor(
             if (slot.isNullOrBlank()) pendingSlots.add(icon) else selected.add(slot)
         }
         fastRetries = if (pendingSlots.isNotEmpty() && ignored != null) 3 else 0
+        // Publish once after rebuilding all sources so a replacement never exposes a partial set.
+        if (hadLabels || labelWatchers.isNotEmpty()) onLabelsChanged()
     }
 
     private fun resolvePendingSlots() {
@@ -184,6 +175,7 @@ internal class NetworkSlots private constructor(
 
     fun restore() {
         children.forEach { it.removeOnAttachStateChangeListener(childAttachment) }
+        val hadLabels = labelWatchers.isNotEmpty()
         clearLabelWatchers()
         structureDirty = true
         masks.forEach { it.restore() }
@@ -194,34 +186,38 @@ internal class NetworkSlots private constructor(
         fastRetries = 0
         if (owned.isNotEmpty() && ignored?.removeAll(owned) == true) container.requestLayout()
         owned.clear()
+        if (hadLabels) onLabelsChanged()
     }
 
     private class MobileLabelWatcher(
         private val icon: View,
         val textView: TextView,
-        var lastReported: String?,
         private val readSubId: (View) -> Int,
-        private val onLabel: (Int, String?) -> Unit
+        private val onChanged: () -> Unit
     ) : TextWatcher {
+        private val source = NativeNetworkLabelSource()
+
+        private fun read(text: CharSequence?) =
+            source.update(readSubId(icon), NativeNetworkLabelStore.resolveNative(textView, text))
+
+        fun collectInto(target: MutableMap<Int, String>) {
+            read(textView.text)
+            source.collectInto(target)
+        }
+
         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
         override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
         override fun afterTextChanged(s: Editable?) {
-            if (!icon.isAttachedToWindow) return
-            val next = normalizeNativeNetworkLabel(NativeNetworkLabelStore.resolveNative(textView, s))
-            if (!shouldReportNativeNetworkLabelChange(lastReported, next)) return
-            val subId = readSubId(icon)
-            if (subId < 0) return
-            lastReported = next
-            onLabel(subId, next)
+            if (icon.isAttachedToWindow && read(s)) onChanged()
         }
     }
 
     companion object {
-        fun from(parent: ViewGroup, onNativeNetworkLabel: (Int, String?) -> Unit = { _, _ -> }): NetworkSlots? {
+        fun from(parent: ViewGroup, onLabelsChanged: () -> Unit): NetworkSlots? {
             val icons = HookBridge.getObjectFieldOrNull(parent, "mStatusIcon") as? ViewGroup
                 ?: (0 until parent.childCount).map { parent.getChildAt(it) }
                     .firstOrNull { it.javaClass.simpleName == "MiuiStatusIconContainer" } as? ViewGroup
-            return icons?.let { NetworkSlots(it, onNativeNetworkLabel) }
+            return icons?.let { NetworkSlots(it, onLabelsChanged) }
         }
     }
 }

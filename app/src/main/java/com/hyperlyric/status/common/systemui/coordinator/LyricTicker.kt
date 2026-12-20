@@ -27,14 +27,14 @@ internal class LyricTicker(
     }
 
     /** State changes (including seek, re-layout and becoming visible) preempt a long static wait. */
-    fun refresh(shouldTick: Boolean) {
+    fun refresh(shouldTick: Boolean, immediate: Boolean = false) {
         if (!shouldTick) {
             stop()
             return
         }
         running = true
         if (queued) handler()?.removeCallbacks(tickRunnable)
-        schedule(0L)
+        if (immediate) tickRunnable.run() else schedule(0L)
     }
 
     fun schedule(delayMs: Long) {

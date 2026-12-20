@@ -2,7 +2,7 @@ package com.hyperlyric.status.common.config
 
 import com.hyperlyric.status.lyric.model.LyricConfig
 import com.hyperlyric.status.notifgrid.model.NotifGridConfig
-import com.hyperlyric.status.notifgrid.model.NotifGridMode
+import com.hyperlyric.status.common.model.NotifGridMode
 import com.hyperlyric.status.statusgrid.model.StatusIconGridConfig
 import org.junit.Assert.assertEquals
 import org.junit.Test

@@ -90,6 +90,7 @@ class SystemMediaTracker(
         val local: XiaomiMusic.Local?
     )
     private var lastMetadata: MetadataSnapshot? = null
+    private val activeQueueId get() = lastPlaybackState?.activeQueueItemId?.takeIf { it >= 0L }
     private var lastPlaybackState: PlaybackState? = null
     private val clock = PlaybackClock()
     private var isPlaying: Boolean = false
@@ -571,6 +572,10 @@ class SystemMediaTracker(
         if (next != lastMetadata) {
             lastMetadata = next
             handleMetadata(next)
+        } else if (raw.title.isNotEmpty() && raw.title == canonicalTitle) {
+            // A repeated standard title can confirm a new queue ID carried only by PlaybackState.
+            // A state callback alone could still refer to the title of the preceding song.
+            carTitles.observe(false, true, isPlaying, next.mediaId, activeQueueId, computeCurrentPositionMs())
         }
         if (!artworkGate.enabled || canonicalTitle.isEmpty()) return
         val hasBitmapKey = metadata.containsKey(MediaMetadata.METADATA_KEY_ALBUM_ART) ||
@@ -608,7 +613,7 @@ class SystemMediaTracker(
                 sameSongFields = canonicalTitle.isNotEmpty() && sameDuration && sameArtist && sameAlbum,
                 playing = isPlaying,
                 newMediaId = metadata.mediaId,
-                newQueueId = lastPlaybackState?.activeQueueItemId?.takeIf { it >= 0L },
+                newQueueId = activeQueueId,
                 positionMs = computeCurrentPositionMs(allowLivePoll = false)
             )
 

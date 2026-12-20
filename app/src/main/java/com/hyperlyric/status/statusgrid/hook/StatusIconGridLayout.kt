@@ -1,6 +1,6 @@
 package com.hyperlyric.status.statusgrid.hook
 
-import com.hyperlyric.status.notifgrid.model.NotifGridMode
+import com.hyperlyric.status.common.model.NotifGridMode
 import com.hyperlyric.status.statusgrid.model.StatusIconGridConfig
 import kotlin.math.ceil
 import kotlin.math.min
@@ -22,8 +22,17 @@ internal data class StatusIconGridPlan(
     val clusterHeightPx: Float = 0f,
     val overflowBadgeW: Float = 0f,
     val totalWidthPx: Int = 0,
-    val contentHeightPx: Int = 0
-)
+    val contentHeightPx: Int = 0,
+    val fullIconSizePx: Float = 0f,
+    val compactRow: Boolean = false
+) {
+    val drawPill: Boolean get() = pillPadH > 0f
+    val overflowText: String get() = when {
+        overflowCount <= 0 -> ""
+        overflowCount > 9 -> "9+"
+        else -> "+$overflowCount"
+    }
+}
 
 /**
  * Computes the horizontal pixel budget between the Super Island's outer edge and the leading edge
@@ -71,11 +80,13 @@ internal fun computeStatusIconGridPlan(
 
     // SMART_HYBRID: single system status icon stays crisp full size (~15dp).
     if (config.mode == NotifGridMode.SMART_HYBRID && iconCount == 1) {
-        val fullSize = ceil(15.5f * density).toInt()
+        val iconSize = 15.5f * density
+        val fullSize = ceil(iconSize).toInt()
         return if (fullSize <= maxAvailableWidthPx) {
             StatusIconGridPlan(
                 iconCount = 1,
                 singleFullIcon = true,
+                fullIconSizePx = iconSize,
                 clusters = 1,
                 totalWidthPx = fullSize,
                 contentHeightPx = fullSize
@@ -106,6 +117,7 @@ internal fun computeStatusIconGridPlan(
             iconCount = iconCount,
             clusters = 1,
             useSingleCellOverflow = iconCount > 4,
+            compactRow = isSingleCompactRow,
             overflowCount = if (iconCount > 4) overflow else 0,
             miniPx = miniPx,
             cellGapPx = cellGapPx,
@@ -157,6 +169,7 @@ internal fun computeStatusIconGridPlan(
         iconCount = iconCount,
         clusters = fittedGroups,
         useSingleCellOverflow = useSingleCellOverflow,
+        compactRow = isSingleCompactRow,
         overflowCount = if (useSingleCellOverflow) (iconCount - (fittedGroups * 4 - 1)).coerceAtLeast(1) else overflow,
         miniPx = miniPx,
         cellGapPx = cellGapPx,

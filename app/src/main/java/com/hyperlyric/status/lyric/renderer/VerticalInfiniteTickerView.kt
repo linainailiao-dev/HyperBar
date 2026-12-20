@@ -65,11 +65,7 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
     private val itemPadVPx = 4f * density
     private var scrollSpeedPxPerSec = 18f * density
 
-    private var lines: List<LyricLine> = emptyList()
-    private var startIndex: Int = 0
-    private var scrollYPx: Float = 0f
-    private var contentHeightPx = 0f
-    private var cycleHeightPx: Float = 0f
+    private val ticker = VerticalTickerLayout(40f * density)
 
     private var isRunning = false
     private var screenInteractive = true
@@ -77,7 +73,7 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
 
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            if (!isRunning || !screenInteractive || !isAttachedToWindow || !isShown || windowVisibility != VISIBLE || cycleHeightPx <= 1f) {
+            if (!isRunning || !canScroll()) {
                 isRunning = false
                 return
             }
@@ -87,25 +83,38 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
             val dtSec = ((frameTimeNanos - lastFrameNanos) / 1_000_000_000f).coerceIn(0f, 0.05f)
             lastFrameNanos = frameTimeNanos
 
-            scrollYPx = (scrollYPx + scrollSpeedPxPerSec * dtSec) % cycleHeightPx
+            ticker.advance(scrollSpeedPxPerSec * dtSec)
             invalidate()
             Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
     fun applyConfig(config: LyricConfig, baseTypeface: Typeface?) {
-        resetLabels()
-        mainPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, config.mainTextSizeSp, resources.displayMetrics)
-        subPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, config.subTextSizeSp, resources.displayMetrics)
-        mainPaint.typeface = KaraokeMarqueeLineView.resolveWeightedTypeface(baseTypeface, config.mainFontWeight)
-        subPaint.typeface = KaraokeMarqueeLineView.resolveWeightedTypeface(baseTypeface, config.subFontWeight)
+        val mainPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, config.mainTextSizeSp, resources.displayMetrics)
+        val subPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, config.subTextSizeSp, resources.displayMetrics)
+        val mainFace = KaraokeMarqueeLineView.resolveWeightedTypeface(baseTypeface, config.mainFontWeight)
+        val subFace = KaraokeMarqueeLineView.resolveWeightedTypeface(baseTypeface, config.subFontWeight)
+        if (mainPaint.textSize != mainPx || subPaint.textSize != subPx ||
+            mainPaint.typeface != mainFace || subPaint.typeface != subFace || mainHeight == 0f
+        ) {
+            resetLabels()
+            mainPaint.textSize = mainPx
+            subPaint.textSize = subPx
+            mainPaint.typeface = mainFace
+            subPaint.typeface = subFace
+            mainPaint.getFontMetrics(mainMetrics)
+            subPaint.getFontMetrics(subMetrics)
+            mainHeight = ceil(mainMetrics.bottom - mainMetrics.top)
+            subHeight = ceil(subMetrics.bottom - subMetrics.top)
+        }
         colors = config.lyricColors
         subOpacity = config.subOpacity
         showTranslation = config.showTranslation
         gapPx = config.lineGapDp * density
         scrollSpeedPxPerSec = max(12f, config.scrollSpeedDpPerSec * 0.42f) * density
         applyTintColors()
-        recomputeCycleHeight()
+        ticker.setMetrics(itemPadVPx * 2f + mainHeight, if (showTranslation) gapPx + subHeight else 0f)
+        updateRunningState()
         invalidate()
     }
 
@@ -122,15 +131,13 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
     }
 
     fun setLines(newLines: List<LyricLine>, startIndex: Int, resetScroll: Boolean) {
-        val safeLines = newLines.filter { it.main.isNotBlank() }
-        val changed = safeLines != this.lines || (resetScroll && startIndex != this.startIndex)
-        if (safeLines.isEmpty()) resetLabels()
-        this.lines = safeLines
-        this.startIndex = if (safeLines.isEmpty()) 0 else startIndex.coerceIn(0, safeLines.lastIndex)
-        if (resetScroll || changed) {
-            scrollYPx = 0f
-            recomputeCycleHeight()
-        }
+        if (ticker.setLines(newLines, startIndex, resetScroll)) resetLabels()
+        updateRunningState()
+        invalidate()
+    }
+
+    internal fun moveToLine(index: Int, resetScroll: Boolean) {
+        ticker.moveToLine(index, resetScroll)
         updateRunningState()
         invalidate()
     }
@@ -140,29 +147,11 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
         updateRunningState()
     }
 
-    private fun measureItemHeight(line: LyricLine): Float = itemPadVPx * 2f + mainHeight +
-        if (showTranslation && line.sub.isNotBlank()) gapPx + subHeight else 0f
-
-    private fun recomputeCycleHeight() {
-        mainPaint.getFontMetrics(mainMetrics)
-        subPaint.getFontMetrics(subMetrics)
-        mainHeight = ceil(mainMetrics.bottom - mainMetrics.top)
-        subHeight = ceil(subMetrics.bottom - subMetrics.top)
-        var sum = 0f
-        for (line in lines) {
-            sum += measureItemHeight(line)
-        }
-        // Extra space between repeats is not lyric content and must not force a fade layer.
-        contentHeightPx = sum
-        // Guarantee seamless visual repetition even if track has only 1 line
-        if (lines.size == 1 && sum < 48f * density) {
-            sum = max(sum, 40f * density)
-        }
-        cycleHeightPx = sum
-    }
+    private fun canScroll(): Boolean = isAttachedToWindow && isShown && windowVisibility == VISIBLE &&
+        screenInteractive && width > 0 && height > 0 && ticker.cycleHeightPx > 1f
 
     private fun updateRunningState() {
-        val shouldRun = isAttachedToWindow && isShown && windowVisibility == VISIBLE && screenInteractive && lines.isNotEmpty() && cycleHeightPx > 1f
+        val shouldRun = canScroll()
         if (shouldRun && !isRunning) {
             isRunning = true
             lastFrameNanos = 0L
@@ -175,6 +164,7 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        updateRunningState()
         if (h != cachedMaskHeight && h > 0) {
             cachedMaskHeight = h
             maskPaint.shader = LinearGradient(
@@ -208,42 +198,37 @@ class VerticalInfiniteTickerView(context: Context) : View(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
-        if (lines.isEmpty() || width <= 0 || height <= 0 || cycleHeightPx <= 1f) return
+        if (ticker.count == 0 || width <= 0 || height <= 0 || ticker.cycleHeightPx <= 1f) return
 
         val availW = (width - paddingLeft - paddingRight).toFloat().coerceAtLeast(1f)
         if (textWidth != availW) {
             textWidth = availW
             resetLabels()
         }
-        val overflow = contentHeightPx > height
+        val overflow = ticker.contentHeightPx > height
         val saveLayer = if (overflow) canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null) else -1
 
         val mFm = mainMetrics
         val mH = mainHeight
         val sFm = subMetrics
 
-        val count = lines.size
-        var y = -scrollYPx
-        // Draw up to 2 full cycles so viewport is always filled seamlessly
-        for (cycle in 0..2) {
-            for (offset in 0 until count) {
-                val line = lines[(startIndex + offset) % count]
-                val itemH = measureItemHeight(line)
-                if (y + itemH >= 0f && y <= height) {
-                    val mainText = label(line.main, mainPaint, mainLabels)
-                    val mainBaseline = y + itemPadVPx - mFm.top
-                    canvas.drawText(mainText, paddingLeft.toFloat(), mainBaseline, mainPaint)
+        var row = ticker.firstVisibleRow()
+        var y = ticker.top(row) - ticker.scrollPx
+        while (y < height) {
+            val line = ticker.lineAt(row)
+            val mainText = label(line.main, mainPaint, mainLabels)
+            val mainBaseline = y + itemPadVPx - mFm.top
+            canvas.drawText(mainText, paddingLeft.toFloat(), mainBaseline, mainPaint)
 
-                    if (showTranslation && line.sub.isNotBlank()) {
-                        val subText = label(line.sub, subPaint, subLabels)
-                        val subBaseline = y + itemPadVPx + mH + gapPx - sFm.top
-                        canvas.drawText(subText, paddingLeft.toFloat(), subBaseline, subPaint)
-                    }
-                }
-                y += itemH
-                if (y > height + itemH) break
+            if (showTranslation && line.sub.isNotBlank()) {
+                val subText = label(line.sub, subPaint, subLabels)
+                val subBaseline = y + itemPadVPx + mH + gapPx - sFm.top
+                canvas.drawText(subText, paddingLeft.toFloat(), subBaseline, subPaint)
             }
-            if (y > height) break
+            val step = ticker.step(row)
+            if (step <= 0f) break
+            y += step
+            if (++row == ticker.count) row = 0
         }
 
         if (saveLayer >= 0) {

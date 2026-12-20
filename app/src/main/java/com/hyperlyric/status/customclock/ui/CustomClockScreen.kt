@@ -62,9 +62,9 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -101,7 +101,7 @@ import com.hyperlyric.status.common.ui.Md3Switch
 import com.hyperlyric.status.customclock.model.CharTintTarget
 import com.hyperlyric.status.customclock.model.ClockAnchor
 import com.hyperlyric.status.customclock.model.ClockEdge
-import com.hyperlyric.status.customclock.model.ClockMetric
+import com.hyperlyric.status.customclock.model.moveComponent
 import com.hyperlyric.status.customclock.model.ClockNode
 import com.hyperlyric.status.customclock.model.ClockReadings
 import com.hyperlyric.status.customclock.model.ClockNodeType
@@ -198,7 +198,7 @@ internal fun ClockProjectEditor(
             leaving = true
         } else {
             // Undo may have brought us back to the saved state inside the debounce window.
-            if (project.draft != null) onDraft(history.graph)
+            onDraft(history.graph)
             onBack()
         }
     }
@@ -206,13 +206,13 @@ internal fun ClockProjectEditor(
 
     // Flush the last edit when leaving the app, not just after the debounce interval.
     val latestDraft by rememberUpdatedState(onDraft)
-    LaunchedEffect(graph, project.graph) {
-        if ((project.draft ?: project.graph) != graph) {
+    LaunchedEffect(graph, project.graph, leaving) {
+        if (!leaving && (project.draft ?: project.graph) != graph) {
             delay(400)
-            latestDraft(graph)
+            if (!leaving) latestDraft(graph)
         }
     }
-    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { latestDraft(history.graph) }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { if (!leaving) latestDraft(history.graph) }
     if (leaving) {
         AlertDialog(
             onDismissRequest = { leaving = false },
@@ -241,7 +241,7 @@ internal fun ClockProjectEditor(
     var pendingWire by remember { mutableStateOf<BlueprintPort?>(null) }
     val preset = CustomClockPresets.byId(project.templateId)
     var wallpaper by remember { mutableStateOf(if (preset.previewDark) PreviewWallpaper.DARK else PreviewWallpaper.LIGHT) }
-    var chargingPreview by remember { mutableStateOf(project.templateId == "charge-link") }
+    var chargeOverride by remember { mutableStateOf<Boolean?>(null) }
     var showLyric by remember { mutableStateOf(true) }
     var nudgeStep by remember { mutableFloatStateOf(0.5f) }
     var snapEnabled by rememberSaveable { mutableStateOf(true) }
@@ -266,10 +266,9 @@ internal fun ClockProjectEditor(
         }
     }
 
-    val compiled = remember(graph, chargingPreview) {
-        CustomClockCompiler.compile(graph, chargingPreview)
-    }
-    val readings = rememberClockReadings(compiled.metrics)
+    val (compiled, readings) = rememberClockPreview(graph, chargeOverride)
+    val chargingPreview = chargeOverride ?: readings.charging
+    val clock = rememberClockTime(compiled.tickPeriodMs)
 
     BackHandler(enabled = isFullscreen && !showLibrary) {
         isFullscreen = false
@@ -302,10 +301,13 @@ internal fun ClockProjectEditor(
         }
     }
 
+    fun moveNode(nodeId: String, x: Float, y: Float) {
+        onUpdate { cfg -> cfg.copy(graph = cfg.graph.moveComponent(nodeId, x, y)) }
+    }
+
     fun nudgeNode(nodeId: String, dxDp: Float, dyDp: Float) {
-        mutateNode(nodeId) { n ->
-            n.positioned(n.oxDp + dxDp, n.oyDp + dyDp)
-        }
+        val node = history.graph.nodeById(nodeId) ?: return
+        moveNode(nodeId, node.oxDp + dxDp, node.oyDp + dyDp)
     }
 
     val connectPorts = remember(onUpdate, context) {
@@ -442,7 +444,7 @@ internal fun ClockProjectEditor(
         ClockCardLibrary(
             fullscreen = isFullscreen, tab = libraryTab, onTab = { libraryTab = it },
             onAdd = ::addNode, onDismiss = { showLibrary = false }
-        ) { MiniLiveClockBadge(compiled, wallpaper, readings) }
+        ) { MiniLiveClockBadge(compiled, wallpaper, readings, clock) }
     }
 
     @Composable
@@ -454,7 +456,7 @@ internal fun ClockProjectEditor(
                     tint = if (fullscreen) Color.White else MaterialTheme.colorScheme.onSurface)
             }
             DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                DropdownMenuItem(text = { Text("保存并应用") }, onClick = {
+                DropdownMenuItem(text = { Text("保存并应用") }, enabled = compiled.hasDisplayContent, onClick = {
                     expanded = false
                     onSave(history.graph, true)
                 })
@@ -482,6 +484,7 @@ internal fun ClockProjectEditor(
     fun ComponentStage(inBlueprint: Boolean) {
         CustomClockPreviewCard(
             blueprint = inBlueprint,
+            clock = clock,
             onDragPreview = { dragPreview.value = it },
             graph = graph,
             compiled = compiled,
@@ -493,21 +496,23 @@ internal fun ClockProjectEditor(
             nudgeStep = nudgeStep,
             snapEnabled = snapEnabled,
             onToggleSnap = { snapEnabled = !snapEnabled },
-            onMoveNode = { id, x, y -> mutateNode(id) { it.positioned(x, y) } },
+            onMoveNode = ::moveNode,
+            onArrange = { next -> onUpdate { cfg -> cfg.copy(graph = next) } },
             onSelectNode = { id ->
                 selectedNodeId = id
                 selectedEdge = null
                 pendingWire = null
             },
             onWallpaperChange = { wallpaper = it },
-            onChargingToggle = { chargingPreview = it },
+            onChargingToggle = { chargeOverride = it },
+            onFollowCharging = if (chargeOverride == null) null else ({ chargeOverride = null }),
             onLyricToggle = { showLyric = it },
             onNudgeStepChange = { nudgeStep = it },
             onNudgeNode = ::nudgeNode,
-            onCenterYNode = { id -> mutateNode(id) { it.copy(oyDp = 0f) } },
+            onCenterYNode = { id -> history.graph.nodeById(id)?.let { moveNode(id, it.oxDp, 0f) } },
             onResetNodePos = { id ->
                 val (ix, iy) = initPositions[id] ?: (0f to 0f)
-                mutateNode(id) { it.positioned(ix, iy) }
+                moveNode(id, ix, iy)
             }
         )
     }
@@ -587,7 +592,7 @@ internal fun ClockProjectEditor(
                         }
                         selectedEdge = null
                     },
-                    onToggleChargingPreview = { chargingPreview = it },
+                    onToggleChargingPreview = { chargeOverride = it },
                     onNudgeNode = ::nudgeNode,
                     modifier = Modifier.fillMaxSize()
                 )
@@ -760,6 +765,7 @@ internal fun ClockProjectEditor(
                         Text(
                             text = when {
                                 live && compiled.layers.isEmpty() -> "未连接输出 · 暂停同步"
+                                live && !compiled.hasDisplayContent -> "显示内容为空 · 暂停同步"
                                 live && dirty -> "实时同步 · 未保存"
                                 live -> "实时同步 · 已保存"
                                 dirty -> "编辑中 · 未保存"
@@ -890,23 +896,18 @@ private fun DarkActionChip(label: String, accent: Boolean = false, onClick: () -
 }
 
 @Composable
-private fun MiniLiveClockBadge(compiled: CompiledClockConfig, wallpaper: PreviewWallpaper, readings: ClockReadings) {
+private fun MiniLiveClockBadge(
+    compiled: CompiledClockConfig, wallpaper: PreviewWallpaper, readings: ClockReadings, clock: State<Long>
+) {
     val dens = LocalDensity.current.density
     val drawable = remember { CustomClockDrawable() }
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-    LaunchedEffect(compiled.hasSeconds) {
-        while (true) {
-            nowMs = System.currentTimeMillis()
-            val delayMs = if (compiled.hasSeconds) 1000L - Math.floorMod(nowMs, 1000L) else 60_000L - Math.floorMod(nowMs, 60_000L)
-            delay(delayMs.coerceAtLeast(100L))
-        }
-    }
+    val nowMs by clock
     val tintArgb = if (wallpaper.darkText) AndroidColor.parseColor("#12151D") else AndroidColor.WHITE
     val widthDp = remember(compiled, dens, nowMs, readings) {
         drawable.config = compiled
         drawable.readings = readings
         drawable.density = dens
-        drawable.desiredWidthDp(dens, nowMs).coerceIn(18f, 140f)
+        drawable.replacementWidthPx(nowMs)?.let { (it / dens).coerceIn(18f, 140f) }
     }
     Box(
         modifier = Modifier
@@ -915,7 +916,9 @@ private fun MiniLiveClockBadge(compiled: CompiledClockConfig, wallpaper: Preview
             .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(10.dp))
             .padding(horizontal = 8.dp, vertical = 3.dp)
     ) {
-        Canvas(modifier = Modifier.width(widthDp.dp).height(26.dp)) {
+        if (widthDp == null) Text(if (compiled.hasDisplayContent) "当前隐藏" else "暂无内容",
+            color = Color(tintArgb), fontSize = 11.sp)
+        else Canvas(modifier = Modifier.width(widthDp.dp).height(26.dp)) {
             drawable.config = compiled
             drawable.readings = readings
             drawable.density = density
@@ -1026,25 +1029,28 @@ private fun NodeInspectorCard(
                     SourceTypographySliders(node, onUpdateNode)
                 }
 
-                ClockNodeType.CPU_TEMP, ClockNodeType.BATTERY_TEMP, ClockNodeType.CPU_USAGE, ClockNodeType.GPU_USAGE -> {
-                    val metric = requireNotNull(node.type.metric)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        for (style in listOf("label", "value", "number")) {
-                            FilterChip(
-                                selected = node.format.ifEmpty { "label" } == style,
-                                onClick = { onUpdateNode { it.copy(format = style) } },
-                                label = { Text(metric.format(metric.example, style), fontSize = 12.sp) }
-                            )
+                ClockNodeType.CPU_TEMP, ClockNodeType.BATTERY_TEMP, ClockNodeType.CPU_USAGE, ClockNodeType.GPU_USAGE,
+                ClockNodeType.POWER, ClockNodeType.MEMORY_AVAILABLE, ClockNodeType.MEMORY_USAGE,
+                ClockNodeType.CPU_FREQ, ClockNodeType.GPU_FREQ, ClockNodeType.REFRESH_RATE -> {
+                    ClockMetricInspector(node, onUpdateNode)
+                    SourceTypographySliders(node, onUpdateNode)
+                }
+
+                ClockNodeType.PROGRESS, ClockNodeType.SPARKLINE -> ClockChartInspector(node, onUpdateNode)
+
+                ClockNodeType.LUNAR, ClockNodeType.SOLAR_TERM, ClockNodeType.FESTIVAL -> {
+                    if (node.type != ClockNodeType.LUNAR) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for ((key, label) in listOf("next" to "当天或倒数", "today" to "仅当天")) {
+                                FilterChip(
+                                    selected = if (key == "today") node.format == key else node.format != "today",
+                                    onClick = { onUpdateNode { it.copy(format = key) } },
+                                    label = { Text(label) }
+                                )
+                            }
                         }
+                        Text("选择「仅当天」后，遇到对应日期才显示。", style = MaterialTheme.typography.bodySmall)
                     }
-                    val source = when (metric) {
-                        ClockMetric.CPU_TEMP -> "取可用 CPU 温区的最高温度，约每 4 秒刷新。"
-                        ClockMetric.BATTERY_TEMP -> "来自系统电池温度广播，随系统更新。"
-                        ClockMetric.CPU_USAGE -> "全机 CPU 占用，约每 2 秒刷新，首次需等两次采样。"
-                        ClockMetric.GPU_USAGE -> "读取设备提供的 GPU 负载，约每 2 秒刷新。"
-                    }
-                    Text(source + "上方为格式示例。连到输出后显示实测值；-- 表示暂时无读数或系统限制访问。预览和状态栏权限可能不同。",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     SourceTypographySliders(node, onUpdateNode)
                 }
 
@@ -1167,6 +1173,7 @@ private fun NodeInspectorCard(
                     }
                 }
             }
+            if (node.type.isPositionSource) ClockRuleInspector(node, onUpdateNode)
         }
     }
 }
@@ -1201,7 +1208,7 @@ private fun SourceTypographySliders(
 }
 
 @Composable
-private fun LabeledSlider(
+internal fun LabeledSlider(
     label: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
@@ -1225,7 +1232,7 @@ private val HEX_INPUT = Regex("#?(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ColorPalettePicker(
+internal fun ColorPalettePicker(
     label: String,
     hex: String,
     onPick: (String) -> Unit

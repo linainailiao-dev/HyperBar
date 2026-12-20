@@ -30,6 +30,7 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hyperlyric.status.common.ui.Md3Switch
+import com.hyperlyric.status.customclock.model.CustomClockCompiler
 import com.hyperlyric.status.customclock.model.CustomClockConfig
 
 @Composable
@@ -140,7 +141,10 @@ internal fun CustomClockTile(
                 )
             }
 
-            Md3Switch(checked = config.enabled, onCheckedChange = onToggle)
+            Md3Switch(checked = config.enabled, onCheckedChange = { enable ->
+                if (enable && !CustomClockCompiler.compile(config.graph).hasDisplayContent) onClick()
+                else onToggle(enable)
+            })
             Icon(
                 imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
                 contentDescription = null,

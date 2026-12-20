@@ -1,5 +1,7 @@
 package com.hyperlyric.status.notifgrid.model
 
+import com.hyperlyric.status.common.model.NotifGridMode
+
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -7,7 +9,6 @@ import kotlin.math.ceil
 
 class NotifGridLayoutTest {
     @Test fun eachGroupUsesOnlyOccupiedRowsAndColumns() {
-        val one = 18
         val two = 39
         for (horizontal in listOf(false, true)) {
             val config = NotifGridConfig(maxGroups = 3, compactTwoIcons = horizontal)
@@ -17,6 +18,7 @@ class NotifGridLayoutTest {
                 val preceding = (count - 1) / 4
                 val cells = count - 4 * preceding
                 val tail = grid.cluster(preceding)
+                val one = if (preceding > 0 && cells == 1) 30 else 18
                 val narrow = cells == 1 || (cells == 2 && !horizontal)
                 val short = cells == 1 || (cells == 2 && horizontal)
                 assertEquals(cells, tail.cells)
@@ -40,19 +42,39 @@ class NotifGridLayoutTest {
             assertEquals(listOf(27), NotifGridLayout(config, 2f, 2).slotWidths(0))
             assertEquals(listOf(48), NotifGridLayout(config, 2f, 3).slotWidths(0))
             val grid = NotifGridLayout(config, 2f, 5)
-            val plan = grid.plan(85)
+            val plan = grid.plan(97)
             if (mode == NotifGridMode.SINGLE_BADGE) {
                 assertEquals(48, plan.totalWidthPx)
                 assertTrue(plan.useSingleCellOverflow)
                 assertEquals(2, plan.overflowCount)
             } else {
-                assertEquals(85, plan.totalWidthPx)
+                assertEquals(97, plan.totalWidthPx)
                 assertEquals(2, plan.visibleClusterCount)
             }
         }
-        val smart = NotifGridConfig(mode = NotifGridMode.SMART_HYBRID)
-        assertEquals(30, NotifGridLayout(smart, 2f, 1).minimumWidthPx)
-        assertEquals(67, NotifGridLayout(smart, 2f, 5).plan(100).totalWidthPx)
+    }
+
+    @Test fun aLoneTailMatchesTheNormalIconWithoutResizingPrecedingGroups() {
+        val smart = NotifGridConfig(mode = NotifGridMode.SMART_HYBRID, maxGroups = 3)
+        val single = NotifGridLayout(smart, 2f, 1).cluster(0)
+        assertEquals(30f, single.iconPx, 0f)
+        for (mode in listOf(NotifGridMode.SMART_HYBRID, NotifGridMode.CLEAN_2X2, NotifGridMode.PILL_2X2)) {
+            val config = smart.copy(mode = mode, miniIconSizeDp = 8f)
+            for (full in 1..2) {
+                val count = full * 4 + 1
+                val grid = NotifGridLayout(config, 2f, count)
+                for (g in 0 until full) assertEquals(16f, grid.cluster(g).iconPx, 0f)
+                val tail = grid.cluster(full)
+                assertEquals(single.iconPx, tail.iconPx, 0f)
+                assertEquals(single.iconPx + 2f * grid.pillPadPx, tail.widthPx, 0.001f)
+                assertEquals(tail.widthPx, tail.heightPx, 0f)
+                val width = grid.slotWidths(0).first()
+                assertEquals(full + 1, grid.plan(width).visibleClusterCount)
+                assertTrue(grid.plan(width - 1).visibleClusterCount <= full)
+                assertEquals(16f, NotifGridLayout(config, 2f, count + 1).cluster(full).iconPx, 0f)
+            }
+        }
+        assertEquals(listOf(79, 39), NotifGridLayout(smart, 2f, 5).slotWidths(0))
     }
 
     @Test fun shortIslandNeverGetsHalfAClusterAndZeroIsReversible() {

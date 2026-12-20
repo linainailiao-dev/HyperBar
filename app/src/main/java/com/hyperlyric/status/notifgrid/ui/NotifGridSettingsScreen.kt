@@ -56,7 +56,7 @@ import com.hyperlyric.status.common.ui.ConfigSwitchRow
 import com.hyperlyric.status.common.ui.Md3Switch
 import com.hyperlyric.status.common.ui.SectionCard
 import com.hyperlyric.status.notifgrid.model.NotifGridConfig
-import com.hyperlyric.status.notifgrid.model.NotifGridMode
+import com.hyperlyric.status.common.model.NotifGridMode
 import com.hyperlyric.status.notifgrid.preview.NotifGridPreviewCard
 import com.hyperlyric.status.statusgrid.model.STATUS_ICON_GRID_VISIBLE
 import com.hyperlyric.status.statusgrid.model.StatusIconGridConfig
@@ -206,7 +206,7 @@ internal fun NotifGridSettingsScreen(
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
                                     Text(
-                                        text = status.notifGridDebugInfo.ifBlank {
+                                        text = status.probeMessage.ifBlank { status.notifGridDebugInfo }.ifBlank {
                                             if (grid.enabled) "已开启，收到通知后自动以 2×2 宫格渲染" else "当前已关闭（使用系统原生单排图标）"
                                         },
                                         style = MaterialTheme.typography.bodySmall,
@@ -298,7 +298,9 @@ internal fun NotifGridSettingsScreen(
                         }
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            text = grid.mode.description,
+                            text = if (grid.mode == NotifGridMode.SMART_HYBRID) {
+                                "每组单独判断大小。组内只有 1 个时按正常大小显示，2 至 4 个时紧凑排列。"
+                            } else grid.mode.description,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -310,7 +312,9 @@ internal fun NotifGridSettingsScreen(
                     SectionCard(title = "尺寸微调与共存策略", badge = "实时热生效") {
                         ConfigSwitchRow(
                             title = "每组只有 2 个图标时横排",
-                            subtitle = "关闭时上下排列，只占一列。单个图标始终居中，只占一格。",
+                            subtitle = if (grid.mode == NotifGridMode.SINGLE_BADGE) {
+                                "关闭时上下排列，只占一列。"
+                            } else "关闭时上下排列，只占一列。满组后剩下 1 个图标时，按正常大小居中显示。",
                             checked = grid.compactTwoIcons,
                             onCheckedChange = { c ->
                                 onUpdate { it.copy(compactTwoIcons = c) }

@@ -217,24 +217,7 @@ object LrcParser {
             emptyList()
         }
 
-        // Convert explicit empty timestamp lines into endTimeMs boundaries for the preceding line
-        val contentEntries = mutableListOf<RawEntry>()
-        for (entry in mainEntries) {
-            if (entry.isExplicitEndMarker) {
-                val prevIdx = contentEntries.lastIndex
-                if (prevIdx >= 0 && contentEntries[prevIdx].endTimeMs <= contentEntries[prevIdx].timeMs &&
-                    entry.timeMs > contentEntries[prevIdx].timeMs
-                ) {
-                    val prev = contentEntries[prevIdx]
-                    contentEntries[prevIdx] = prev.copy(
-                        endTimeMs = entry.timeMs,
-                        singEndTimeMs = entry.timeMs
-                    )
-                }
-            } else {
-                contentEntries.add(entry)
-            }
-        }
+        val contentEntries = mainEntries.filterNot { it.isExplicitEndMarker }
         if (contentEntries.isEmpty()) return null
 
         // Group entries sharing identical timestamps (embedded bilingual LRC)
@@ -272,6 +255,20 @@ object LrcParser {
                     )
                 )
                 i += 1
+            }
+        }
+
+        // Both lists are sorted. Attach the first later marker to the grouped line, even when
+        // the last raw entry was its translation. Word timings still determine the vocal tail.
+        var preceding = -1
+        for (marker in mainEntries) {
+            if (!marker.isExplicitEndMarker) continue
+            while (preceding < groupedMain.lastIndex && groupedMain[preceding + 1].timeMs < marker.timeMs) {
+                preceding++
+            }
+            val line = groupedMain.getOrNull(preceding) ?: continue
+            if (line.endTimeMs <= line.timeMs) {
+                groupedMain[preceding] = line.copy(endTimeMs = marker.timeMs, singEndTimeMs = marker.timeMs)
             }
         }
 

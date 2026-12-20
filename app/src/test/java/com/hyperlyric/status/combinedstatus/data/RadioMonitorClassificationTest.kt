@@ -171,6 +171,35 @@ class RadioMonitorClassificationTest {
     }
 
     @Test
+    fun nativeLabelFallsBackOnlyWhenLastSourceClearsOrDetaches() {
+        val phone = NativeNetworkLabelSource()
+        val mirror = NativeNetworkLabelSource()
+        val sources = mutableListOf(phone, mirror)
+        fun displayed(subId: Int = 1): String? {
+            val labels = mutableMapOf<Int, String>()
+            sources.forEach { it.collectInto(labels) }
+            return resolveNetworkLabel(labels[subId], "5G")
+        }
+        assertTrue(phone.update(1, "5GA"))
+        assertTrue(mirror.update(1, "5GA"))
+        assertTrue(phone.update(1, ""))
+        assertEquals("5GA", displayed())
+        sources.remove(phone)
+        assertEquals("5GA", displayed())
+        val rebuilt = NativeNetworkLabelSource()
+        sources.add(rebuilt)
+        assertTrue(rebuilt.update(1, " 5GA "))
+        assertFalse(rebuilt.update(1, "5GA"))
+        sources.remove(mirror)
+        assertEquals("5GA", displayed())
+        assertTrue(rebuilt.update(2, "5GA"))
+        assertEquals("5G", displayed())
+        assertEquals("5GA", displayed(2))
+        sources.remove(rebuilt)
+        assertEquals("5G", displayed(2))
+    }
+
+    @Test
     fun nativeNetworkLabelNormalizationAndTransitionGuardsFreshEmptyViews() {
         assertEquals("5GA", normalizeNativeNetworkLabel(" 5GA "))
         assertEquals("5G+", normalizeNativeNetworkLabel("5G+"))

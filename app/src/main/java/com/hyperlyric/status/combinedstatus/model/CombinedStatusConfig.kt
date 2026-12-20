@@ -122,8 +122,7 @@ data class CombinedStatusConfig(
     }
 
     fun reset(target: CombinedStyle, ring: RingStyle = ringStyle) = edit(target, ring) {
-        if (target == CombinedStyle.RING && ring == RingStyle.APPLE_DUO) StyleSettings.duoDefaults()
-        else StyleSettings.defaultsFor(target)
+        StyleSettings.defaultsFor(target, ring)
     }
 
     fun toJsonObject() = JSONObject().apply {
@@ -239,7 +238,8 @@ data class StyleSettings(
             chargingColor = 0xFF56DF83.toInt(), lowColor = 0xFFFF4541.toInt()
         )
 
-        fun defaultsFor(style: CombinedStyle): StyleSettings = when (style) {
+        fun defaultsFor(style: CombinedStyle, ring: RingStyle = RingStyle.CLASSIC): StyleSettings = when (style) {
+            CombinedStyle.RING -> if (ring == RingStyle.APPLE_DUO) duoDefaults() else StyleSettings()
             CombinedStyle.IOS26 -> StyleSettings(
                 heightDp = 13,
                 networkWeight = 800,

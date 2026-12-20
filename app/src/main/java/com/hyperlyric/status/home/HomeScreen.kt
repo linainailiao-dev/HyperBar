@@ -72,7 +72,8 @@ internal fun HomeHubContent(
     onOpenCustomClock: () -> Unit
 ) {
     val active = status.isSystemUiConnected
-    val standby = remember(config) { !SystemUiBindings.from(config).hasAnyActive }
+    val plan = remember(config) { SystemUiBindings.from(config) }
+    val standby = !plan.hasAnyActive
     val selfHooked = remember { ModuleStatus.isSelfHooked() }
     val statusContainer = if (active) {
         MaterialTheme.colorScheme.primaryContainer
@@ -124,6 +125,7 @@ internal fun HomeHubContent(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = when {
+                                    status.probeMessage.isNotEmpty() -> status.probeMessage
                                     !active -> "未检测到 SystemUI 心跳"
                                     standby -> "已激活 · 全部功能待机"
                                     else -> "已激活 · SystemUI (PID ${status.systemUiPid})"
@@ -149,8 +151,10 @@ internal fun HomeHubContent(
                                     val combinedState = if (config.combinedStatus.enabled) " · 三合一开启" else ""
                                     val orderState = if (config.statusBarOrder.enabled) " · 排序开启" else ""
                                     val customClockState = if (config.customClock.enabled) " · 蓝图时钟开启" else ""
-                                    val clockSecState = if (config.showClockSeconds && !config.customClock.enabled) " · 时间显秒" else ""
+                                    val clockSecState = if (plan.clockSeconds) " · 时间显秒" else ""
                                     "$lyricState · $gridState$combinedState$orderState$customClockState$clockSecState"
+                                } else if (status.probeMessage.isNotEmpty()) {
+                                    "连接确认后显示当前进程的挂载状态"
                                 } else if (selfHooked) {
                                     "请确认作用域勾选了「系统界面 (com.android.systemui)」并重启系统界面"
                                 } else {
@@ -167,16 +171,20 @@ internal fun HomeHubContent(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            HookBadge("状态栏挂载", status.statusBarBound)
-                            HookBadge("MiuiClock", status.clockHooked)
-                            HookBadge("明暗反色", status.darkHooked)
-                            HookBadge("超级岛监听", status.islandHooked)
-                            HookBadge("通知四宫格", status.notifGridHooked)
-                            if (STATUS_ICON_GRID_VISIBLE) {
+                            if (plan.needsBar) {
+                                HookBadge("状态栏挂载", status.statusBarBound)
+                                HookBadge("明暗反色", status.darkHooked)
+                                HookBadge("超级岛监听", status.islandHooked)
+                            }
+                            if (plan.needsClockVisibility) HookBadge("时钟显隐", status.clockHooked)
+                            if (plan.customClock) HookBadge("自定义时钟", status.customClockAttached)
+                            if (plan.clockSeconds) HookBadge("原生显秒", status.clockSecondsAttached)
+                            if (plan.notificationGrid) HookBadge("通知四宫格", status.notifGridHooked)
+                            if (plan.statusGrid) {
                                 HookBadge("状态四宫格", status.statusGridHooked)
                             }
-                            HookBadge("通知歌词", status.notifHooked)
-                            HookBadge("MediaSession", status.mediaHooked)
+                            if (plan.notificationLyrics) HookBadge("通知歌词", status.notifHooked)
+                            if (plan.lyrics) HookBadge("MediaSession", status.mediaHooked)
                         }
                         if (status.frameworkInfo.isNotBlank()) {
                             Text(
@@ -201,7 +209,10 @@ internal fun HomeHubContent(
                         }
                     }
 
-                    if (status.lastError.isNotBlank()) {
+                    if (status.deliveryMessage.isNotBlank()) {
+                        Text(status.deliveryMessage, style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (active && status.lastError.isNotBlank()) {
                         Text(
                             text = "最近诊断日志：${status.lastError}",
                             style = MaterialTheme.typography.labelSmall,
@@ -294,7 +305,7 @@ internal fun HomeHubContent(
                 Spacer(Modifier.height(12.dp))
                 StatusBarOrderTile(
                     config = config.statusBarOrder,
-                    showClockSeconds = config.showClockSeconds,
+                    showClockSeconds = plan.clockSeconds,
                     onToggle = { enabled -> configRepository.updateStatusBarOrder { it.copy(enabled = enabled) } },
                     onClick = onOpenStatusBarOrder
                 )

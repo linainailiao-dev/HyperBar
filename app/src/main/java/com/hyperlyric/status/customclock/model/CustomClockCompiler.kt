@@ -3,137 +3,152 @@ package com.hyperlyric.status.customclock.model
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Indexed once per immutable editor snapshot. Only the output accepts ordered, multiple links. */
+internal class ClockGraphIndex(graph: CustomClockGraph) {
+    val nodes = HashMap<String, ClockNode>(graph.nodes.size)
+    val output = graph.nodes.firstOrNull { it.type == ClockNodeType.OUTPUT }
+    private val inputs = HashMap<Pair<String, String>, ClockEdge>()
+    val layers = ArrayList<ClockEdge>()
+    val outgoing by lazy { graph.edges.groupBy(ClockEdge::fromId) }
+    val normal by lazy { CustomClockCompiler.evaluate(this, charging = false) }
+    val charging by lazy { CustomClockCompiler.evaluate(this, charging = true) }
+
+    init {
+        for (node in graph.nodes) nodes.putIfAbsent(node.id, node)
+        for (edge in graph.edges) {
+            if (edge.toPort == "layers") {
+                if (edge.toId == output?.id) layers.add(edge)
+            } else inputs.putIfAbsent(edge.toId to edge.toPort, edge)
+        }
+    }
+
+    fun input(id: String, port: String): ClockEdge? = inputs[id to port]
+}
+
 /** Compiles a node graph into a flat renderable clock config and validates blueprint connections. */
 object CustomClockCompiler {
 
-    fun compile(graph: CustomClockGraph, charging: Boolean = false): CompiledClockConfig {
-        val byId = graph.nodes.associateBy { it.id }
-        val out = graph.outputNode()
-        if (out == null) {
-            return CompiledClockConfig(ClockAnchor.LEFT, 76f, 1f, emptyList())
-        }
-        val layerEdges = graph.edges.filter { it.toId == out.id && it.toPort == "layers" }
-        val layers = layerEdges.mapNotNull { edge ->
-            evalLayerChain(edge.fromId, graph, byId, charging, HashSet())
-        }
+    fun compile(graph: CustomClockGraph, charging: Boolean = false): CompiledClockConfig =
+        if (charging) graph.index.charging else graph.index.normal
+
+    internal fun evaluate(index: ClockGraphIndex, charging: Boolean): CompiledClockConfig {
+        val out = index.output ?: return CompiledClockConfig(ClockAnchor.LEFT, 76f, 1f, emptyList())
+        val evaluator = Evaluator(index, charging)
+        val layers = index.layers.mapNotNull { evaluator.evalLayerChain(it.fromId, HashSet()) }
         return CompiledClockConfig(
             align = out.align,
             widthDp = out.widthDp.coerceIn(28f, 180f),
             scale = out.scale.coerceIn(0.6f, 1.6f),
             layers = layers,
-            autoWidth = out.autoWidth
+            autoWidth = out.autoWidth,
+            usesCharging = evaluator.usesCharging
         )
     }
 
-    private fun evalLayerChain(
-        nodeId: String,
-        graph: CustomClockGraph,
-        byId: Map<String, ClockNode>,
-        charging: Boolean,
-        visited: MutableSet<String>
-    ): CompiledClockLayer? {
-        if (!visited.add(nodeId)) return null
-        val node = byId[nodeId] ?: return null
-        return when (node.type) {
-            ClockNodeType.TIME,
-            ClockNodeType.DATE,
-            ClockNodeType.WEEKDAY,
-            ClockNodeType.COUNTDOWN,
-            ClockNodeType.CPU_TEMP, ClockNodeType.BATTERY_TEMP, ClockNodeType.CPU_USAGE, ClockNodeType.GPU_USAGE,
-            ClockNodeType.TEXT -> {
-                val baseColor = resolveInputColor(node, "color", graph, byId, charging)
-                    ?: ResolvedColor.Solid(CustomClockFormatter.parseHexColor(node.colorHex))
-                CompiledClockLayer(
-                    nodeId = node.id,
-                    type = node.type,
-                    format = node.format,
-                    text = node.text,
-                    countdown = node.countdown,
-                    locale = node.locale,
-                    sizeDp = node.sizeDp,
-                    weight = node.weight,
-                    oxDp = node.oxDp,
-                    oyDp = node.oyDp,
-                    restXDp = node.restXDp,
-                    anchor = node.anchor,
-                    letterSpacing = node.letterSpacing,
-                    opacity = node.opacity,
-                    baseColor = baseColor
-                )
-            }
-            ClockNodeType.FIRST_CHAR -> {
-                val inEdge = graph.edges.firstOrNull { it.toId == node.id && it.toPort == "in" } ?: return null
-                val base = evalLayerChain(inEdge.fromId, graph, byId, charging, visited) ?: return null
-                val fcColor = resolveInputColor(node, "color", graph, byId, charging)
-                    ?: ResolvedColor.Solid(CustomClockFormatter.parseHexColor(node.colorHex, 0xFFFF5B6E.toInt()))
-                base.copy(
-                    firstChar = CompiledFirstChar(
-                        color = fcColor,
-                        count = node.firstCharCount,
-                        scale = node.firstCharScale,
-                        weight = node.firstCharWeight
+    private class Evaluator(val index: ClockGraphIndex, val charging: Boolean) {
+        var usesCharging = false
+            private set
+
+        fun evalLayerChain(nodeId: String, visited: MutableSet<String>): CompiledClockLayer? {
+            if (!visited.add(nodeId)) return null
+            val node = index.nodes[nodeId] ?: return null
+            return when (node.type) {
+                ClockNodeType.TIME, ClockNodeType.DATE, ClockNodeType.COUNTDOWN, ClockNodeType.TEXT, ClockNodeType.WEEKDAY,
+                ClockNodeType.CPU_TEMP, ClockNodeType.BATTERY_TEMP, ClockNodeType.CPU_USAGE, ClockNodeType.GPU_USAGE,
+                ClockNodeType.POWER, ClockNodeType.MEMORY_AVAILABLE, ClockNodeType.MEMORY_USAGE,
+                ClockNodeType.CPU_FREQ, ClockNodeType.GPU_FREQ, ClockNodeType.REFRESH_RATE,
+                ClockNodeType.LUNAR, ClockNodeType.SOLAR_TERM, ClockNodeType.FESTIVAL,
+                ClockNodeType.PROGRESS, ClockNodeType.SPARKLINE -> {
+                    if (node.visibility.needsCharging) usesCharging = true
+                    val baseColor = resolveInputColor(node, "color")
+                        ?: ResolvedColor.Solid(CustomClockFormatter.parseHexColor(node.colorHex))
+                    CompiledClockLayer(
+                        nodeId = node.id,
+                        type = node.type,
+                        format = node.format,
+                        text = node.text,
+                        countdown = node.countdown,
+                        locale = node.locale,
+                        sizeDp = node.sizeDp,
+                        weight = node.weight,
+                        oxDp = node.oxDp,
+                        oyDp = node.oyDp,
+                        restXDp = node.restXDp,
+                        visibility = node.visibility,
+                        showInState = node.visibility.allows(charging),
+                        warning = node.warning,
+                        chart = if (node.type.isChart) node.chart else null,
+                        anchor = node.anchor,
+                        letterSpacing = node.letterSpacing,
+                        opacity = node.opacity,
+                        baseColor = baseColor
                     )
-                )
-            }
-            ClockNodeType.CHAR_TINT -> {
-                val inEdge = graph.edges.firstOrNull { it.toId == node.id && it.toPort == "in" } ?: return null
-                val base = evalLayerChain(inEdge.fromId, graph, byId, charging, visited) ?: return null
-                val tintColor = resolveInputColor(node, "color", graph, byId, charging)
-                    ?: ResolvedColor.Solid(CustomClockFormatter.parseHexColor(node.colorHex, 0xFF9DB5E5.toInt()))
-                base.copy(charTints = base.charTints + CompiledCharTint(node.tintTarget, tintColor))
-            }
-            ClockNodeType.PILL -> {
-                val inEdge = graph.edges.firstOrNull { it.toId == node.id && it.toPort == "in" } ?: return null
-                val base = evalLayerChain(inEdge.fromId, graph, byId, charging, visited) ?: return null
-                val bgColor = resolveInputColor(node, "bg", graph, byId, charging)
-                    ?: ResolvedColor.Solid(CustomClockFormatter.parseHexColor(node.colorHex, 0xFFFF4D4F.toInt()))
-                base.copy(
-                    pill = CompiledPill(
-                        bgColor = bgColor,
-                        radiusDp = node.pillRadiusDp,
-                        padXDp = node.pillPadXDp,
-                        padYDp = node.pillPadYDp
+                }
+                ClockNodeType.FIRST_CHAR -> {
+                    val inEdge = index.input(node.id, "in") ?: return null
+                    val base = evalLayerChain(inEdge.fromId, visited) ?: return null
+                    val fcColor = resolveInputColor(node, "color")
+                        ?: ResolvedColor.Solid(CustomClockFormatter.parseHexColor(node.colorHex, 0xFFFF5B6E.toInt()))
+                    base.copy(
+                        firstChar = CompiledFirstChar(
+                            color = fcColor,
+                            count = node.firstCharCount,
+                            scale = node.firstCharScale,
+                            weight = node.firstCharWeight
+                        )
                     )
-                )
+                }
+                ClockNodeType.CHAR_TINT -> {
+                    val inEdge = index.input(node.id, "in") ?: return null
+                    val base = evalLayerChain(inEdge.fromId, visited) ?: return null
+                    val tintColor = resolveInputColor(node, "color")
+                        ?: ResolvedColor.Solid(CustomClockFormatter.parseHexColor(node.colorHex, 0xFF9DB5E5.toInt()))
+                    base.copy(charTints = base.charTints + CompiledCharTint(node.tintTarget, tintColor))
+                }
+                ClockNodeType.PILL -> {
+                    val inEdge = index.input(node.id, "in") ?: return null
+                    val base = evalLayerChain(inEdge.fromId, visited) ?: return null
+                    val bgColor = resolveInputColor(node, "bg")
+                        ?: ResolvedColor.Solid(CustomClockFormatter.parseHexColor(node.colorHex, 0xFFFF4D4F.toInt()))
+                    base.copy(
+                        pill = CompiledPill(
+                            bgColor = bgColor,
+                            radiusDp = node.pillRadiusDp,
+                            padXDp = node.pillPadXDp,
+                            padYDp = node.pillPadYDp
+                        )
+                    )
+                }
+                else -> null
             }
-            else -> null
         }
-    }
 
-    private fun resolveInputColor(
-        node: ClockNode,
-        portId: String,
-        graph: CustomClockGraph,
-        byId: Map<String, ClockNode>,
-        charging: Boolean
-    ): ResolvedColor? {
-        val edge = graph.edges.firstOrNull { it.toId == node.id && it.toPort == portId } ?: return null
-        return evalColorNode(edge.fromId, graph, byId, charging, HashSet())
-    }
-
-    private fun evalColorNode(
-        nodeId: String,
-        graph: CustomClockGraph,
-        byId: Map<String, ClockNode>,
-        charging: Boolean,
-        visited: MutableSet<String>
-    ): ResolvedColor? {
-        if (!visited.add(nodeId)) return null
-        val node = byId[nodeId] ?: return null
-        return when (node.type) {
-            ClockNodeType.COLOR -> ResolvedColor.Solid(CustomClockFormatter.parseHexColor(node.colorHex))
-            ClockNodeType.GRADIENT -> ResolvedColor.Gradient(
-                startArgb = CustomClockFormatter.parseHexColor(node.colorHex, 0xFF7AF0C5.toInt()),
-                endArgb = CustomClockFormatter.parseHexColor(node.colorHex2, 0xFF72C4FF.toInt())
-            )
-            ClockNodeType.SYSTEM_COLOR -> ResolvedColor.SystemTint
-            ClockNodeType.CHARGE_COLOR -> {
+        private fun resolveInputColor(node: ClockNode, portId: String): ResolvedColor? {
+            val edge = index.input(node.id, portId) ?: return null
+            var color = index.nodes[edge.fromId] ?: return null
+            // Only charge switches accept color inputs. Keep both ports indexed so the next
+            // battery event can take the other branch without rescanning the graph.
+            var remaining = index.nodes.size
+            while (color.type == ClockNodeType.CHARGE_COLOR) {
+                if (remaining-- == 0) return null // malformed local cycle
+                usesCharging = true
                 val port = if (charging) "charging" else "normal"
-                val fallback = if (charging) node.chargeHex else node.colorHex
-                resolveInputColor(node, port, graph, byId, charging)
-                    ?: ResolvedColor.Solid(CustomClockFormatter.parseHexColor(fallback))
+                val upstream = index.input(color.id, port)?.let { index.nodes[it.fromId] }
+                if (upstream == null) {
+                    val fallback = if (charging) color.chargeHex else color.colorHex
+                    return ResolvedColor.Solid(CustomClockFormatter.parseHexColor(fallback))
+                }
+                color = upstream
             }
-            else -> null
+            return when (color.type) {
+                ClockNodeType.COLOR -> ResolvedColor.Solid(CustomClockFormatter.parseHexColor(color.colorHex))
+                ClockNodeType.GRADIENT -> ResolvedColor.Gradient(
+                    startArgb = CustomClockFormatter.parseHexColor(color.colorHex, 0xFF7AF0C5.toInt()),
+                    endArgb = CustomClockFormatter.parseHexColor(color.colorHex2, 0xFF72C4FF.toInt())
+                )
+                ClockNodeType.SYSTEM_COLOR -> ResolvedColor.SystemTint
+                else -> null
+            }
         }
     }
 
@@ -146,8 +161,8 @@ object CustomClockCompiler {
             val cur = stack.removeLast()
             if (cur == fromId) return true
             if (!seen.add(cur)) continue
-            for (e in graph.edges) {
-                if (e.fromId == cur) stack.addLast(e.toId)
+            for (e in graph.index.outgoing[cur].orEmpty()) {
+                stack.addLast(e.toId)
             }
         }
         return false
@@ -181,18 +196,17 @@ object CustomClockCompiler {
         graph: CustomClockGraph,
         heightOf: (ClockNode) -> Float = { estimatedHeightDp(it) }
     ): CustomClockGraph {
-        val byId = graph.nodes.associateBy { it.id }
+        val index = graph.index
         val cols = Array(6) { ArrayList<ClockNode>() }
         for (n in graph.nodes) {
             val col = when (n.type.category) {
                 ClockNodeCategory.COLOR -> {
-                    if (graph.edges.any { it.toId == n.id }) 1 else 0
+                    if (n.type.inputs.any { index.input(n.id, it.id) != null }) 1 else 0
                 }
                 ClockNodeCategory.SOURCE -> 2
                 ClockNodeCategory.MODIFIER -> {
-                    val chainedFromMod = graph.edges.any { e ->
-                        e.toId == n.id && e.toPort == "in" && byId[e.fromId]?.type?.category == ClockNodeCategory.MODIFIER
-                    }
+                    val source = index.input(n.id, "in")?.fromId
+                    val chainedFromMod = index.nodes[source]?.type?.category == ClockNodeCategory.MODIFIER
                     if (chainedFromMod) 4 else 3
                 }
                 ClockNodeCategory.OUTPUT -> 5
@@ -229,8 +243,12 @@ object CustomClockCompiler {
         ClockNodeType.FIRST_CHAR -> 136f
         ClockNodeType.PILL -> 136f
         ClockNodeType.OUTPUT -> 132f
+        ClockNodeType.TIME, ClockNodeType.DATE, ClockNodeType.COUNTDOWN, ClockNodeType.TEXT, ClockNodeType.WEEKDAY,
         ClockNodeType.CPU_TEMP, ClockNodeType.BATTERY_TEMP, ClockNodeType.CPU_USAGE, ClockNodeType.GPU_USAGE,
-        ClockNodeType.TIME, ClockNodeType.DATE, ClockNodeType.WEEKDAY, ClockNodeType.TEXT, ClockNodeType.COUNTDOWN -> 148f
+        ClockNodeType.POWER, ClockNodeType.MEMORY_AVAILABLE, ClockNodeType.MEMORY_USAGE,
+        ClockNodeType.CPU_FREQ, ClockNodeType.GPU_FREQ, ClockNodeType.REFRESH_RATE,
+        ClockNodeType.LUNAR, ClockNodeType.SOLAR_TERM, ClockNodeType.FESTIVAL,
+        ClockNodeType.PROGRESS, ClockNodeType.SPARKLINE -> 148f
     }
 
     /** Generates a clean human-readable compiled JSON preview (read-only export in UI). */
@@ -249,6 +267,12 @@ object CustomClockCompiler {
                 for (l in c.layers) {
                     put(JSONObject().apply {
                         put("id", l.nodeId)
+                        if (l.visibility != ClockVisibility.ALWAYS) put("visibility", l.visibility.name)
+                        l.warning?.let { put("warning", it.toJson()) }
+                        l.chart?.let { put("chart", it.toJson()) }
+                        val source = graph.index.nodes[l.nodeId]
+                        if (source?.locked == true) put("locked", true)
+                        if (!source?.groupId.isNullOrEmpty()) put("groupId", source?.groupId)
                         put("type", l.type.key)
                         if (l.type == ClockNodeType.COUNTDOWN) put("countdown", l.countdown.toJsonObject())
                         else put("format", if (l.type == ClockNodeType.TEXT) l.text else l.format)

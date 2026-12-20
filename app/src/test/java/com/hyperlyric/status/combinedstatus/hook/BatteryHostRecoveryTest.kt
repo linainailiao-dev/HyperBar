@@ -1,11 +1,33 @@
 package com.hyperlyric.status.combinedstatus.hook
 
 import android.view.View
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BatteryHostRecoveryTest {
+    @Test fun hiddenBatteryReleasesMasksOnceEvenIfAnAncestorHidFirst() {
+        for (visibility in listOf(View.INVISIBLE, View.GONE)) {
+            fun action(self: Int, owned: Boolean) = hiddenBatteryAction(self, owned, owned, false, false, false)
+            // Ancestor hidden while the battery itself is still VISIBLE.
+            assertEquals(HiddenBatteryAction.NONE, action(View.VISIBLE, true))
+            assertEquals(HiddenBatteryAction.RESTORE, action(visibility, true))
+            // Only the ancestor returns. The already-restored battery stays hidden.
+            assertEquals(HiddenBatteryAction.NONE, action(visibility, false))
+        }
+        assertEquals(HiddenBatteryAction.RESTORE, hiddenBatteryAction(View.GONE, false, true, false, false, false))
+    }
+
+    @Test fun chargingIslandKeepsOnlyMasksUntilGoneOrIslandEnds() {
+        fun action(self: Int, overlay: Boolean, chargingIsland: Boolean) =
+            hiddenBatteryAction(self, true, overlay, chargingIsland, true, false)
+        assertEquals(HiddenBatteryAction.CLEAR_OVERLAY, action(View.INVISIBLE, true, true))
+        assertEquals(HiddenBatteryAction.NONE, action(View.INVISIBLE, false, true))
+        assertEquals(HiddenBatteryAction.RESTORE, action(View.GONE, false, true))
+        assertEquals(HiddenBatteryAction.RESTORE, action(View.INVISIBLE, false, false))
+    }
+
     @Test
     fun chargingSuperIslandPreservesMasksWhileBatteryIsInvisible() {
         assertTrue(

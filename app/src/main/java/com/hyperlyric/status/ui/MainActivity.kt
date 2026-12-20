@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -13,6 +14,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.hyperlyric.status.common.config.ConfigRepository
+import com.hyperlyric.status.common.ui.LocalFinishSettingsEdit
 import com.hyperlyric.status.home.MainScreen
 import com.hyperlyric.status.home.theme.HyperBarTheme
 import com.hyperlyric.status.home.theme.resolveIsDarkTheme
@@ -41,9 +43,17 @@ class MainActivity : ComponentActivity() {
             }
 
             HyperBarTheme(themeConfig = themeConfig) {
-                MainScreen(configRepository = configRepository, onDarkCanvasChanged = { darkCanvas = it })
+                val finishEdit = remember { { configRepository.flushPendingConfig(); Unit } }
+                CompositionLocalProvider(LocalFinishSettingsEdit provides finishEdit) {
+                    MainScreen(configRepository = configRepository, onDarkCanvasChanged = { darkCanvas = it })
+                }
             }
         }
+    }
+
+    override fun onPause() {
+        configRepository.flushPendingConfig()
+        super.onPause()
     }
 
     override fun onResume() {

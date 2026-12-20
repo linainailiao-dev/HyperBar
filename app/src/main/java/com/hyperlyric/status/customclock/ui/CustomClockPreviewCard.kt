@@ -27,9 +27,8 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -57,10 +56,13 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.unit.sp
+import com.hyperlyric.status.customclock.model.ClockArrangement
 import com.hyperlyric.status.customclock.model.ClockReadings
 import com.hyperlyric.status.customclock.model.ClockNode
 import com.hyperlyric.status.customclock.model.CompiledClockConfig
 import com.hyperlyric.status.customclock.model.CustomClockGraph
+import com.hyperlyric.status.customclock.model.componentSelection
+import com.hyperlyric.status.customclock.project.previewDrag
 import com.hyperlyric.status.customclock.renderer.CustomClockDrawable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -80,6 +82,7 @@ enum class PreviewWallpaper(val label: String, val darkText: Boolean, val colors
 @Composable
 internal fun CustomClockPreviewCard(
     blueprint: Boolean,
+    clock: State<Long>,
     onDragPreview: (ClockNode?) -> Unit,
     graph: CustomClockGraph,
     compiled: CompiledClockConfig,
@@ -95,27 +98,17 @@ internal fun CustomClockPreviewCard(
     onSelectNode: (String) -> Unit,
     onWallpaperChange: (PreviewWallpaper) -> Unit,
     onChargingToggle: (Boolean) -> Unit,
+    onFollowCharging: (() -> Unit)?,
     onLyricToggle: (Boolean) -> Unit,
     onNudgeStepChange: (Float) -> Unit,
     onNudgeNode: (nodeId: String, dxDp: Float, dyDp: Float) -> Unit,
     onCenterYNode: (nodeId: String) -> Unit,
-    onResetNodePos: (nodeId: String) -> Unit
+    onResetNodePos: (nodeId: String) -> Unit,
+    onArrange: (CustomClockGraph) -> Unit = {}
 ) {
     val dens = LocalDensity.current.density
     val drawable = remember { CustomClockDrawable() }
-    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
-
-    LaunchedEffect(compiled.hasSeconds) {
-        while (true) {
-            nowMs = System.currentTimeMillis()
-            val delayMs = if (compiled.hasSeconds) {
-                1000L - Math.floorMod(nowMs, 1000L)
-            } else {
-                60_000L - Math.floorMod(nowMs, 60_000L)
-            }
-            delay(delayMs.coerceAtLeast(100L))
-        }
-    }
+    val nowMs by clock
 
     val tintArgb = if (wallpaper.darkText) AndroidColor.parseColor("#12151D") else AndroidColor.WHITE
     val inkColor = if (wallpaper.darkText) Color(0xFF12151D) else Color.White
@@ -124,38 +117,61 @@ internal fun CustomClockPreviewCard(
 
     val sourceNodes = remember(graph.nodes) { graph.nodes.filter { it.type.isPositionSource } }
     val linkedIds = remember(compiled.layers) { compiled.layers.map { it.nodeId }.toSet() }
-    val selectedSource = sourceNodes.firstOrNull { it.id == selectedNodeId }
+    // null is single-selection mode. An empty set keeps the arrangement toolbar open.
+    var picked by remember { mutableStateOf<Set<String>?>(null) }
+    val arranging = picked != null
+    val selection = remember(graph, picked, selectedNodeId) {
+        ClockArrangement(graph, picked ?: setOfNotNull(selectedNodeId))
+    }
+    val selectedSource = sourceNodes.firstOrNull { it.id == selectedNodeId && it.id in selection.ids }
+    val currentSelect by rememberUpdatedState<(String, Boolean) -> Unit> { id, toggle ->
+        if (!arranging) {
+            onSelectNode(id)
+        } else {
+            val members = sourceNodes.componentSelection(setOf(id)).map { it.id }
+            val next = if (toggle && id in selection.ids) selection.ids - members else selection.ids + members
+            picked = next
+            if (id in next) onSelectNode(id)
+            else if (selectedNodeId == null || selectedNodeId !in next) next.lastOrNull()?.let(onSelectNode)
+        }
+    }
 
     val touch = remember { mutableStateOf(Offset.Zero) }
-    var drag by remember { mutableStateOf<PreviewDrag?>(null) }
+    val drag = remember { ClockDragSession<PreviewDrag>() }
     var stageWidth by remember { mutableStateOf(0) }
-    val activeDrag = drag
+    val activeDrag = drag.current
     val moving = activeDrag?.movedNode()
-    // Mirror movement without creating an undo entry for every pointer event.
-    val display = if (moving == null) compiled else compiled.copy(layers = compiled.layers.map {
-        if (it.nodeId == moving.id) it.copy(
-            oxDp = moving.oxDp, oyDp = moving.oyDp, restXDp = moving.restXDp
-        ) else it
-    })
+    // Reuse the compiled styles and overlay the same offsets sent to the live status bar.
+    val display = remember(graph, compiled, moving) {
+        if (moving == null) compiled else {
+            val preview = graph.previewDrag(moving)
+            compiled.copy(layers = compiled.layers.map { layer ->
+                val node = preview.nodeById(layer.nodeId)
+                if (node == null || node === graph.nodeById(layer.nodeId)) layer
+                else layer.copy(oxDp = node.oxDp, oyDp = node.oyDp, restXDp = node.restXDp)
+            })
+        }
+    }
     val time = activeDrag?.time ?: nowMs
     val values = activeDrag?.readings ?: readings
     val stage = remember(display, values, time, dens, stageWidth, activeDrag?.start) {
         drawable.config = display
         drawable.readings = values
         val (boxes, width, origin) = drawable.stageMetrics(dens, time)
-        val unit = dens * display.scale
+        val unit = dens.coerceAtLeast(1f) * display.scale
         val fit = ((stageWidth - 16f * dens) / width).coerceIn(0.5f, 3.1f)
         ClockStage(boxes, width, origin, activeDrag?.start?.zoom ?: fit, unit)
     }
+    val visibleIds = remember(stage.boxes) { stage.boxes.mapTo(linkedSetOf()) { it.id } }
+    val visibleSelected = visibleIds.count { it in selection.ids }
     val currentStage by rememberUpdatedState(stage)
     val currentNodes by rememberUpdatedState(sourceNodes)
     val currentSelected by rememberUpdatedState(selectedSource)
-    val currentSelect by rememberUpdatedState(onSelectNode)
     val currentCommit by rememberUpdatedState(onMoveNode)
     val currentPreview by rememberUpdatedState(onDragPreview)
-    DisposableEffect(dens, snapEnabled) {
+    DisposableEffect(dens, snapEnabled, graph) {
         onDispose {
-            if (drag != null) { drag = null; currentPreview(null) }
+            if (drag.current != null) { drag.finish(released = false); currentPreview(null) }
         }
     }
     val currentTime by rememberUpdatedState(nowMs)
@@ -202,7 +218,7 @@ internal fun CustomClockPreviewCard(
                         modifier = Modifier.weight(1f).padding(end = 16.dp)
                     ) {
                         val clockWidthDp = (stage.width / dens).coerceIn(16f, 180f)
-                        Canvas(
+                        if (stage.boxes.isNotEmpty()) Canvas(
                             modifier = Modifier
                                 .width(clockWidthDp.dp)
                                 .height(30.dp)
@@ -281,27 +297,26 @@ internal fun CustomClockPreviewCard(
                     }
                     .pointerInput(Unit) {
                         detectTapGestures { point ->
-                            currentStage.hit(point, size, currentSelected?.id)?.let(currentSelect)
+                            currentStage.hit(point, size, currentSelected?.id)?.let { currentSelect(it, true) }
                         }
                     }
-                    .pointerInput(dens, snapEnabled) {
+                    .pointerInput(dens, snapEnabled, graph) {
                         detectDragGestures(
                             onDragStart = {
-                                drag = currentStage.startDrag(touch.value, size, currentSelected?.id, currentNodes,
+                                drag.current = currentStage.startDrag(touch.value, size, currentSelected?.id, currentNodes,
                                     snapEnabled, dens, currentTime, currentReadings)
-                                drag?.let { currentSelect(it.node.id) }
+                                drag.current?.let { currentSelect(it.node.id, false) }
                             },
-                            onDragCancel = { drag = null; currentPreview(null) },
+                            onDragCancel = { drag.finish(released = false); currentPreview(null) },
                             onDragEnd = {
-                                drag?.movedNode()?.let { currentCommit(it.id, it.oxDp, it.oyDp) }
-                                drag = null
+                                drag.finish(released = true)?.movedNode()?.let { currentCommit(it.id, it.oxDp, it.oyDp) }
                                 currentPreview(null)
                             }
                         ) { change, amount ->
-                            val session = drag ?: return@detectDragGestures
+                            val session = drag.current ?: return@detectDragGestures
                             change.consume()
                             val next = session.move(amount)
-                            drag = next
+                            drag.current = next
                             currentPreview(next.movedNode())
                         }
                     }
@@ -343,7 +358,8 @@ internal fun CustomClockPreviewCard(
                     val unit = stage.unit * zoom
                     val zeroX = center.x + origin * zoom
                     val guide = if (wallpaper.darkText) Color(0xFF045CC2) else Color(0xFF54F3CF)
-                    stage.boxes.firstOrNull { it.id == selectedSource?.id }?.let { box ->
+                    for (box in stage.boxes) {
+                        if (box.id !in selection.ids) continue
                         drawRect(guide.copy(alpha = 0.6f), Offset(zeroX + box.left * unit, center.y + box.top * unit),
                             Size((box.right - box.left) * unit, (box.bottom - box.top) * unit), style = Stroke(0.7.dp.toPx()))
                     }
@@ -357,7 +373,14 @@ internal fun CustomClockPreviewCard(
                     }
                 }
                 if (stage.boxes.isEmpty()) {
-                    Text("请在蓝图中将组件连到状态栏输出", color = inkColor,
+                    val hint = when {
+                        display.layers.isEmpty() -> "请在蓝图中将组件连到状态栏输出"
+                        !display.hasDisplayContent -> "请填写文字或时间格式"
+                        display.layers.none { it.showInState } -> "充电状态不符合条件，可点闪电切换预览"
+                        else -> "当前没有可显示的内容，请检查日期或显示条件"
+                    }
+                    Text(hint,
+                        color = inkColor,
                         fontSize = 12.sp, modifier = Modifier.align(Alignment.Center))
                 }
 
@@ -369,16 +392,25 @@ internal fun CustomClockPreviewCard(
                         .align(Alignment.BottomStart)
                         .padding(6.dp)
                 ) {
-                    val measuredW = stage.width / dens
+                    val measuredW = if (stage.boxes.isEmpty()) 0f else stage.width / dens
                     val widthTag = "${"%.1f".format(measuredW)}dp"
                     val target = moving ?: selectedSource
-                    val label = if (target != null) {
-                        "${target.type.title} x:${target.oxDp} y:${target.oyDp} · 占位 $widthTag"
-                    } else {
-                        "实际占位 $widthTag · 拖动文字调整位置"
+                    val label = when {
+                        moving == null && arranging -> {
+                            val tip = when {
+                                selection.locked -> "请先解锁再移动或等距"
+                                visibleSelected < 3 -> "选中至少 3 个可见组件可等距"
+                                else -> "按组件边缘等距排列"
+                            }
+                            "已选 ${selection.ids.size} · 可见 $visibleSelected · $tip"
+                        }
+                        selection.locked -> "已锁定 · 点多选可解锁 · 占位 $widthTag"
+                        target != null -> "${target.type.title} x:${target.oxDp} y:${target.oyDp} · 占位 $widthTag"
+                        else -> "实际占位 $widthTag · 拖动组件调整位置"
                     }
                     Text(
                         text = label,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 10.sp,
                         color = Color(0xFFE2ECFF),
@@ -395,6 +427,7 @@ internal fun CustomClockPreviewCard(
                         .padding(6.dp)
                         .clip(RoundedCornerShape(99.dp))
                         .background(Color(0x880A0E18))
+                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 6.dp, vertical = 3.dp)
                 ) {
                     MiniToggleChip(if (snapEnabled) "吸附开" else "吸附关", snapEnabled, onToggleSnap)
@@ -413,7 +446,9 @@ internal fun CustomClockPreviewCard(
                         )
                     }
                     Spacer(Modifier.width(2.dp))
-                    MiniToggleChip("⚡", chargingPreview) { onChargingToggle(!chargingPreview) }
+                    MiniToggleChip(if (onFollowCharging == null) "⚡" else if (chargingPreview) "⚡充电" else "⚡未充电",
+                        chargingPreview) { onChargingToggle(!chargingPreview) }
+                    if (onFollowCharging != null) MiniToggleChip("跟随系统", false, onFollowCharging)
                     if (!blueprint) MiniToggleChip("词", showLyric) { onLyricToggle(!showLyric) }
                 }
             }
@@ -427,54 +462,25 @@ internal fun CustomClockPreviewCard(
                     .padding(horizontal = 8.dp, vertical = if (blueprint) 3.dp else 7.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    sourceNodes.forEach { n ->
-                        val active = n.id == selectedSource?.id
-                        val linked = n.id in linkedIds
-                        val suffix = when (n.type.key) {
-                            "time", "date" -> if (n.format.isNotBlank()) " ${n.format}" else ""
-                            "text" -> if (n.text.isNotBlank()) " ${n.text}" else ""
-                            else -> ""
+                if (sourceNodes.isNotEmpty()) ClockArrangementControls(
+                    sourceNodes, linkedIds, stage.boxes, selection, arranging, activeDrag == null,
+                    onPick = { ids ->
+                        picked = ids
+                        if (!ids.isNullOrEmpty() && (selectedNodeId == null || selectedNodeId !in ids)) {
+                            onSelectNode(ids.first())
                         }
-                        Surface(
-                            shape = RoundedCornerShape(99.dp),
-                            color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerLowest,
-                            border = BorderStroke(
-                                1.dp,
-                                if (active) MaterialTheme.colorScheme.primary
-                                else if (linked) MaterialTheme.colorScheme.outlineVariant
-                                else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
-                            ),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(99.dp))
-                                .clickable { onSelectNode(n.id) }
-                        ) {
-                            Text(
-                                text = "${n.type.title}$suffix${if (linked) "" else "(未连)"}",
-                                maxLines = 1, overflow = TextOverflow.Ellipsis,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (active) MaterialTheme.colorScheme.onPrimary
-                                else MaterialTheme.colorScheme.onSurface.copy(alpha = if (linked) 1f else 0.55f),
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                            )
-                        }
-                    }
-                }
+                    },
+                    onTap = { currentSelect(it, true) },
+                    onArrange = { next -> if (next != graph) onArrange(next) }
+                )
 
-                if (!blueprint) Row(
-                    modifier = Modifier.fillMaxWidth(),
+                if (!blueprint && !arranging) Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    val targetId = selectedSource?.id?.takeUnless { selection.locked || activeDrag != null }
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        val targetId = selectedSource?.id
                         NudgeArrowButton("←", enabled = targetId != null) {
                             if (targetId != null) onNudgeNode(targetId, -nudgeStep, 0f)
                         }
@@ -512,11 +518,11 @@ internal fun CustomClockPreviewCard(
                                 )
                             }
                         }
-                        SmallActionPill("Y居中", enabled = selectedSource != null) {
-                            selectedSource?.let { onCenterYNode(it.id) }
+                        SmallActionPill("Y居中", enabled = targetId != null) {
+                            targetId?.let(onCenterYNode)
                         }
-                        SmallActionPill("复位", enabled = selectedSource != null) {
-                            selectedSource?.let { onResetNodePos(it.id) }
+                        SmallActionPill("复位", enabled = targetId != null) {
+                            targetId?.let(onResetNodePos)
                         }
                     }
                 }
@@ -594,7 +600,7 @@ private fun NudgeArrowButton(
 }
 
 @Composable
-private fun SmallActionPill(label: String, enabled: Boolean, onClick: () -> Unit) {
+internal fun SmallActionPill(label: String, enabled: Boolean, onClick: () -> Unit) {
     Surface(
         shape = RoundedCornerShape(8.dp),
         color = MaterialTheme.colorScheme.surfaceContainerLowest,

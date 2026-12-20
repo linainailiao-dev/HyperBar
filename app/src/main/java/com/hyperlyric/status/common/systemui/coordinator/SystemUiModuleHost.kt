@@ -6,6 +6,7 @@ import android.view.ViewGroup
 import com.hyperlyric.status.combinedstatus.hook.CombinedStatusHook
 import com.hyperlyric.status.common.config.AppConfig
 import com.hyperlyric.status.common.hook.HookBridge
+import com.hyperlyric.status.common.ipc.IpcDiagnostics
 import com.hyperlyric.status.common.ipc.SystemUiStatus
 import com.hyperlyric.status.common.systemui.StatusBarClockSecondsHook
 import com.hyperlyric.status.customclock.hook.CustomClockHook
@@ -247,7 +248,8 @@ internal class SystemUiModuleHost {
                 },
                 onNotifMaxWidthChanged = { notifGridHook?.setExternalMaxWidth(it) },
                 splitPartsProvider = { combinedHook?.getIos26SplitParts(it) },
-                onNativeNetworkLabelChanged = { combinedHook?.syncNativeNetworkLabels() }
+                onNativeNetworkLabelChanged = { combinedHook?.syncNativeNetworkLabels() },
+                onBatteryVisibilityChanged = { view, visible -> combinedHook?.onOrderVisibilityChanged(view, visible) }
             )
         }
     }
@@ -270,7 +272,8 @@ internal class SystemUiModuleHost {
             failed = true
             HookBridge.logError("StatusBarOrder activation", it)
         }
-        val activeUnified = !failed && !order.needsInstallRetry && order.isUnifiedInstalled && plan.statusBarOrderNeedsIsland
+        // A missing optional network-label callback must not revoke an installed layout hook.
+        val activeUnified = !failed && order.isUnifiedInstalled && plan.statusBarOrderNeedsIsland
         val split = activeUnified && appConfig.statusBarOrder.needsIos26Split(combined.enabled, combined.style)
         statusBarHook?.setClockAndLyricOppositeSides(
             activeUnified && appConfig.statusBarOrder.isClockAndLyricOppositeSides
@@ -305,6 +308,9 @@ internal class SystemUiModuleHost {
             systemUiPid = Process.myPid(),
             statusBarBound = sb?.statusBarBound == true,
             clockHooked = sb?.clockHooked == true,
+            clockSecondsAttached = clockSecondsHook?.attached == true,
+            customClockAttached = customClockHook?.attached == true,
+            supportsClockPosition = true,
             darkHooked = sb?.darkHooked == true,
             islandHooked = sb?.islandHooked == true,
             notifHooked = notifHooked,
@@ -315,7 +321,6 @@ internal class SystemUiModuleHost {
             currentTrackTitle = currentTrackTitle,
             currentMainLine = currentMainLine,
             currentSubLine = currentSubLine,
-            calibrationOffsetMs = 0L,
             islandDebugInfo = sb?.islandDebugInfo.orEmpty(),
             widthDebugInfo = sb?.widthDebugInfo.orEmpty(),
             combinedStatusInfo = combinedHook?.summary.orEmpty(),
@@ -323,7 +328,7 @@ internal class SystemUiModuleHost {
             statusGridDebugInfo = statusGridHook?.debugInfo.orEmpty(),
             syncDebugInfo = syncDebugInfo,
             frameworkInfo = HookBridge.frameworkInfo,
-            lastError = sb?.lastError.orEmpty()
+            lastError = sb?.lastError.orEmpty().ifBlank { IpcDiagnostics.latest }
         )
     }
 

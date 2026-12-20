@@ -24,6 +24,14 @@ object IpcContract {
 
     // Bundle keys
     const val KEY_CONFIG_JSON = "config_json"
+    const val KEY_PROBE_ID = "probe_id"
+    const val KEY_CONFIG_ID = "config_id"
+    const val KEY_CLOCK_BASE = "clock_base"
+    const val KEY_CLOCK_FRAME = "clock_frame"
+    const val KEY_CLOCK_NODE = "clock_node"
+    const val KEY_CLOCK_X = "clock_x"
+    const val KEY_CLOCK_Y = "clock_y"
+    const val KEY_CLOCK_REST_X = "clock_rest_x"
     const val KEY_STATUS_JSON = "status_json"
     const val KEY_RESTART_REQUEST = "restart_request"
     const val KEY_RESTART_APPROVED = "restart_approved"
@@ -36,6 +44,7 @@ object IpcContract {
 
     // Broadcast actions
     const val ACTION_CONFIG_CHANGED = "com.hyperlyric.status.ACTION_CONFIG_CHANGED"
+    const val ACTION_CLOCK_POSITION = "com.hyperlyric.status.ACTION_CLOCK_POSITION"
     const val ACTION_TEST_LYRIC = "com.hyperlyric.status.ACTION_TEST_LYRIC"
     const val ACTION_STOP_TEST = "com.hyperlyric.status.ACTION_STOP_TEST"
     const val ACTION_PING_SYSTEMUI = "com.hyperlyric.status.ACTION_PING_SYSTEMUI"
@@ -79,7 +88,15 @@ data class SystemUiStatus(
     val statusGridDebugInfo: String = "",
     val syncDebugInfo: String = "",
     val frameworkInfo: String = "",
-    val lastError: String = ""
+    val lastError: String = "",
+    val probeId: Long = 0L,
+    val appliedConfigId: Long = 0L,
+    val supportsClockPosition: Boolean = false,
+    val clockSecondsAttached: Boolean = false,
+    val customClockAttached: Boolean = false,
+    // The companion owns these two labels. Incoming reports cannot set them.
+    val probeMessage: String = "",
+    val deliveryMessage: String = ""
 ) {
     // A heartbeat can arrive while all bar features are idle or the host is being replaced.
     val isSystemUiConnected: Boolean get() = connected && systemUiPid > 0
@@ -110,6 +127,11 @@ data class SystemUiStatus(
         obj.put("syncDebugInfo", syncDebugInfo)
         obj.put("frameworkInfo", frameworkInfo)
         obj.put("lastError", lastError)
+        obj.put("probeId", probeId)
+        obj.put("appliedConfigId", appliedConfigId)
+        obj.put("supportsClockPosition", supportsClockPosition)
+        obj.put("clockSecondsAttached", clockSecondsAttached)
+        obj.put("customClockAttached", customClockAttached)
         return obj.toString()
     }
 
@@ -142,7 +164,12 @@ data class SystemUiStatus(
                     statusGridDebugInfo = obj.optString("statusGridDebugInfo", ""),
                     syncDebugInfo = obj.optString("syncDebugInfo", ""),
                     frameworkInfo = obj.optString("frameworkInfo", ""),
-                    lastError = obj.optString("lastError", "")
+                    lastError = obj.optString("lastError", ""),
+                    probeId = obj.optLong("probeId", 0L),
+                    appliedConfigId = obj.optLong("appliedConfigId", 0L),
+                    supportsClockPosition = obj.optBoolean("supportsClockPosition", false),
+                    clockSecondsAttached = obj.optBoolean("clockSecondsAttached", false),
+                    customClockAttached = obj.optBoolean("customClockAttached", false),
                 )
             } catch (_: Throwable) {
                 SystemUiStatus()
